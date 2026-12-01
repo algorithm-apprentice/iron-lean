@@ -1,0 +1,5 @@
+{
+  "files": { "includes": ["src/**", "tests/**/*.mjs", "vite.config.mjs"] },
+  "formatter": { "indentStyle": "space", "indentWidth": 2 },
+  "javascript": { "formatter": { "quoteStyle": "single" } }
+}

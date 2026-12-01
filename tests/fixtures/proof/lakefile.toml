@@ -1,0 +1,5 @@
+name = "IronLeanValidation"
+defaultTargets = ["Proof"]
+
+[[lean_lib]]
+name = "Proof"

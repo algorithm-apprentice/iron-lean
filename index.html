@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>Iron Lean</title>
+  </head>
+  <body>
+    <div id="notices">
+      <p id="configuration" role="status" hidden></p>
+    </div>
+    <main>
+      <aside id="explorer" aria-label="Explorer">
+        <h2 id="project">Explorer</h2>
+        <nav id="files" aria-label="Project files"></nav>
+      </aside>
+      <section id="editing">
+        <div id="tabs" aria-label="Open files"></div>
+        <div id="editor-area">
+          <div id="editor" aria-label="Source editor"></div>
+          <div id="welcome"><button id="welcome-open" disabled>Open Project…</button></div>
+        </div>
+      </section>
+      <aside id="proof-pane" aria-label="Lean InfoView">
+        <section id="lean-context" aria-label="Lean project status" hidden></section>
+        <div id="infoview" hidden></div>
+      </aside>
+    </main>
+    <dialog id="trust-dialog" aria-labelledby="trust-question" aria-describedby="trust-explanation">
+      <form method="dialog">
+        <h2 id="trust-question">Trust the authors of this project?</h2>
+        <p id="trust-project-name"></p>
+        <p id="trust-project-path"></p>
+        <p id="trust-explanation">Lake can run project and dependency code. Trust this project to start Lean, or continue editing and saving without running Lean.</p>
+        <div class="settings-actions">
+          <button id="defer-trust" value="cancel" autofocus>Not Now</button>
+          <button id="trust-project" value="trust">Trust Project and Start Lean</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="unsaved" aria-labelledby="unsaved-question">
+      <form method="dialog">
+        <p id="unsaved-question">Save changes before continuing?</p>
+        <button value="save">Save All</button>
+        <button value="discard">Discard</button>
+        <button value="cancel" autofocus>Cancel</button>
+      </form>
+    </dialog>
+    <dialog id="install-consent" aria-labelledby="install-question">
+      <form method="dialog">
+        <p id="install-question"></p>
+        <button value="install">Install</button>
+        <button value="cancel" autofocus>Cancel</button>
+      </form>
+    </dialog>
+    <dialog id="unicode-settings" aria-labelledby="unicode-settings-heading">
+      <form method="dialog">
+        <h2 id="unicode-settings-heading">Lean Settings</h2>
+        <div class="settings-fields">
+          <h3>Unicode Input</h3>
+          <label><input id="unicode-enabled" type="checkbox"> Enable Lean abbreviations</label>
+          <label>Leader character <input id="unicode-leader" type="text" spellcheck="false"></label>
+          <label>Applicable language IDs <input id="unicode-languages" type="text" spellcheck="false"></label>
+          <label><input id="unicode-eager" type="checkbox"> Convert a unique complete abbreviation while typing</label>
+          <label>Custom translations (JSON) <textarea id="unicode-translations" rows="4" spellcheck="false"></textarea></label>
+          <h3>Proof Decorations</h3>
+          <label><input id="show-diagnostic-gutter" type="checkbox"> Show diagnostic gutter icons</label>
+          <label><input id="show-unsolved" type="checkbox"> Show unsolved goals</label>
+          <label>Goals accomplished
+            <select id="accomplished-style">
+              <option value="off">Off</option>
+              <option value="double-checkmark">Double Checkmark</option>
+              <option value="circled-checkmark">Circled Checkmark</option>
+              <option value="octopus">Octopus</option>
+              <option value="tada">Tada</option>
+            </select>
+          </label>
+          <label>Proof decoration delay (ms) <input id="proof-edit-delay" type="number" min="0" max="30000" step="1" required></label>
+          <div class="proof-color-fields">
+            <label>Unsolved goals light color <input id="unsolved-light-color" type="text" placeholder="Theme default" spellcheck="false"></label>
+            <label>Unsolved goals dark color <input id="unsolved-dark-color" type="text" placeholder="Theme default" spellcheck="false"></label>
+          </div>
+          <h3 id="infoview-settings-heading">InfoView</h3>
+          <label><input id="infoview-all-messages-collapsed" type="checkbox"> Start with All Messages collapsed</label>
+          <label><input id="infoview-hover-tooltips" type="checkbox"> Show tooltips on hover</label>
+          <label>InfoView update delay (ms) <input id="infoview-update-delay" type="number" min="0" max="10000" step="1" required></label>
+          <label>Expected type
+            <select id="infoview-expected-type">
+              <option>Expanded by default</option>
+              <option>Collapsed by default</option>
+              <option>Hidden</option>
+            </select>
+          </label>
+          <label>Default All Messages order
+            <select id="infoview-message-order">
+              <option value="Sort by proximity to text cursor">Nearest to the cursor</option>
+              <option value="Sort by message location">Source order</option>
+            </select>
+          </label>
+        </div>
+        <p id="unicode-settings-error" role="alert" hidden></p>
+        <div class="settings-actions">
+          <button value="apply">Apply</button>
+          <button value="reset" formnovalidate hidden>Reset Unsupported Preferences</button>
+          <button value="cancel" formnovalidate autofocus>Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="symbol-picker" aria-labelledby="symbol-picker-heading">
+      <form method="dialog">
+        <h2 id="symbol-picker-heading">Find Unicode Symbol</h2>
+        <input type="search" aria-label="Search symbols or abbreviations" placeholder="Search symbols or abbreviations" autofocus>
+        <select size="9" aria-label="Unicode symbols"></select>
+        <p id="symbol-aliases" aria-live="polite"></p>
+        <p id="symbol-error" role="alert" hidden></p>
+        <div class="settings-actions">
+          <button value="primary">Copy</button>
+          <button value="alternate">Insert</button>
+          <button value="cancel">Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="workspace-edit-preview" aria-labelledby="workspace-edit-heading">
+      <form method="dialog">
+        <h2 id="workspace-edit-heading">Review Lean changes</h2>
+        <div id="workspace-edit-files" tabindex="0" aria-label="Affected files"></div>
+        <p id="workspace-edit-scroll" hidden>Scroll to review all changes.</p>
+        <div class="settings-actions">
+          <button value="apply">Apply Edits</button>
+          <button value="cancel" autofocus>Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <div id="bottom-panel">
+      <nav aria-label="Bottom panel">
+        <button id="problems-button" class="bottom-panel-toggle" aria-controls="lean-problems" aria-expanded="false">Problems</button>
+        <button id="output-button" class="bottom-panel-toggle" aria-controls="lean-output" aria-expanded="false">Lean output</button>
+      </nav>
+      <section id="lean-problems" aria-label="Problems" hidden>
+        <p id="problems-empty">No problems in open Lean files.</p>
+        <ul id="problem-rows"></ul>
+      </section>
+      <section id="lean-output" aria-label="Lean output" hidden><pre id="output"></pre></section>
+    </div>
+    <footer id="status-bar" aria-label="Workbench status">
+      <span id="status" role="status">Choose File → Open Project… to open a Lake project.</span>
+      <span id="cursor-position" hidden></span>
+      <div id="operation-notification" role="group" aria-label="Operation error" hidden>
+        <span class="codicon codicon-error notification-icon" aria-hidden="true"></span>
+        <p id="operation-error"></p>
+        <button id="dismiss-operation-error" type="button" aria-label="Dismiss notification" title="Dismiss notification"><span class="codicon codicon-close" aria-hidden="true"></span></button>
+      </div>
+      <div id="operation-announcement" role="alert"></div>
+    </footer>
+    <script type="module" src="/src/main.mjs"></script>
+  </body>
+</html>

@@ -1,0 +1,2753 @@
+import {
+  defaultInfoviewConfig,
+  InteractiveHypothesisBundle_nonAnonymousNames,
+  renderInfoview,
+  TaggedText_stripTags,
+} from '@leanprover/infoview';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { FindController } from 'monaco-editor/editor/contrib/find/browser/findController.js';
+import * as monaco from 'monaco-editor/editor/editor.api.js';
+import EditorWorker from 'monaco-editor/editor/editor.worker.js?worker';
+import { UndoRedoGroup } from 'monaco-editor/platform/undoRedo/common/undoRedo.js';
+import { flushSync } from 'react-dom';
+import '../node_modules/@leanprover/infoview/dist/index.css';
+import './style.css';
+import { bindAppearance } from './appearance.mjs';
+import {
+  awaitWithCancellation,
+  leanConnection,
+  request,
+} from './connection.mjs';
+import { Documents } from './documents.mjs';
+import { defaultProofPreferences } from './editor-preferences.mjs';
+import {
+  editorRange,
+  editorRangeInModel,
+  hoverContents,
+  leanContentChanges,
+} from './editor-protocol.mjs';
+import {
+  clearPanelDocument,
+  createEditorApi,
+  resetPanelDocument,
+} from './infoview-adapter.mjs';
+import {
+  bindLanguageSupport,
+  hasCodeActionProvider,
+  leanCodeActionCapabilities,
+  leanSignatureCapabilities,
+} from './language-support.mjs';
+import {
+  diagnosticGutter,
+  leanDiagnostics,
+  leanProgress,
+  proofGlyphs,
+} from './lean-diagnostics.mjs';
+import { installLeanHighlighting } from './lean-highlighting.mjs';
+import {
+  bindLeanLanguage,
+  leanEditorDefaults,
+  leanModelDefaults,
+} from './lean-language-configuration.mjs';
+import 'monaco-editor/editor/contrib/comment/browser/comment.js';
+import { verifyClosedRename } from './lean-rename.mjs';
+import { leanSavePlan } from './lean-save.mjs';
+import { bindLeanSemanticProvider } from './lean-semantic-provider.mjs';
+import { bindLeanUnicodeInput } from './lean-unicode-input.mjs';
+import { bindProblemsPanel } from './problems-panel.mjs';
+import {
+  canInsertProofComment,
+  proofCommentInsertion,
+} from './proof-comment.mjs';
+import { ProofContext, proofProgress, toLspPosition } from './proof-state.mjs';
+import { leanSemanticCapabilities } from './semantic-highlighting.mjs';
+import { bindEditorSettings } from './unicode-settings.mjs';
+import { bindUnicodeSymbolPicker } from './unicode-symbol-picker.mjs';
+import { symbolHover } from './unicode-symbols.mjs';
+import {
+  closedEditSource,
+  currentDocumentEdits,
+  normalizeTextEdits,
+  workspaceEditTargets,
+} from './workspace-edit.mjs';
+import {
+  editWorkspaceBuffers,
+  hasEditHistory,
+  recordGroupedEOLChange,
+} from './workspace-edit-buffers.mjs';
+
+self.MonacoEnvironment = { getWorker: () => new EditorWorker() };
+monaco.languages.register({ id: 'lean4', extensions: ['.lean'] });
+monaco.languages.register({ id: 'markdown', extensions: ['.md', '.markdown'] });
+monaco.languages.register({
+  id: 'lean4markdown',
+  extensions: ['.lean4markdown'],
+});
+
+const isLeanPath = (path) => path.endsWith('.lean');
+const isLeanSource = (tab) => !!tab && isLeanPath(tab.relative);
+const isEditableLeanSource = (tab) => isLeanSource(tab) && !tab.readOnly;
+const ordinaryEditorOptions = Object.fromEntries(
+  ['wordSeparators', 'quickSuggestionsDelay', 'unicodeHighlight'].map((key) => [
+    key,
+    monaco.editor.EditorOptions[key].defaultValue,
+  ]),
+);
+
+const element = (id) => document.getElementById(id);
+const appearance = window.matchMedia('(prefers-color-scheme: dark)');
+bindAppearance(monaco.editor, document.documentElement, appearance);
+const editor = monaco.editor.create(element('editor'), {
+  ...leanEditorDefaults,
+  automaticLayout: true,
+  minimap: { enabled: false },
+  fontSize: 14,
+  glyphMargin: true,
+  model: null,
+  fixedOverflowWidgets: true,
+  wordBasedSuggestions: 'off',
+  'semanticHighlighting.enabled': true,
+  gotoLocation: { multipleDefinitions: 'goto' },
+});
+const leanLanguage = bindLeanLanguage(editor, monaco.languages);
+if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
+  const compositionEvents = { started: 0, ended: 0 };
+  editor.onDidCompositionStart(() => {
+    compositionEvents.started++;
+  });
+  editor.onDidCompositionEnd(() => {
+    compositionEvents.ended++;
+  });
+  window.ironLeanTest = {
+    compositionEvents: () => compositionEvents,
+    refreshSemantic: () => semantics.refresh(),
+    refreshInlay: () => refreshInlayHints(),
+    focusEditor: () => editor.focus(),
+    editorAction: (id) => {
+      editor.focus();
+      const action = editor.getAction(id);
+      if (action) return action.run();
+      editor.trigger('keyboard', id);
+    },
+    editorCommand: (id) => editor.trigger('keyboard', id),
+    hasCodeActionProvider: () => hasCodeActionProvider(editor.getModel()),
+    type: (text) => {
+      editor.focus();
+      editor.trigger('keyboard', 'type', { text });
+    },
+    menu: (action) => invoke('test_file_menu', { action }),
+    menuChecked: () => invoke('test_file_menu', { checkedState: true }),
+    fileMenu: async (action) => {
+      const state = await invoke('test_file_menu', { action });
+      return [state['file-open-project'], state['file-save']];
+    },
+    leanAvailable: () => !toolsBusy() && !transition,
+    trustState: () => project?.trust,
+    resize: (width, height) => invoke('test_window_size', { width, height }),
+    readyForLanguage: () => Boolean(captureEditor(model)),
+    appearance: (dark) => invoke('test_window_appearance', { dark }),
+    tab: () =>
+      selected && {
+        uri: selected.uri,
+        relative: selected.relative,
+        readOnly: selected.readOnly === true,
+      },
+    position: (lineNumber, column) =>
+      editor.setPosition({ lineNumber, column }),
+    selectColumns: (anchor, active) =>
+      editor.setSelection(new monaco.Selection(1, anchor, 1, active)),
+    setCarets: (positions) =>
+      editor.setSelections(
+        positions.map(
+          ({ lineNumber, column }) =>
+            new monaco.Selection(lineNumber, column, lineNumber, column),
+        ),
+      ),
+    selection: () => {
+      const selection = editor.getSelection();
+      return {
+        anchor: selection.selectionStartColumn,
+        active: selection.positionColumn,
+      };
+    },
+    replace: (text) => editor.getModel().setValue(text),
+    replaceOpenFile: (relative, text) =>
+      documents
+        .all()
+        .find((tab) => tab.relative === relative)
+        ?.model.setValue(text),
+    replaceFirst: (before, after, undoable = false) => {
+      const offset = model.getValue().indexOf(before);
+      const start = model.getPositionAt(offset);
+      const end = model.getPositionAt(offset + before.length);
+      const edits = [
+        { range: monaco.Range.fromPositions(start, end), text: after },
+      ];
+      if (!undoable) return void model.applyEdits(edits);
+      editor.pushUndoStop();
+      editor.executeEdits('test.replaceFirst', edits, editor.getSelections());
+      editor.pushUndoStop();
+    },
+    cursor: () => editor.getPosition(),
+    leanEditorOptions: () => ({
+      language: model.getLanguageId(),
+      autoClosingOvertype: editor.getRawOptions().autoClosingOvertype,
+      tabSize: model.getOptions().tabSize,
+      insertSpaces: model.getOptions().insertSpaces,
+      wordSeparators: editor.getRawOptions().wordSeparators,
+      quickSuggestionsDelay: editor.getRawOptions().quickSuggestionsDelay,
+      word: model.getWordAtPosition(editor.getPosition())?.word,
+    }),
+    text: () => editor.getValue(),
+    stop: () => stop(),
+    close: () => getCurrentWindow().close(),
+    quit: () => invoke('request_quit'),
+    definitionAtCursor: () =>
+      request(
+        active.connection,
+        'textDocument/definition',
+        {
+          textDocument: { uri: selected.uri },
+          position: toLspPosition(editor.getPosition()),
+        },
+        AbortSignal.timeout(5_000),
+      ),
+    tryDefinition: (uri) => {
+      const lease = captureEditor(model);
+      return lease ? revealDefinition(lease, uri) : false;
+    },
+    serverSession: () => active?.session,
+    infoviewConfig: () => infoviewConfig,
+    transitionEpoch: () => transitionEpoch,
+    dispatchCommand: (id) => runAction(commands[id]),
+    restartPanelFile: (uri) => panel.api.restartFile(uri),
+    connectPanel: (uri) => panel.api.createRpcSession(uri),
+    probeProofComment: async (text, kind = 'above', position) => {
+      try {
+        await panel.api.insertText(text, kind, position);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    gutterGlyphs: () =>
+      model.getAllDecorations().flatMap(({ range, options }) =>
+        options.glyphMarginClassName
+          ? [
+              {
+                line: range.startLineNumber,
+                className: options.glyphMarginClassName,
+              },
+            ]
+          : [],
+      ),
+    lastEditAt: () => selected?.lastEditAt,
+    queueRpcBurst: (count, retire = false) => {
+      const owner = active;
+      const burst = { session: owner.session, sequence: [] };
+      window.ironLeanTest.rpcBurst = burst;
+      owner.testBurst = burst;
+      void request(
+        owner.connection,
+        '$/ironLeanTest/queueBurst',
+        { count },
+        AbortSignal.timeout(2_000),
+      ).then(
+        (reply) => {
+          burst.deliveredAtSettlement = burst.sequence.length;
+          burst.ok = reply.ok;
+        },
+        (error) => {
+          burst.error = String(error);
+        },
+      );
+      if (retire) owner.connection.dispose();
+    },
+    renderEditor: () => {
+      editor.layout();
+      editor.render(true);
+      return editor.getLayoutInfo();
+    },
+    scrollEditorTo: (line) => {
+      editor.layout();
+      editor.setScrollTop(editor.getTopForLineNumber(line));
+      editor.render(true);
+    },
+    useFoldingGutterOnly: () =>
+      editor.updateOptions({ stickyScroll: { enabled: false } }),
+    accomplishedHover: () =>
+      model
+        .getAllDecorations()
+        .find(({ options }) =>
+          options.glyphMarginClassName?.includes('lean-glyph-accomplished'),
+        )?.options.glyphMarginHoverMessage?.value,
+    proofDecorations: () =>
+      model
+        .getAllDecorations()
+        .flatMap(({ range, options }) => {
+          const kind = options.glyphMarginClassName?.includes(
+            'lean-glyph-unsolved',
+          )
+            ? 'goal'
+            : options.className?.includes('squiggly-error')
+              ? 'error'
+              : undefined;
+          return kind
+            ? [
+                {
+                  kind,
+                  startLine: range.startLineNumber,
+                  startColumn: range.startColumn,
+                  endLine: range.endLineNumber,
+                  endColumn: range.endColumn,
+                },
+              ]
+            : [];
+        })
+        .sort((a, b) => a.kind.localeCompare(b.kind)),
+    foldingRegions: () => {
+      const regions = editor.getContribution('editor.contrib.folding')
+        ?.foldingModel?.regions;
+      return Array.from({ length: regions?.length ?? 0 }, (_, index) => ({
+        start: regions.getStartLineNumber(index),
+        end: regions.getEndLineNumber(index),
+        kind: regions.getType(index),
+        collapsed: regions.isCollapsed(index),
+      }));
+    },
+    captureInlayRefresh: () => {
+      const owner = active;
+      return () => receiveInlayRefresh(owner);
+    },
+    splitVisibleHintRanges: () => {
+      const controller = editor.getContribution('editor.contrib.InlayHints');
+      const previous = controller._getHintsRanges;
+      controller._getHintsRanges = () =>
+        [1, 2].map(
+          (line) =>
+            new monaco.Range(line, 1, line, model.getLineMaxColumn(line)),
+        );
+      return () => {
+        controller._getHintsRanges = previous;
+      };
+    },
+    proofProgress: () => ({
+      wire: selected?.wireVersion,
+      processing: selected?.progress,
+      last: active?.lastProgress,
+    }),
+    deliverDiagnostics: (params) =>
+      receiveNotification(active, 'textDocument/publishDiagnostics', params),
+    captureDiagnostics: (params) => {
+      const owner = active;
+      return () =>
+        receiveNotification(owner, 'textDocument/publishDiagnostics', params);
+    },
+    deliverProgress: (params) =>
+      receiveNotification(active, '$/lean/fileProgress', params),
+    handshakeCompleted: () => active?.handshakeCompleted === true,
+    markers: () =>
+      monaco.editor.getModelMarkers({ resource: model.uri, owner: 'lean' }),
+    openProject: (path) => runAction(() => openProject(path)),
+  };
+}
+const context = new ProofContext();
+const documents = new Documents();
+const glyphDecorations = editor.createDecorationsCollection();
+const problems = bindProblemsPanel(
+  monaco,
+  documents,
+  element('problem-rows'),
+  element('problems-empty'),
+  element('problems-button'),
+  (tab, marker) => {
+    if (transition) return;
+    fileActivation++;
+    selectTab(tab);
+    editor.setSelection(marker);
+    editor.revealRangeInCenter(marker);
+    editor.focus();
+  },
+);
+let project, model, selected, active, missingToolchain;
+let stopping;
+let stopFailure;
+let transition = false;
+let transitionEpoch = 0;
+let toolOwner;
+let installing = false;
+let leanContextKey;
+let menuReady = false;
+let bottomView;
+let applyingWorkspaceEdit = false;
+let fileActivation = 0;
+let pendingFileRead;
+let tabFocusSequence = 0;
+let infoviewInitialized = false;
+let fileMenuRevision = 0;
+let fileMenuState;
+const {
+  setCapabilities: setLanguageCapabilities,
+  refreshStickyScroll,
+  refreshInlayHints,
+  resetFileAnnotations,
+  foldingProgressCompleted,
+} = bindLanguageSupport(editor, {
+  capture: captureEditor,
+  captureForPosition(source) {
+    return withPendingWrite(captureEditor(source, false), selected);
+  },
+  captureForDocument(source) {
+    const lease = captureSemanticDocument(source, false);
+    return withPendingWrite(lease, lease?.document);
+  },
+  captureForEdit: captureEditOrigin,
+  captureForRename: captureRenameOrigin,
+  request(lease, method, params, signal) {
+    if (
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      method === 'textDocument/definition' &&
+      window.ironLeanTest.definitionReply
+    ) {
+      return window.ironLeanTest.definitionReply;
+    }
+    if (
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      (method === 'textDocument/signatureHelp' ||
+        method === 'textDocument/inlayHint' ||
+        method === 'textDocument/documentHighlight' ||
+        method === 'textDocument/foldingRange') &&
+      window.ironLeanTest.annotationRequest
+    ) {
+      return window.ironLeanTest.annotationRequest(method, params, signal, () =>
+        request(lease.run.connection, method, params, signal),
+      );
+    }
+    if (
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      (method === '$/lean/waitForILeans' ||
+        method === 'textDocument/prepareRename' ||
+        method === 'textDocument/rename')
+    ) {
+      const send = () => request(lease.run.connection, method, params, signal);
+      return window.ironLeanTest.renameRequest
+        ? window.ironLeanTest.renameRequest(method, params, signal, send)
+        : send();
+    }
+    if (
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      (method === 'textDocument/codeAction' ||
+        method === 'codeAction/resolve') &&
+      window.ironLeanTest.codeActionReply
+    ) {
+      return window.ironLeanTest.codeActionReply(method, params);
+    }
+    return request(lease.run.connection, method, params, signal);
+  },
+  run: runAction,
+  applyEdit(lease, reply, rename) {
+    if (!lease.current())
+      throw new Error('The Lean action is no longer current.');
+    const targets = workspaceEditTargets(reply);
+    if (
+      rename &&
+      targets.some((target) =>
+        target.edits.some((edit) => edit?.newText !== rename.name),
+      )
+    ) {
+      throw new Error(
+        'Lean returned a rename replacement that does not match the requested name.',
+      );
+    }
+    if (targets.length !== 1 || targets[0].uri !== lease.uri) {
+      return applyWorkspaceEdit(lease, targets, rename);
+    }
+    const edits = currentDocumentEdits(reply, lease.uri, lease.version, model);
+    const trimAutoWhitespace = model.getOptions().trimAutoWhitespace;
+    unicodeInput.withoutTracking(() => {
+      model.updateOptions({ trimAutoWhitespace: false });
+      try {
+        editor.pushUndoStop();
+        if (!editor.executeEdits('lean.codeAction', edits)) {
+          throw new Error('Monaco could not apply the Lean action.');
+        }
+        editor.pushUndoStop();
+      } finally {
+        model.updateOptions({ trimAutoWhitespace });
+      }
+    });
+    return true;
+  },
+  reveal: revealDefinition,
+  failed: (error) => setStatus(String(error)),
+});
+const semantics = bindLeanSemanticProvider({
+  capture: captureSemanticDocument,
+  async request(lease, signal) {
+    const reply = await request(
+      lease.run.connection,
+      'textDocument/semanticTokens/full',
+      { textDocument: { uri: lease.document.uri } },
+      signal,
+    );
+    if (
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      window.ironLeanTest.semanticReply
+    )
+      return window.ironLeanTest.semanticReply(reply);
+    return reply;
+  },
+});
+
+const setStatus = (value) => {
+  element('status').textContent = value;
+};
+const writeOutput = (line) => {
+  const output = element('output');
+  output.textContent = `${output.textContent}${line}\n`.slice(-40_000);
+};
+
+const canConvertAbbreviation = editor.createContextKey(
+  'leanAbbreviationActive',
+  false,
+);
+const unicodeInput = bindLeanUnicodeInput(
+  editor,
+  (available, tracking) => {
+    leanLanguage.setTracking(tracking);
+    canConvertAbbreviation.set(available);
+    updateControls();
+  },
+  writeOutput,
+);
+let proofPreferences = defaultProofPreferences();
+let infoviewConfig = defaultInfoviewConfig;
+const editorSettings = bindEditorSettings(
+  element('unicode-settings'),
+  ({ unicode, proof }) => {
+    unicodeInput.setPreferences(unicode);
+    leanLanguage.setPreferences(unicode);
+    proofPreferences = proof;
+    document.documentElement.style.setProperty(
+      '--lean-unsolved-light',
+      proof.unsolvedLightColor ?? '',
+    );
+    document.documentElement.style.setProperty(
+      '--lean-unsolved-dark',
+      proof.unsolvedDarkColor ?? '',
+    );
+    updateProofGlyphs();
+  },
+  writeOutput,
+  (overrides) => {
+    infoviewConfig = { ...defaultInfoviewConfig, ...overrides };
+    void infoview.changedInfoviewConfig(infoviewConfig);
+  },
+);
+const copyToClipboard = (text) => navigator.clipboard.writeText(text);
+const symbolPicker = bindUnicodeSymbolPicker(element('symbol-picker'), editor, {
+  abbreviations: unicodeInput.abbreviations,
+  capture: captureSymbolTarget,
+  copy: copyToClipboard,
+  report: setStatus,
+  applyEdit: unicodeInput.withoutTracking,
+});
+
+monaco.languages.registerHoverProvider('lean4', {
+  provideHover(source, position) {
+    const hover = symbolHover(
+      unicodeInput.abbreviations(),
+      source.getLineContent(position.lineNumber),
+      position.column - 1,
+    );
+    return (
+      hover && {
+        range: new monaco.Range(
+          position.lineNumber,
+          position.column,
+          position.lineNumber,
+          position.column + hover.length,
+        ),
+        contents: hoverContents({ kind: 'plaintext', value: hover.text }),
+      }
+    );
+  },
+});
+editor.addCommand(
+  monaco.KeyCode.Tab,
+  () => {
+    void unicodeInput.convert();
+  },
+  'editorTextFocus && leanAbbreviationActive && !suggestWidgetVisible && !inSnippetMode && !editorTabMovesFocus && !findInputFocussed && !replaceInputFocussed',
+);
+
+const highlightFailure =
+  import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+  import.meta.env.VITE_IRON_LEAN_HIGHLIGHT_FAIL === '1';
+let proofCommentGrammar;
+void installLeanHighlighting(
+  monaco,
+  appearance,
+  writeOutput,
+  highlightFailure
+    ? async () => {
+        throw new Error('injected initialization failure');
+      }
+    : undefined,
+  (grammar) => {
+    proofCommentGrammar = grammar;
+  },
+);
+
+function displayConfiguration(message = '') {
+  const notice = element('configuration');
+  notice.textContent = message;
+  notice.hidden = !message;
+  renderLeanContext();
+}
+
+function updateNotificationScrollTarget() {
+  const message = element('operation-error');
+  if (message.scrollHeight > message.clientHeight) message.tabIndex = 0;
+  else message.removeAttribute('tabindex');
+}
+
+function displayOperationError(error) {
+  const notification = element('operation-notification');
+  const message = element('operation-error');
+  const text =
+    error instanceof Error ? error.message || error.name : String(error);
+  if (!notification.hidden && message.textContent === text) return;
+  message.textContent = text;
+  notification.hidden = false;
+  message.scrollTop = 0;
+  updateNotificationScrollTarget();
+  element('operation-announcement').textContent = text;
+}
+
+function dismissOperationError() {
+  const restoreFocus =
+    document.activeElement === element('dismiss-operation-error');
+  element('operation-notification').hidden = true;
+  element('operation-error').textContent = '';
+  element('operation-announcement').textContent = '';
+  if (restoreFocus) {
+    if (model) editor.focus();
+    else element(project ? 'problems-button' : 'welcome-open').focus();
+  }
+}
+
+function checkConfiguration(run, ready = false) {
+  run.configChecks = (run.configChecks ?? Promise.resolve()).then(async () => {
+    if (active !== run || run.broken) return;
+    try {
+      const changed = await invoke('inspect_configuration', {
+        id: run.projectId,
+        session: run.session,
+        ready,
+      });
+      if (active === run && !run.broken) {
+        displayConfiguration(
+          changed.length
+            ? `Project configuration changed (${changed.join(', ')}). Restart Lean to apply it.`
+            : '',
+        );
+      }
+    } catch (error) {
+      if (active === run && !run.broken)
+        displayConfiguration(`Cannot verify project configuration: ${error}`);
+    }
+  });
+  return run.configChecks;
+}
+
+const panel = createEditorApi(context, {
+  documentForUri: (uri) => documents.get(uri),
+  workerForUri(uri) {
+    const tab = documents.get(uri);
+    if (
+      project?.trust === 'trusted' &&
+      active?.projectId === project.id &&
+      active.ready &&
+      !active.broken &&
+      isEditableLeanSource(tab)
+    ) {
+      return active.open.get(tab);
+    }
+  },
+  isValidPosition: (uri, position) =>
+    Boolean(
+      editorRangeInModel(
+        { start: position, end: position },
+        documents.get(uri)?.model,
+      ),
+    ),
+  isSynchronized: (uri) => synchronizedLeanDocument(active, documents.get(uri)),
+  request(method, params, signal) {
+    if (
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      window.ironLeanTest.rejectInteractiveGoals &&
+      method === '$/lean/rpc/call' &&
+      params?.method === 'Lean.Widget.getInteractiveGoals'
+    ) {
+      return Promise.reject(new Error('Injected interactive goal failure'));
+    }
+    const sending = request(active.connection, method, params, signal);
+    if (
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      method === '$/lean/rpc/connect' &&
+      window.ironLeanTest.rpcConnectReply
+    ) {
+      return sending.then(window.ironLeanTest.rpcConnectReply);
+    }
+    return sending;
+  },
+  notify: (method, params) =>
+    active.connection.sendNotification(method, params),
+  copy: copyToClipboard,
+  insertProofComment: applyProofComment,
+  async saveConfig(config) {
+    try {
+      await editorSettings.saveInfoview(config);
+    } catch (error) {
+      displayOperationError(error);
+    }
+  },
+  async reveal(uri, range) {
+    const lease = captureEditor(model);
+    if (lease) await revealDefinition(lease, uri, editorRange(range));
+  },
+  restartFile: (uri) => runAction(() => restartLeanFile(uri)),
+  receivedGoals(selection, goals) {
+    if (selection === context.current() && active?.ready) {
+      active.goals = goals;
+      showProofStatus(active);
+      updateControls();
+    }
+  },
+});
+const infoview = renderInfoview(panel.api, element('infoview'));
+
+let proofCommentRequest;
+
+function formattedProofGoals(goals) {
+  return goals
+    .map(({ userName, hyps, type }) =>
+      [
+        ...(userName ? [`case ${userName}`] : []),
+        ...hyps.map(
+          (hyp) =>
+            `${InteractiveHypothesisBundle_nonAnonymousNames(hyp).join(' ')} : ${TaggedText_stripTags(hyp.type)}${hyp.val ? ` := ${TaggedText_stripTags(hyp.val)}` : ''}`,
+        ),
+        `⊢ ${TaggedText_stripTags(type)}`,
+      ].join('\n'),
+    )
+    .join('\n\n');
+}
+
+async function copyProofComment() {
+  const lease = captureEditor(model);
+  if (!lease || !active.goals?.length || proofCommentRequest) return;
+  if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
+    await window.ironLeanTest.beforeCopyProofComment?.();
+  if (!lease.current() || !active.goals?.length) return;
+  const line = editor.getPosition().lineNumber;
+  const prefix = model.getValueInRange(new monaco.Range(1, 1, line, 1));
+  if (!canInsertProofComment(proofCommentGrammar, prefix)) {
+    throw new Error(
+      'Cannot safely insert a proof comment at this line. Copy the proof text instead.',
+    );
+  }
+  proofCommentRequest = {
+    lease,
+    line,
+    payload: `/-\n${formattedProofGoals(active.goals)}\n-/`,
+  };
+  try {
+    if (
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      window.ironLeanTest.proofCommentDispatch
+    ) {
+      return window.ironLeanTest.proofCommentDispatch();
+    }
+    return infoview.requestedAction({ kind: 'copyToComment' });
+  } finally {
+    // The pinned InfoView calls insertText synchronously during event dispatch.
+    proofCommentRequest = undefined;
+  }
+}
+
+function applyProofComment(payload) {
+  const pending = proofCommentRequest;
+  proofCommentRequest = undefined;
+  if (!pending?.lease.current() || pending.payload !== payload) {
+    throw new Error('There is no matching current proof-comment request.');
+  }
+  const indentation = model.getLineContent(pending.line).match(/^[ \t]*/)[0];
+  const text = proofCommentInsertion(payload, indentation, model.getEOL());
+  const range = new monaco.Range(pending.line, 1, pending.line, 1);
+  unicodeInput.withoutTracking(() => {
+    editor.pushUndoStop();
+    if (
+      !editor.executeEdits('lean.proofComment', [
+        { range, text, forceMoveMarkers: true },
+      ])
+    ) {
+      throw new Error('The proof comment could not be inserted.');
+    }
+    editor.pushUndoStop();
+  });
+  editor.focus();
+}
+
+function captureEditor(source, requireSynchronization = true) {
+  const { id } = project ?? {};
+  const run = active;
+  const tab = selected;
+  const selection = context.current();
+  if (
+    !id ||
+    !isEditableLeanSource(tab) ||
+    tab.model !== source ||
+    !run?.ready ||
+    run.broken ||
+    (requireSynchronization && !synchronizedLeanDocument(run, tab)) ||
+    !selection
+  )
+    return undefined;
+  return {
+    id,
+    run,
+    uri: tab.uri,
+    version: selection.version,
+    diagnostics: tab.diagnostics ?? [],
+    current: (owner) =>
+      (!transition || owner === transition) &&
+      project?.id === id &&
+      active === run &&
+      !run.broken &&
+      selected === tab &&
+      context.isCurrent(selection) &&
+      tab.wireVersion === selection.version,
+  };
+}
+
+function captureEditOrigin(source) {
+  const lease = captureEditor(source);
+  if (!lease?.current()) return undefined;
+  const opened = new Map(
+    documents
+      .all()
+      .filter(isEditableLeanSource)
+      .map((tab) => [
+        tab.uri,
+        {
+          tab,
+          synchronized: lease.run.open.get(tab)?.version,
+          version: tab.wireVersion,
+        },
+      ]),
+  );
+  return { ...lease, opened };
+}
+
+function withPendingWrite(lease, tab) {
+  const opened = lease?.run.open.get(tab);
+  if (!opened || !lease.current()) return undefined;
+  return {
+    ...lease,
+    pending: opened.pending,
+    synchronized: () => !opened.opening && opened.version === lease.version,
+  };
+}
+
+function captureRenameOrigin(source) {
+  const lease = captureEditor(source, false);
+  if (!lease?.current()) return undefined;
+  const tabs = documents.all().filter(isEditableLeanSource);
+  const indexDocuments = tabs.map((tab) => ({
+    uri: tab.uri,
+    tab,
+    version: tab.wireVersion,
+    pending: lease.run.open.get(tab)?.pending,
+  }));
+  const current = (owner) =>
+    lease.current(owner) &&
+    documents.all().filter(isEditableLeanSource).length === tabs.length &&
+    indexDocuments.every(
+      ({ uri, tab, version }) => documents.match(uri, version) === tab,
+    );
+  const synchronized = () =>
+    indexDocuments.every(
+      ({ tab, version }) => lease.run.open.get(tab)?.version === version,
+    );
+  return {
+    ...lease,
+    indexDocuments,
+    current,
+    synchronized,
+    opened: new Map(
+      indexDocuments.map(({ uri, tab, version }) => [
+        uri,
+        { tab, version, synchronized: version },
+      ]),
+    ),
+  };
+}
+
+function captureSemanticDocument(source, requireSynchronization = true) {
+  const run = active;
+  const document = documents.all().find((tab) => tab.model === source);
+  if (
+    !run?.ready ||
+    run.broken ||
+    !isEditableLeanSource(document) ||
+    (requireSynchronization && !synchronizedLeanDocument(run, document))
+  )
+    return undefined;
+  const version = document.wireVersion;
+  return {
+    run,
+    document,
+    uri: document.uri,
+    version,
+    current: () =>
+      active === run &&
+      !run.broken &&
+      documents.match(document.uri, version) === document,
+  };
+}
+
+function captureSymbolTarget() {
+  const tab = selected;
+  if (!isEditableLeanSource(tab) || !model) return undefined;
+  const source = model;
+  const activation = tabFocusSequence;
+  const version = source.getVersionId();
+  const selections = editor.getSelections();
+  if (!selections?.length) return undefined;
+  const selectionKey = JSON.stringify(selections);
+  return {
+    model: source,
+    selections,
+    current: () =>
+      selected === tab &&
+      model === source &&
+      tabFocusSequence === activation &&
+      source.getVersionId() === version &&
+      JSON.stringify(editor.getSelections()) === selectionKey,
+  };
+}
+
+function openSymbolPicker(mode) {
+  if (mode === 'insert' && !captureSymbolTarget()) return;
+  return projectTransition(() => symbolPicker(mode, dialogDecision));
+}
+
+async function revealDefinition(lease, uri, range) {
+  if (!lease.current()) return false;
+  let tab = documents.get(uri);
+  if (tab && !isLeanSource(tab)) return false;
+  try {
+    if (!tab) {
+      const snapshot = await invoke('read_definition_file', {
+        id: lease.id,
+        session: lease.run.session,
+        uri,
+      });
+      if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
+        await window.ironLeanTest.beforeDefinitionOpen?.();
+      if (!lease.current()) return false;
+      tab = admitTab(snapshot);
+    }
+    fileActivation++;
+    const alreadySynchronized = synchronizedLeanDocument(lease.run, tab);
+    selectTab(tab);
+    if (range) {
+      editor.setSelection(range);
+      editor.revealRangeInCenter(range);
+    }
+    editor.focus();
+    await openLeanDocument(lease.run, tab);
+    if (!alreadySynchronized && active === lease.run && selected === tab)
+      sendCursor(true);
+    return true;
+  } catch (error) {
+    if (lease.current()) setStatus(String(error));
+    return false;
+  }
+}
+
+function sendCursor(force = false) {
+  if (applyingWorkspaceEdit) return;
+  const caret = selected ? editor.getPosition() : undefined;
+  const locationLabel = element('cursor-position');
+  locationLabel.hidden = !caret;
+  locationLabel.textContent = caret
+    ? `Ln ${caret.lineNumber}, Col ${caret.column}`
+    : '';
+  if (!isEditableLeanSource(selected)) {
+    context.clear();
+    void infoview.changedCursorLocation(undefined);
+    if (selected && !isLeanSource(selected)) setStatus('Editing Markdown');
+    else if (selected?.readOnly) setStatus('Read-only Lean source');
+    else if (active?.ready && !active.broken)
+      setStatus('Lean is ready. Open a file to check it.');
+    return;
+  }
+  const position = toLspPosition(caret);
+  const previous = context.current();
+  const current = context.select(selected.uri, selected.wireVersion, position);
+  if (!force && previous === current) return;
+  if (active?.ready) {
+    const hadGoals = active.goals?.length;
+    active.goals = undefined;
+    if (hadGoals) updateControls();
+    showProofStatus(active);
+    if (!synchronizedLeanDocument(active, selected)) return;
+  }
+  const location = {
+    uri: selected.uri,
+    range: { start: position, end: position },
+  };
+  if (!infoviewInitialized) {
+    infoviewInitialized = true;
+    void infoview.initialize(location);
+    void infoview.changedInfoviewConfig(infoviewConfig);
+  } else {
+    void infoview.changedCursorLocation(location);
+  }
+}
+
+function showProofStatus(run) {
+  if (!run.ready || run.broken || !selected || !context.current()) return;
+  const result = proofProgress(
+    context.current().position,
+    selected.progress ?? [],
+    run.goals,
+  );
+  const labels = {
+    waiting: 'Waiting for goal information',
+    processing: 'Checking proof',
+    failed: 'Lean could not check this position',
+    'no-goals': 'No goals at the cursor',
+    goals: 'Proof state available',
+  };
+  setStatus(`${labels[result]} · ${run.toolchain}`);
+}
+
+async function notify(run, method, params, { forwardToPanel = true } = {}) {
+  if (import.meta.env.VITE_IRON_LEAN_E2E === '1' && params?.textDocument?.uri) {
+    window.ironLeanTest.documentTraffic?.push({
+      method,
+      uri: params.textDocument.uri,
+    });
+    window.ironLeanTest.documentNotification?.(method, params);
+  }
+  await run.connection.sendNotification(method, params);
+  if (forwardToPanel && active === run && panel.client.has(method)) {
+    await infoview.sentClientNotification(method, params);
+  }
+}
+
+function receiveNotification(run, method, params) {
+  if (!run || active !== run || run.broken) return;
+  let forward = params;
+  if (method === 'textDocument/publishDiagnostics') {
+    const document = documents.match(params.uri, params.version);
+    if (!document || !run.open.has(document)) return;
+    const snapshot = leanDiagnostics(
+      params.diagnostics,
+      document.model,
+      monaco.MarkerSeverity,
+    );
+    monaco.editor.setModelMarkers(document.model, 'lean', snapshot.markers);
+    document.diagnostics = snapshot.forward;
+    document.proofDiagnostics = snapshot.proofs;
+    if (document === selected) updateProofGlyphs();
+    forward = { ...params, diagnostics: snapshot.forward };
+  } else if (method === '$/lean/fileProgress') {
+    const { uri, version } = params.textDocument;
+    if (import.meta.env.VITE_IRON_LEAN_E2E === '1') run.lastProgress = params;
+    const document = documents.match(uri, version);
+    if (!document || !run.open.has(document)) return;
+    document.progress = leanProgress(params.processing, document.model);
+    document.progressVersion =
+      Array.isArray(params.processing) &&
+      document.progress.length === params.processing.length
+        ? version
+        : undefined;
+    if (synchronizedLeanDocument(run, document))
+      semantics.complete(document, version);
+    if (
+      document.progressVersion === version &&
+      document.progress.length === 0
+    ) {
+      foldingProgressCompleted(document.model);
+    }
+    if (document === selected) {
+      showProofStatus(run);
+      updateProofGlyphs();
+    }
+    if (run.open.get(document).panelEditVersion === version) return;
+    forward = { ...params, processing: document.progress };
+  }
+  if (panel.server.has(method))
+    void infoview.gotServerNotification(method, forward);
+}
+
+function receiveInlayRefresh(run) {
+  if (run && active === run && run.ready && !run.broken) {
+    refreshInlayHints();
+    if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
+      window.ironLeanTest.acceptedInlayRefreshes =
+        (window.ironLeanTest.acceptedInlayRefreshes ?? 0) + 1;
+    }
+  }
+  // Lean encodes a successful unit result as an empty JSON object.
+  return {};
+}
+
+const glyphDescriptions = {
+  checking: 'Lean is checking this line',
+  fatal: 'Lean could not check this line',
+  error: 'Lean reported an error on this line',
+  warning: 'Lean reported a warning on this line',
+  unsolved: 'Unsolved proof goals',
+  accomplished: 'Proof goals accomplished',
+};
+const statusIcons = {
+  checking: 'codicon-sync',
+  fatal: 'codicon-error',
+  error: 'codicon-error',
+  warning: 'codicon-warning',
+  unsolved: 'codicon-warning',
+};
+const accomplishedIcons = {
+  'double-checkmark': 'codicon-check-all',
+  'circled-checkmark': 'codicon-pass',
+  octopus: 'lean-glyph-octopus',
+  tada: 'lean-glyph-tada',
+};
+
+let proofGlyphTimer;
+function updateProofGlyphs() {
+  clearTimeout(proofGlyphTimer);
+  const tab = selected;
+  if (!isEditableLeanSource(tab)) {
+    glyphDecorations.clear();
+    return;
+  }
+  const run = active;
+  const version = tab.wireVersion;
+  const proof = tab.proofDiagnostics ?? [];
+  const remaining =
+    (tab.lastEditAt ?? -Infinity) +
+    proofPreferences.editDelayMs -
+    performance.now();
+  if (run && !run.broken && proof.length && remaining > 0) {
+    proofGlyphTimer = setTimeout(() => {
+      if (active === run && selected === tab && tab.wireVersion === version)
+        updateProofGlyphs();
+    }, Math.ceil(remaining));
+  }
+  const diagnostics = proofPreferences.showDiagnosticGutter
+    ? diagnosticGutter(
+        monaco.editor.getModelMarkers({
+          owner: 'lean',
+          resource: tab.model.uri,
+        }),
+        monaco.MarkerSeverity,
+      )
+    : [];
+  const glyphs = proofGlyphs(
+    remaining > 0 ? [] : proof,
+    tab.progress ?? [],
+    diagnostics,
+  );
+  glyphDecorations.set(
+    glyphs.flatMap(({ line, lane, kind }) => {
+      if (kind === 'unsolved' && !proofPreferences.showUnsolved) return [];
+      const icon =
+        kind === 'accomplished'
+          ? accomplishedIcons[proofPreferences.accomplished]
+          : statusIcons[kind];
+      if (!icon) return [];
+      const description = glyphDescriptions[kind];
+      return [
+        {
+          range: new monaco.Range(line, 1, line, 1),
+          options: {
+            description,
+            glyphMarginClassName: `codicon ${icon} lean-glyph-${kind}`,
+            glyphMargin: {
+              position:
+                lane === 'proof'
+                  ? monaco.editor.GlyphMarginLane.Right
+                  : monaco.editor.GlyphMarginLane.Left,
+            },
+            glyphMarginHoverMessage: { value: description },
+          },
+        },
+      ];
+    }),
+  );
+}
+
+function fail(run, reason) {
+  if (active !== run) return;
+  run.broken = true;
+  if (project?.id === run.projectId) project.leanFailure = reason;
+  setLanguageCapabilities();
+  semantics.configure();
+  displayConfiguration();
+  void Promise.all(documents.all().map((document) => clearDocument(document)));
+  setStatus(reason);
+  void infoview.serverStopped({ message: 'Lean server unavailable', reason });
+  updateControls();
+}
+
+function receiveStatus(run, event) {
+  if (active !== run) return;
+  if (event.kind === 'output') writeOutput(event.line);
+  if (event.kind === 'workspaceFailure')
+    fail(run, 'Lake could not load this workspace. See Lean output.');
+  if (event.kind === 'configurationChanged' && run.configurationReady)
+    void checkConfiguration(run);
+  if (event.kind === 'closed') {
+    if (!run.broken) fail(run, event.reason);
+    run.connection.dispose();
+    panel.reset();
+    void invoke('stop_lean', { session: run.session }).catch((error) =>
+      writeOutput(String(error)),
+    );
+  }
+}
+
+function stop() {
+  if (stopping) return stopping;
+  if (stopFailure) return Promise.reject(stopFailure);
+  const run = active;
+  if (!run) return Promise.resolve();
+  active = undefined;
+  const pending = stopRun(run);
+  stopping = pending;
+  const clear = () => {
+    if (stopping === pending) stopping = undefined;
+  };
+  void pending.then(clear, clear);
+  return pending;
+}
+
+async function stopRun(run) {
+  try {
+    displayConfiguration();
+    setLanguageCapabilities();
+    semantics.configure();
+    panel.reset();
+    context.restart();
+    await Promise.all(
+      documents.all().map((document) => {
+        // Monaco retains the last overlay while a semantic request is settling.
+        if (isLeanSource(document))
+          document.model.tokenization.setSemanticTokens(null, false);
+        return clearDocument(document);
+      }),
+    );
+    await infoview.changedCursorLocation(undefined);
+    if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
+      await window.ironLeanTest.beforeStopDisplay?.();
+    await infoview.serverStopped({
+      message: 'Lean server stopped',
+      reason: '',
+    });
+  } catch (error) {
+    displayOperationError(error);
+  }
+  try {
+    if (run.ready && !run.broken) {
+      try {
+        const deadline = AbortSignal.timeout(750);
+        await request(run.connection, 'shutdown', null, deadline);
+        deadline.throwIfAborted();
+        const exit =
+          import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+          window.ironLeanTest.stopExitWrite
+            ? window.ironLeanTest.stopExitWrite()
+            : run.connection.sendNotification('exit');
+        await awaitWithCancellation(exit, deadline);
+      } catch {
+        /* The host will terminate the process group. */
+      }
+    }
+    run.connection.dispose();
+  } catch (error) {
+    displayOperationError(error);
+  }
+  try {
+    if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
+      await window.ironLeanTest.beforeStopLean?.();
+    await invoke('stop_lean', { session: run.session });
+  } catch (error) {
+    writeOutput(String(error));
+    stopFailure = new Error(
+      'Lean could not be stopped. Restart Iron Lean before starting Lean again.',
+    );
+    setStatus(stopFailure.message);
+    throw stopFailure;
+  }
+}
+
+function clearDocument(document, updatePanel = resetPanelDocument) {
+  if (!isLeanSource(document)) return Promise.resolve();
+  if (updatePanel === resetPanelDocument) panel.retireDocument(document.uri);
+  document.progress = [];
+  document.diagnostics = [];
+  document.progressVersion = undefined;
+  document.proofDiagnostics = [];
+  monaco.editor.setModelMarkers(document.model, 'lean', []);
+  if (document === selected) updateProofGlyphs();
+  return updatePanel(infoview, document.uri, document.wireVersion);
+}
+
+function button(text, label, action) {
+  const control = document.createElement('button');
+  control.textContent = text;
+  control.setAttribute('aria-label', label);
+  control.addEventListener('click', () => void runAction(action));
+  return control;
+}
+
+function codicon(name, role = '') {
+  const icon = document.createElement('span');
+  icon.className = `codicon codicon-${name} ${role}`.trim();
+  icon.setAttribute('aria-hidden', 'true');
+  return icon;
+}
+
+function fileLabel(control, text) {
+  const label = document.createElement('span');
+  label.className = 'file-label';
+  label.textContent = text;
+  control.replaceChildren(codicon('file'), label);
+}
+
+function updateExplorerSelection() {
+  for (const row of element('files').querySelectorAll('button[data-file]')) {
+    if (row.dataset.file === selected?.relative && !selected.readOnly) {
+      row.setAttribute('aria-current', 'true');
+      for (
+        let folder = row.parentElement.closest('details');
+        folder;
+        folder = folder.parentElement.closest('details')
+      ) {
+        folder.open = true;
+      }
+    } else row.removeAttribute('aria-current');
+  }
+}
+
+function renderTree() {
+  const root = element('files');
+  root.replaceChildren();
+  const directories = new Map([['', root]]);
+  for (const relative of project.files) {
+    const parts = relative.split('/');
+    let prefix = '';
+    let parent = root;
+    for (const name of parts.slice(0, -1)) {
+      prefix += `${name}/`;
+      if (!directories.has(prefix)) {
+        const directory = document.createElement('details');
+        const label = document.createElement('summary');
+        const title = document.createElement('span');
+        title.className = 'file-label';
+        title.textContent = name;
+        label.title = prefix.slice(0, -1);
+        label.append(
+          codicon('chevron-right', 'tree-disclosure'),
+          codicon('folder', 'tree-closed-folder'),
+          codicon('folder-opened', 'tree-open-folder'),
+          title,
+        );
+        directory.append(label);
+        parent.append(directory);
+        directories.set(prefix, directory);
+      }
+      parent = directories.get(prefix);
+    }
+    const leaf = button(parts.at(-1), `Open ${relative}`, () =>
+      openFile(relative),
+    );
+    leaf.dataset.file = relative;
+    leaf.title = relative;
+    fileLabel(leaf, parts.at(-1));
+    parent.append(leaf);
+  }
+  updateExplorerSelection();
+}
+
+function renderTabs() {
+  element('tabs').replaceChildren(
+    ...documents.all().map((tab) => {
+      const item = document.createElement('span');
+      const name = tab.relative.split('/').at(-1);
+      const suffix = tab.readOnly
+        ? ' · Read-only'
+        : documents.dirty(tab)
+          ? ' •'
+          : '';
+      const focus = button(
+        `${name}${suffix}`,
+        `${tab.relative}${tab.readOnly ? ', Read-only' : ''}`,
+        () => {
+          if (!transition) {
+            fileActivation++;
+            selectTab(tab);
+            editor.focus();
+          }
+        },
+      );
+      focus.setAttribute('aria-current', String(tab === selected));
+      focus.title = tab.relative;
+      fileLabel(focus, `${name}${suffix}`);
+      item.append(
+        focus,
+        button('×', `Close ${tab.relative}`, () => closeTab(tab)),
+      );
+      return item;
+    }),
+  );
+  updateControls();
+}
+
+function selectTab(tab) {
+  if (selected === tab) return;
+  unicodeInput.detach();
+  if (selected) selected.viewState = editor.saveViewState();
+  selected = tab;
+  if (tab) tab.lastFocused = ++tabFocusSequence;
+  updateExplorerSelection();
+  model = tab?.model;
+  const lean = isLeanSource(tab);
+  editor.updateOptions(lean ? leanEditorDefaults : ordinaryEditorOptions);
+  leanLanguage.setActive(lean);
+  // Monaco initializes Code Actions from the model change using the current editor options.
+  editor.updateOptions({ readOnly: tab?.readOnly === true });
+  editor.setModel(model ?? null);
+  updateProofGlyphs();
+  if (tab?.viewState) editor.restoreViewState(tab.viewState);
+  unicodeInput.attach(isEditableLeanSource(tab) ? model : undefined);
+  sendCursor(true);
+  renderTabs();
+  maybeOfferTrust();
+}
+
+async function openFile(relative) {
+  if (transition || !project) return;
+  const activation = ++fileActivation;
+  const existing = documents.all().find((tab) => tab.relative === relative);
+  if (existing) {
+    selectTab(existing);
+    editor.focus();
+    return;
+  }
+  const owner = project;
+  pendingFileRead = activation;
+  try {
+    const snapshot = await invoke('read_workspace_file', {
+      id: owner.id,
+      relative,
+    });
+    if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
+      await window.ironLeanTest.beforeFileActivation?.(relative);
+    }
+    if (project !== owner || transition) return;
+    const tab = admitTab(snapshot);
+    if (activation === fileActivation) {
+      selectTab(tab);
+      editor.focus();
+    } else renderTabs();
+    if (active?.ready && !active.broken) await openLeanDocument(active, tab);
+    if (selected === tab) sendCursor(true);
+  } finally {
+    if (pendingFileRead === activation) pendingFileRead = undefined;
+    if (project === owner) maybeOfferTrust();
+  }
+}
+
+function createLeanModel(text, resource) {
+  const source = monaco.editor.createModel(text, 'lean4', resource);
+  source.updateOptions(leanModelDefaults);
+  return source;
+}
+
+function admitTab(snapshot, stagedModel) {
+  const tab = documents.open(snapshot);
+  if (!tab.model) {
+    const resource = monaco.Uri.parse(tab.uri);
+    if (isLeanSource(tab))
+      tab.model = stagedModel ?? createLeanModel(tab.text, resource);
+    else {
+      const language = tab.relative.endsWith('.lean4markdown')
+        ? 'lean4markdown'
+        : 'markdown';
+      tab.model = monaco.editor.createModel(tab.text, language, resource);
+      tab.model.detectIndentation(true, 4);
+    }
+    if (stagedModel && stagedModel.getValue() !== tab.text) {
+      documents.edit(tab, stagedModel.getValue());
+    }
+    tab.model.onDidChangeContent((event) => changeDocument(tab, event));
+  }
+  return tab;
+}
+
+function normalizeSavedTab(tab, plan) {
+  const source = tab.model;
+  const visible = selected === tab;
+  const view = visible ? editor.saveViewState() : tab.viewState;
+  const states = view?.cursorState ?? [];
+  const moved = states.map((state) => ({
+    ...state,
+    selectionStart: plan.mapPosition(state.selectionStart),
+    position: plan.mapPosition(state.position),
+  }));
+  const selections = (cursorStates) =>
+    cursorStates.map(
+      ({ selectionStart, position }) =>
+        new monaco.Selection(
+          selectionStart.lineNumber,
+          selectionStart.column,
+          position.lineNumber,
+          position.column,
+        ),
+    );
+  const target = selections(moved);
+  const group = new UndoRedoGroup();
+  const trimAutoWhitespace = source.getOptions().trimAutoWhitespace;
+  const apply = () => {
+    source.updateOptions({ trimAutoWhitespace: false });
+    try {
+      source.pushStackElement();
+      if (plan.edits.length) {
+        source.pushEditOperations(
+          selections(states),
+          plan.edits,
+          () => target,
+          group,
+        );
+        source.pushStackElement();
+      }
+      if (source.getEOL() !== '\n') {
+        // Keep the text offsets and EOL change in separate entries so Monaco
+        // replays offsets in their original EOL coordinate space on undo.
+        recordGroupedEOLChange(
+          source,
+          monaco.editor.EndOfLineSequence.LF,
+          target,
+          group,
+        );
+      }
+      if (visible && target.length) editor.setSelections(target);
+      else if (view) {
+        view.cursorState = moved;
+        if (view.viewState?.firstPosition)
+          view.viewState.firstPosition = plan.mapPosition(
+            view.viewState.firstPosition,
+          );
+      }
+    } finally {
+      source.updateOptions({ trimAutoWhitespace });
+    }
+  };
+  if (visible) unicodeInput.withoutTracking(apply);
+  else apply();
+  return tab.wireVersion;
+}
+
+async function saveTab(tab) {
+  if (tab.readOnly || !documents.canSave(tab)) return;
+  const id = project.id;
+  const plan = isLeanSource(tab) ? leanSavePlan(tab.text) : undefined;
+  try {
+    const saving = documents.save(
+      tab,
+      async (snapshot) => {
+        if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
+          await window.ironLeanTest.beforeSave?.();
+        }
+        return invoke('save_workspace_file', { id, ...snapshot });
+      },
+      plan && {
+        format: () => plan.text,
+        apply: () => normalizeSavedTab(tab, plan),
+      },
+    );
+    updateControls();
+    return await saving;
+  } catch (error) {
+    throw new Error(`Could not save ${tab.relative}: ${error}`);
+  } finally {
+    renderTabs();
+  }
+}
+
+function dialogDecision(dialog) {
+  const previous = document.activeElement;
+  return new Promise((resolve) => {
+    dialog.returnValue = 'cancel';
+    dialog.addEventListener(
+      'close',
+      () => {
+        if (['cancel', 'copied', 'inserted'].includes(dialog.returnValue)) {
+          if (
+            previous instanceof HTMLElement &&
+            previous !== document.body &&
+            previous.isConnected &&
+            !previous.matches(':disabled')
+          ) {
+            previous.focus();
+          } else if (model) editor.focus();
+        }
+        resolve(dialog.returnValue);
+      },
+      { once: true },
+    );
+    dialog.showModal();
+  });
+}
+
+function unsavedDecision() {
+  return dialogDecision(element('unsaved'));
+}
+
+function closedEditPath(uri) {
+  const url = new URL(uri);
+  const root = new URL(project.rootUri).pathname.replace(/\/?$/, '/');
+  if (
+    url.protocol !== 'file:' ||
+    url.host ||
+    url.search ||
+    url.hash ||
+    !url.pathname.startsWith(root)
+  ) {
+    throw new Error(
+      'The Lean action targets a file outside the current project.',
+    );
+  }
+  const parts = url.pathname
+    .slice(root.length)
+    .split('/')
+    .map(decodeURIComponent);
+  if (
+    parts.some(
+      (part) => !part || part === '.' || part === '..' || /[/\\\0]/.test(part),
+    )
+  ) {
+    throw new Error('Lean returned an invalid project file URI.');
+  }
+  return parts.join('/');
+}
+
+async function workspaceEditTarget(lease, { uri, version, edits }, rename) {
+  const tab = documents.get(uri);
+  const original = lease.opened.get(uri);
+  if (tab) {
+    const wire = tab.wireVersion;
+    if (
+      !isEditableLeanSource(tab) ||
+      lease.run.open.get(tab)?.version !== wire ||
+      (version != null
+        ? version !== wire
+        : original?.tab !== tab ||
+          original.version !== wire ||
+          original.synchronized !== wire)
+    ) {
+      throw new Error(
+        `The Lean edit target is read-only or has changed: ${tab.relative}.`,
+      );
+    }
+    const modelVersion = tab.model.getVersionId();
+    return {
+      uri,
+      tab,
+      relative: tab.relative,
+      source: tab.model,
+      edits: normalizeTextEdits(edits, tab.model),
+      current: () =>
+        documents.match(uri, wire) === tab &&
+        tab.model.getVersionId() === modelVersion &&
+        lease.run.open.get(tab)?.version === wire,
+    };
+  }
+  if (original || version != null)
+    throw new Error(
+      'A versioned or previously open Lean edit target has changed.',
+    );
+  const relative = closedEditPath(uri);
+  if (!isLeanPath(relative))
+    throw new Error('Lean actions can only edit Lean source files.');
+  const read = () => invoke('read_workspace_file', { id: lease.id, relative });
+  const snapshot = await read();
+  if (snapshot.uri !== uri || !isLeanPath(snapshot.relative))
+    throw new Error(`The Lean edit target is not canonical: ${relative}.`);
+  const source = closedEditSource(snapshot.text, relative);
+  const resource = monaco.Uri.parse(uri);
+  const current = () => {
+    if (hasEditHistory(resource))
+      throw new Error(
+        `Open ${relative} before retrying this Lean action; the file has retained undo history.`,
+      );
+    return !documents.get(uri) && !monaco.editor.getModel(resource);
+  };
+  const normalized = normalizeTextEdits(edits, source);
+  if (rename) verifyClosedRename(source, edits, rename.spelling, snapshot);
+  if (normalized.length && !current())
+    throw new Error(`The Lean edit target has changed: ${relative}.`);
+  return {
+    uri,
+    relative,
+    source,
+    resource,
+    snapshot,
+    read,
+    current,
+    edits: normalized,
+  };
+}
+
+function renderWorkspaceEditPreview(targets) {
+  element('workspace-edit-files').replaceChildren(
+    ...targets.map((target) => {
+      const section = document.createElement('section');
+      const title = document.createElement('h3');
+      title.textContent = target.relative;
+      section.append(title);
+      if (target.snapshot) {
+        const basis = document.createElement('p');
+        basis.textContent =
+          'Lean did not supply a base version. Applying uses the disk snapshot shown here.';
+        section.append(basis);
+      }
+      for (const { range, text } of target.edits) {
+        const change = document.createElement('pre');
+        change.textContent = `Line ${range.startLineNumber}, column ${range.startColumn}\nBefore: ${target.source.getValueInRange(range) || '(empty)'}\nAfter: ${text || '(empty)'}`;
+        section.append(change);
+      }
+      return section;
+    }),
+  );
+}
+
+function updateWorkspaceEditOverflow() {
+  if (!element('workspace-edit-preview').open) return;
+  const files = element('workspace-edit-files');
+  const hint = element('workspace-edit-scroll');
+  hint.hidden = true;
+  hint.hidden = files.scrollHeight <= files.clientHeight;
+}
+
+function commitWorkspaceEdit(lease, targets) {
+  const staged = [];
+  unicodeInput.withoutTracking(() => {
+    applyingWorkspaceEdit = true;
+    try {
+      const buffers = targets.map((target) => {
+        if (target.tab) return { model: target.tab.model, edits: target.edits };
+        if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
+          window.ironLeanTest.beforeWorkspaceModel?.(staged.length);
+        const source = createLeanModel(target.snapshot.text, target.resource);
+        staged.push({ target, source });
+        if (source.getValue() !== target.snapshot.text) {
+          throw new Error(
+            `Monaco could not preserve the disk text of ${target.relative}.`,
+          );
+        }
+        return { model: source, edits: target.edits };
+      });
+      editWorkspaceBuffers(
+        buffers,
+        editor,
+        import.meta.env.VITE_IRON_LEAN_E2E === '1'
+          ? window.ironLeanTest.beforeWorkspaceEdit
+          : undefined,
+      );
+    } catch (error) {
+      for (const { source } of staged) source.dispose();
+      for (const { tab } of targets) {
+        if (!tab) continue;
+        const opened = lease.run.open.get(tab);
+        // Undo restores Monaco’s alternative version but advances its event version.
+        if (
+          opened?.alternativeVersion === tab.model.getAlternativeVersionId() &&
+          opened.eol === tab.model.getEOL()
+        ) {
+          opened.modelVersion = tab.model.getVersionId();
+        }
+        const snapshot = leanDiagnostics(
+          tab.diagnostics,
+          tab.model,
+          monaco.MarkerSeverity,
+        );
+        monaco.editor.setModelMarkers(tab.model, 'lean', snapshot.markers);
+      }
+      updateProofGlyphs();
+      throw error;
+    } finally {
+      applyingWorkspaceEdit = false;
+    }
+  });
+
+  for (const { tab } of targets) {
+    if (tab) changeDocument(tab);
+  }
+  const opened = staged.map(({ target, source }) =>
+    admitTab(target.snapshot, source),
+  );
+  renderTabs();
+  return Promise.all(opened.map((tab) => openLeanDocument(lease.run, tab)));
+}
+
+function applyWorkspaceEdit(lease, reply, rename) {
+  if (!reply.length) throw new Error('Lean did not return any text changes.');
+  return projectTransition(async (owner) => {
+    const verify = (targets) => {
+      if (
+        !lease.current(owner) ||
+        !targets.every((target) => target.current())
+      ) {
+        throw new Error(
+          'The Lean workspace edit targets have changed. Request the action again.',
+        );
+      }
+    };
+    try {
+      const prepared = await Promise.all(
+        reply.map((target) => workspaceEditTarget(lease, target, rename)),
+      );
+      const targets = prepared.filter(({ edits }) => edits.length > 0);
+      if (!targets.length)
+        throw new Error('Lean did not return any text changes.');
+      verify(targets);
+      if (targets.length !== 1 || targets[0].uri !== lease.uri) {
+        renderWorkspaceEditPreview(targets);
+        const decision = dialogDecision(element('workspace-edit-preview'));
+        updateWorkspaceEditOverflow();
+        if ((await decision) !== 'apply') return;
+      }
+      await Promise.all(
+        targets
+          .filter(({ snapshot }) => snapshot)
+          .map(async (target) => {
+            const current = await target.read();
+            if (
+              current.uri !== target.uri ||
+              current.revision !== target.snapshot.revision ||
+              current.text !== target.snapshot.text
+            ) {
+              throw new Error(`The file changed on disk: ${target.relative}.`);
+            }
+          }),
+      );
+      verify(targets);
+      await commitWorkspaceEdit(lease, targets);
+      return true;
+    } finally {
+      element('workspace-edit-files').replaceChildren();
+      if (model) editor.focus();
+    }
+  });
+}
+
+async function resolveUnsaved(tabs) {
+  await Promise.allSettled(tabs.map((tab) => tab.saving));
+  if (!tabs.some((tab) => documents.dirty(tab))) return true;
+  const decision = await unsavedDecision();
+  if (decision === 'discard') return true;
+  if (decision !== 'save') return false;
+  return saveAll(tabs);
+}
+
+async function saveAll(tabs = documents.all()) {
+  const owner = project;
+  const scope = transition;
+  const epoch = transitionEpoch;
+  const current = () =>
+    owner === project && scope === transition && epoch === transitionEpoch;
+  const versions = tabs.map((tab) => tab.wireVersion);
+  const hasNewerEdits = () =>
+    tabs.some((tab, index) => tab.wireVersion !== versions[index]);
+  for (const [index, tab] of tabs.entries()) {
+    if (!current()) return false;
+    if (hasNewerEdits()) break;
+    const normalizedVersion = await saveTab(tab);
+    if (normalizedVersion !== undefined) versions[index] = normalizedVersion;
+  }
+  if (!current()) return false;
+  if (hasNewerEdits() || tabs.some((tab) => documents.dirty(tab))) {
+    setStatus('Newer edits remain unsaved.');
+    return false;
+  }
+  return true;
+}
+
+async function projectTransition(operation) {
+  if (transition) return;
+  transition = Symbol('project transition');
+  transitionEpoch++;
+  updateControls();
+  try {
+    return await operation(transition);
+  } finally {
+    transition = false;
+    editor.updateOptions({ readOnly: selected?.readOnly === true });
+    updateControls();
+    problems.restoreFocus();
+    maybeOfferTrust();
+  }
+}
+
+async function openProject(path) {
+  if (installing) return;
+  return projectTransition(async () => {
+    const candidate = await invoke('prepare_workspace', { path });
+    if (!candidate || !(await resolveUnsaved(documents.all()))) return;
+    editor.updateOptions({ readOnly: true });
+    const hadLean = Boolean(active || stopping);
+    await stop();
+    if (hadLean) setStatus('Lean is not running.');
+    await invoke('commit_workspace', {
+      id: candidate.id,
+      previous: project?.id,
+    });
+    selectTab(undefined);
+    for (const tab of documents.all()) {
+      documents.close(tab);
+      tab.model.dispose();
+    }
+    project = candidate;
+    renderTabs();
+    renderTree();
+    element('project').textContent = project.path.split('/').at(-1);
+    element('project').title = project.path;
+    element('welcome').hidden = true;
+    missingToolchain = undefined;
+    setStatus('Project opened. Choose a file to begin.');
+  });
+}
+
+async function closeTab(tab) {
+  return projectTransition(async () => {
+    if (!(await resolveUnsaved([tab]))) return;
+    editor.updateOptions({ readOnly: true });
+    documents.close(tab);
+    // Let InfoView unmount the retired cursor before switching to the next tab.
+    const reset =
+      selected === tab
+        ? flushSync(() => clearDocument(tab))
+        : clearDocument(tab);
+    if (selected === tab) {
+      const recent = documents
+        .all()
+        .reduce(
+          (previous, candidate) =>
+            (candidate.lastFocused ?? 0) >= (previous?.lastFocused ?? 0)
+              ? candidate
+              : previous,
+          undefined,
+        );
+      selectTab(recent);
+    }
+    const run = active;
+    const close = run?.open.delete(tab)
+      ? notify(
+          run,
+          'textDocument/didClose',
+          { textDocument: { uri: tab.uri } },
+          { forwardToPanel: false },
+        )
+      : undefined;
+    await reset;
+    tab.model.dispose();
+    renderTabs();
+    await close;
+  });
+}
+
+async function startLean() {
+  const owner = project;
+  if (owner?.trust !== 'trusted') return;
+  owner.leanFailure = undefined;
+  missingToolchain = undefined;
+  await stop();
+  if (owner !== project || transition) return;
+  const run = {
+    session: context.restart(),
+    projectId: owner.id,
+    ready: false,
+    broken: false,
+    open: new Map(),
+  };
+  Object.assign(
+    run,
+    leanConnection(run.session, (event) => receiveStatus(run, event)),
+  );
+  active = run;
+  run.connection.onNotification((method, params) => {
+    if (
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      method === '$/ironLeanTest/sequence'
+    ) {
+      run.testBurst?.sequence.push(params.index);
+      return;
+    }
+    if (
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      method === '$/lean/fileProgress' &&
+      window.ironLeanTest.ignoreLiveProgress
+    )
+      return;
+    if (
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      method === 'textDocument/publishDiagnostics' &&
+      window.ironLeanTest.ignoreLiveDiagnostics
+    )
+      return;
+    receiveNotification(run, method, params);
+  });
+  run.connection.onRequest('workspace/applyEdit', () => ({
+    applied: false,
+    failureReason: 'InfoView cannot apply workspace edits.',
+  }));
+  run.connection.onRequest('workspace/inlayHint/refresh', () =>
+    receiveInlayRefresh(run),
+  );
+  run.connection.listen();
+  setStatus('Checking the project toolchain…');
+  try {
+    const result = await invoke('start_lean', {
+      id: owner.id,
+      session: run.session,
+      events: run.events,
+    });
+    if (active !== run) return;
+    if (result.kind === 'missing') {
+      await stop();
+      if (project !== owner) return;
+      missingToolchain = result.name;
+      setStatus(
+        `Toolchain required: ${result.name} (project declares ${result.declared})`,
+      );
+      return;
+    }
+    run.toolchain = result.name;
+    if (!run.broken)
+      setStatus(
+        `Starting ${result.name} (project declares ${result.declared})…`,
+      );
+    if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
+      await window.ironLeanTest.beforeInitialize?.();
+    const initialized = await request(
+      run.connection,
+      'initialize',
+      {
+        processId: null,
+        rootUri: owner.rootUri,
+        workspaceFolders: [
+          { uri: owner.rootUri, name: owner.path.split('/').at(-1) },
+        ],
+        capabilities: {
+          general: { positionEncodings: ['utf-16'] },
+          workspace: { inlayHint: { refreshSupport: true } },
+          lean: { rpcWireFormat: 'v1', silentDiagnosticSupport: true },
+          textDocument: {
+            completion: {
+              completionItem: {
+                insertReplaceSupport: true,
+                snippetSupport: true,
+              },
+            },
+            definition: { linkSupport: true },
+            foldingRange: { lineFoldingOnly: true },
+            codeAction: leanCodeActionCapabilities,
+            signatureHelp: leanSignatureCapabilities,
+            semanticTokens: leanSemanticCapabilities,
+          },
+        },
+        initializationOptions: { hasWidgets: true },
+      },
+      AbortSignal.timeout(
+        import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+          window.ironLeanTest.stallInitialize
+          ? 750
+          : 20_000,
+      ),
+    );
+    if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
+      run.handshakeCompleted = true;
+    if (active !== run || run.broken) return;
+    if (
+      initialized.capabilities.positionEncoding &&
+      initialized.capabilities.positionEncoding !== 'utf-16'
+    ) {
+      throw new Error('Iron Lean supports only UTF-16 LSP positions.');
+    }
+    const sync = initialized.capabilities.textDocumentSync;
+    run.sync = typeof sync === 'number' ? sync : sync?.change;
+    if (run.sync !== 1 && run.sync !== 2)
+      throw new Error('Lean does not support document changes.');
+    await run.connection.sendNotification('initialized', {});
+    await infoview.serverStopped(undefined);
+    await infoview.serverRestarted(initialized);
+    if (active !== run || run.broken) return;
+    run.ready = true;
+    run.capabilities = initialized.capabilities;
+    setLanguageCapabilities(initialized.capabilities);
+    semantics.configure(initialized.capabilities.semanticTokensProvider);
+    await Promise.all(documents.all().map((tab) => openLeanDocument(run, tab)));
+    if (active !== run || run.broken) return;
+    run.configurationReady = true;
+    await checkConfiguration(run, true);
+    if (active !== run || run.broken) return;
+    sendCursor(true);
+  } catch (error) {
+    if (active !== run) return;
+    const reason = run.broken ? element('status').textContent : String(error);
+    await stop();
+    if (owner !== project) return;
+    owner.leanFailure = reason;
+    setStatus(reason);
+    await infoview.serverStopped({
+      message: 'Lean server unavailable',
+      reason,
+    });
+  }
+}
+
+function synchronizedLeanDocument(run, tab) {
+  const opened = run?.open.get(tab);
+  return (
+    run?.ready &&
+    !run.broken &&
+    opened &&
+    !opened.opening &&
+    opened.version === tab.wireVersion
+  );
+}
+
+async function openLeanDocument(run, tab, dependencyBuildMode) {
+  if (
+    !isEditableLeanSource(tab) ||
+    active !== run ||
+    run.broken ||
+    run.open.has(tab) ||
+    documents.get(tab.uri) !== tab
+  )
+    return;
+  const opened = {
+    version: tab.wireVersion,
+    modelVersion: tab.model.getVersionId(),
+    alternativeVersion: tab.model.getAlternativeVersionId(),
+    eol: tab.model.getEOL(),
+    opening: true,
+  };
+  run.open.set(tab, opened);
+  opened.pending = notify(run, 'textDocument/didOpen', {
+    textDocument: {
+      uri: tab.uri,
+      languageId: 'lean4',
+      version: tab.wireVersion,
+      text: tab.model.getValue(),
+    },
+    dependencyBuildMode,
+  }).then(async () => {
+    if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
+      await window.ironLeanTest.beforeDocumentOpen?.(tab.uri);
+    }
+    if (active !== run || run.broken || run.open.get(tab) !== opened) return;
+    opened.opening = false;
+    if (synchronizedLeanDocument(run, tab))
+      semantics.complete(tab, opened.version);
+    updateControls();
+    if (selected === tab && run.capabilities?.foldingRangeProvider)
+      refreshStickyScroll();
+  });
+  await opened.pending;
+}
+
+function infoviewEditFrames() {
+  if (
+    import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+    window.ironLeanTest.infoviewEditFrames
+  ) {
+    return window.ironLeanTest.infoviewEditFrames();
+  }
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  });
+}
+
+editor.onDidChangeCursorPosition(() => sendCursor());
+function changeDocument(tab, event) {
+  if (applyingWorkspaceEdit) return;
+  documents.edit(tab, tab.model.getValue());
+  renderTabs();
+  const run = active;
+  const opened = run?.open.get(tab);
+  if (run?.ready && !run.broken && opened) {
+    const textDocument = {
+      uri: tab.uri,
+      version: tab.wireVersion,
+    };
+    const modelVersion = tab.model.getVersionId();
+    const nextEdit =
+      event?.versionId === modelVersion &&
+      opened.modelVersion + 1 === modelVersion;
+    const contentChanges = leanContentChanges(
+      run.sync,
+      tab.text,
+      nextEdit ? event : undefined,
+      opened.eol,
+    );
+    opened.modelVersion = modelVersion;
+    opened.alternativeVersion = tab.model.getAlternativeVersionId();
+    opened.eol = tab.model.getEOL();
+    opened.panelEditVersion = textDocument.version;
+    // The pinned renderer observes progress coverage, not version, at the caret.
+    const reset = clearDocument(tab, (panel, uri, version) =>
+      clearPanelDocument(panel, uri, version, [
+        {
+          kind: 1,
+          range: {
+            start: { line: 0, character: 0 },
+            end: { line: tab.model.getLineCount(), character: 0 },
+          },
+        },
+      ]),
+    );
+    const panelFrames = infoviewEditFrames();
+    const updated = notify(run, 'textDocument/didChange', {
+      textDocument,
+      contentChanges,
+    });
+    opened.pending = Promise.all([reset, updated])
+      .then(async () => {
+        if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
+          await window.ironLeanTest.beforeDocumentSync?.(textDocument);
+        if (
+          active !== run ||
+          run.open.get(tab) !== opened ||
+          tab.wireVersion !== textDocument.version
+        )
+          return;
+        opened.version = textDocument.version;
+        if (synchronizedLeanDocument(run, tab))
+          semantics.complete(tab, opened.version);
+        if (selected === tab) sendCursor(true);
+        updateControls();
+      })
+      .catch((error) => fail(run, String(error)));
+    void Promise.all([opened.pending, panelFrames])
+      .then(() => {
+        if (
+          active !== run ||
+          run.broken ||
+          run.open.get(tab) !== opened ||
+          opened.panelEditVersion !== textDocument.version ||
+          !synchronizedLeanDocument(run, tab)
+        )
+          return;
+        opened.panelEditVersion = undefined;
+        if (panel.server.has('$/lean/fileProgress')) {
+          return infoview.gotServerNotification('$/lean/fileProgress', {
+            textDocument,
+            processing: tab.progress,
+          });
+        }
+      })
+      .catch(displayOperationError);
+  }
+  if (selected === tab) sendCursor();
+}
+
+function toggleBottomPanel(view) {
+  if (!project || transition) return;
+  bottomView = bottomView === view ? undefined : view;
+  for (const [panel, control] of [
+    ['problems', 'problems-button'],
+    ['output', 'output-button'],
+  ]) {
+    element(`lean-${panel}`).hidden = bottomView !== panel;
+    element(control).setAttribute(
+      'aria-expanded',
+      String(bottomView === panel),
+    );
+  }
+  updateControls();
+  if (bottomView === 'problems') problems.focusFirst();
+  else if (bottomView === 'output') element('output-button').focus();
+  else if (model) editor.focus();
+}
+
+function toggleLeanInfoView() {
+  if (transition) return;
+  setLeanInfoViewVisible(element('proof-pane').hidden);
+}
+
+function setLeanInfoViewVisible(visible) {
+  const pane = element('proof-pane');
+  if (pane.hidden === !visible) return;
+  const focused = pane.contains(document.activeElement);
+  pane.hidden = !visible;
+  if (pane.hidden && focused) {
+    if (model) editor.focus();
+    else element(project ? 'problems-button' : 'welcome-open').focus();
+  }
+  updateControls();
+}
+
+function canUseInfoViewDisplay(kind) {
+  return (
+    !transition &&
+    !toolsBusy() &&
+    project?.trust === 'trusted' &&
+    active?.projectId === project.id &&
+    isEditableLeanSource(selected) &&
+    synchronizedLeanDocument(active, selected) &&
+    (kind !== 'toggleExpectedType' ||
+      infoviewConfig.expectedTypeVisibility !== 'Hidden')
+  );
+}
+
+function infoViewDisplay(kind) {
+  if (!canUseInfoViewDisplay(kind)) return;
+  if (
+    kind === 'showGoal' ||
+    kind === 'toggleAllMessages' ||
+    kind === 'togglePin'
+  )
+    setLeanInfoViewVisible(true);
+  if (kind !== 'showGoal') return infoview.requestedAction({ kind });
+}
+
+function updateControls() {
+  if (!menuReady) {
+    element('welcome-open').disabled = true;
+    return;
+  }
+  const checked = [];
+  if (!element('proof-pane').hidden) checked.push('view-lean-infoview');
+  if (bottomView === 'output') checked.push('view-lean-output');
+  if (bottomView === 'problems') checked.push('view-problems');
+  const find = FindController.get(editor)?.getState();
+  const enabled = [];
+  if (!transition && !installing)
+    enabled.push('file-open-project', 'file-close-window', 'quit-iron-lean');
+  if (!transition && !installing && !toolsBusy()) enabled.push('app-settings');
+  if (!transition) {
+    enabled.push('view-lean-infoview');
+    enabled.push('lean-find-symbol', 'lean-copy-symbol');
+    if (isEditableLeanSource(selected)) enabled.push('lean-insert-symbol');
+  }
+  if (!transition && selected) {
+    enabled.push('file-close-editor', 'edit-find');
+    if (!selected.readOnly && documents.canSave(selected))
+      enabled.push('file-save');
+    if (find?.isRevealed && find.searchString)
+      enabled.push('edit-find-next', 'edit-find-previous');
+    if (active?.capabilities?.definitionProvider && captureEditor(model))
+      enabled.push('go-definition');
+    if (unicodeInput.canConvert()) enabled.push('lean-convert-abbreviation');
+    if (active?.goals?.length && captureEditor(model))
+      enabled.push('lean-copy-proof-comment');
+    if (canUseInfoViewDisplay()) {
+      enabled.push(
+        'lean-show-goal',
+        'lean-toggle-all-messages',
+        'lean-toggle-live-updates',
+        'lean-toggle-pin',
+      );
+      if (canUseInfoViewDisplay('toggleExpectedType'))
+        enabled.push('lean-toggle-expected-type');
+    }
+  }
+  if (
+    !transition &&
+    documents.all().some((tab) => !tab.readOnly && documents.dirty(tab))
+  )
+    enabled.push('file-save-all');
+  if (!transition && project) {
+    enabled.push('view-lean-output', 'view-problems');
+    if (!toolsBusy() && canRequestLean())
+      enabled.push(
+        active?.ready && !active.broken ? 'lean-restart' : 'lean-start',
+      );
+    if (canStopLean()) enabled.push('lean-stop');
+    if (canRestartLeanFile(selected?.uri)) enabled.push('lean-restart-file');
+  }
+  const projection = JSON.stringify([enabled, checked]);
+  if (projection !== fileMenuState) {
+    fileMenuState = projection;
+    void invoke('set_file_menu', {
+      revision: ++fileMenuRevision,
+      enabled,
+      checked,
+    }).catch(displayOperationError);
+  }
+  element('welcome-open').disabled = transition || installing;
+  element('problems-button').disabled = transition || !project;
+  element('output-button').disabled = transition || !project;
+  renderLeanContext();
+}
+
+async function runAction(handler) {
+  try {
+    return await handler();
+  } catch (error) {
+    displayOperationError(error);
+  } finally {
+    updateControls();
+  }
+}
+
+function action(id, handler) {
+  element(id).addEventListener('click', () => void runAction(handler));
+}
+
+function toolsBusy() {
+  return Boolean(project && toolOwner === project);
+}
+
+async function withTools(operation, installs = false) {
+  const owner = project;
+  if (toolsBusy() || transition || !owner) return;
+  toolOwner = owner;
+  if (installs) installing = true;
+  updateControls();
+  try {
+    await operation();
+  } finally {
+    if (toolOwner === owner) toolOwner = undefined;
+    if (installs) installing = false;
+    updateControls();
+  }
+}
+
+function canRequestLean() {
+  return (
+    !stopFailure &&
+    (project?.trust === 'trusted' || documents.all().some(isEditableLeanSource))
+  );
+}
+
+function canStopLean() {
+  return (
+    !transition &&
+    !toolsBusy() &&
+    active?.ready &&
+    !active.broken &&
+    active.projectId === project?.id
+  );
+}
+
+function stopLean() {
+  if (!canStopLean()) return;
+  const owner = project;
+  return withTools(async () => {
+    if (element('infoview').contains(document.activeElement)) editor.focus();
+    setStatus('Stopping Lean…');
+    await stop();
+    if (project === owner) setStatus('Lean stopped.');
+  });
+}
+
+function canRestartLeanFile(uri) {
+  return (
+    !transition &&
+    !toolsBusy() &&
+    project?.trust === 'trusted' &&
+    active?.projectId === project.id &&
+    isEditableLeanSource(selected) &&
+    selected.uri === uri &&
+    synchronizedLeanDocument(active, selected) &&
+    !documents.all().some((tab) => tab.saving)
+  );
+}
+
+function restartLeanFile(uri) {
+  if (!canRestartLeanFile(uri)) return;
+  const run = active;
+  const tab = selected;
+  return projectTransition(async () => {
+    if (element('infoview').contains(document.activeElement)) editor.focus();
+    editor.updateOptions({ readOnly: true });
+    const deadline = AbortSignal.timeout(2_000);
+    run.open.delete(tab);
+    context.clear();
+    documents.advanceVersion(tab);
+    tab.model.tokenization.setSemanticTokens(null, false);
+    resetFileAnnotations();
+    try {
+      await awaitWithCancellation(clearDocument(tab), deadline);
+      deadline.throwIfAborted();
+      await awaitWithCancellation(
+        notify(
+          run,
+          'textDocument/didClose',
+          { textDocument: { uri } },
+          { forwardToPanel: false },
+        ),
+        deadline,
+      );
+      if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
+        await awaitWithCancellation(
+          window.ironLeanTest.beforeRestartFileOpen?.(),
+          deadline,
+        );
+      }
+      deadline.throwIfAborted();
+      if (active !== run || run.broken) return;
+      await awaitWithCancellation(openLeanDocument(run, tab, 'once'), deadline);
+      if (active !== run || run.broken) return;
+      sendCursor(true);
+      refreshInlayHints();
+    } catch (error) {
+      if (active === run && !run.broken)
+        fail(run, `Could not restart ${tab.relative}: ${error}`);
+    }
+  });
+}
+
+function maybeOfferTrust() {
+  if (
+    transition ||
+    !project ||
+    project.trust !== undefined ||
+    pendingFileRead === fileActivation
+  )
+    return;
+  const firstEditable = documents.all().find(isEditableLeanSource);
+  if (!firstEditable) return;
+  if (!selected) selectTab(firstEditable);
+  else void runAction(requestLean);
+}
+
+async function requestLean() {
+  const owner = project;
+  if (!owner || transition || toolsBusy() || !canRequestLean()) return;
+  if (owner.trust === 'trusted') return withTools(startLean);
+  owner.trust = 'offered';
+  setStatus('Project trust required to check proofs.');
+  element('trust-project-name').textContent = owner.path.split('/').at(-1);
+  element('trust-project-path').textContent = owner.path;
+  const decision = await projectTransition(() =>
+    dialogDecision(element('trust-dialog')),
+  );
+  if (project !== owner) return;
+  if (selected) editor.focus();
+  if (decision === 'trust') {
+    owner.trust = 'trusted';
+    return withTools(startLean);
+  }
+  owner.trust = 'deferred';
+  setStatus('Lean is not running.');
+  updateControls();
+}
+
+async function installToolchain(owner) {
+  const expected = missingToolchain;
+  if (
+    owner !== project ||
+    owner.trust !== 'trusted' ||
+    !expected ||
+    transition ||
+    toolsBusy()
+  )
+    return;
+  element('install-question').textContent = `Install ${expected} with elan?`;
+  const decision = await projectTransition(() =>
+    dialogDecision(element('install-consent')),
+  );
+  if (decision !== 'install' || owner !== project) return;
+  await withTools(async () => {
+    setStatus(`Installing ${expected}…`);
+    await invoke('install_toolchain', { id: owner.id, expected });
+    if (project === owner) await startLean();
+  }, true);
+}
+
+function renderLeanContext() {
+  const pane = element('lean-context');
+  element('infoview').hidden = !(
+    active?.ready &&
+    !active.broken &&
+    isEditableLeanSource(selected)
+  );
+  const owner = project;
+  const view =
+    !owner || toolsBusy()
+      ? ''
+      : owner.trust === 'deferred'
+        ? 'deferred'
+        : missingToolchain
+          ? 'install'
+          : owner.leanFailure
+            ? 'failure'
+            : active?.ready && !element('configuration').hidden
+              ? 'configuration'
+              : '';
+  const key = JSON.stringify([
+    owner?.id,
+    view,
+    missingToolchain,
+    owner?.leanFailure,
+  ]);
+  if (key === leanContextKey) return;
+  leanContextKey = key;
+  pane.replaceChildren();
+  pane.hidden = !view;
+  if (!view) return;
+  const title = document.createElement('h2');
+  const copy = document.createElement('p');
+  const actions = document.createElement('div');
+  actions.className = 'lean-actions';
+  const add = (id, label, handler) => {
+    const control = button(label, label, async () => {
+      if (project === owner && !transition && !toolsBusy()) await handler();
+    });
+    control.id = id;
+    actions.append(control);
+  };
+  if (view === 'deferred') {
+    title.textContent = 'Lean is not running';
+    copy.textContent =
+      'Editing and saving remain available. Use Lean → Start Lean when you are ready.';
+  } else if (view === 'install') {
+    title.textContent = 'Lean toolchain required';
+    copy.textContent = missingToolchain;
+    add('install', 'Install Toolchain…', () => installToolchain(owner));
+  } else {
+    title.textContent =
+      view === 'failure'
+        ? 'Lean could not check this project'
+        : 'Project configuration changed';
+    copy.textContent =
+      view === 'failure'
+        ? owner.leanFailure
+        : 'Restart Lean to use the current Lake configuration.';
+    add(
+      'retry-lean',
+      view === 'failure' ? 'Retry Lean' : 'Restart Lean',
+      requestLean,
+    );
+  }
+  pane.append(title, copy, actions);
+}
+
+function editorAction(id) {
+  if (!selected || transition) return;
+  editor.focus();
+  return editor.getAction(id)?.run();
+}
+
+const commands = {
+  'app-settings': () =>
+    !transition &&
+    !installing &&
+    !toolsBusy() &&
+    editorSettings.open((dialog) =>
+      projectTransition(() => dialogDecision(dialog)),
+    ),
+  'file-open-project': () => openProject(),
+  'file-save': () => selected && !transition && saveTab(selected),
+  'file-save-all': () => !transition && saveAll(),
+  'file-close-editor': () => selected && closeTab(selected),
+  'edit-find': () => editorAction('actions.find'),
+  'edit-find-next': () => editorAction('editor.action.nextMatchFindAction'),
+  'edit-find-previous': () =>
+    editorAction('editor.action.previousMatchFindAction'),
+  'go-definition': () =>
+    captureEditor(model) && editorAction('editor.action.revealDefinition'),
+  'view-lean-output': () => toggleBottomPanel('output'),
+  'view-problems': () => toggleBottomPanel('problems'),
+  'view-lean-infoview': toggleLeanInfoView,
+  'lean-start': requestLean,
+  'lean-restart': requestLean,
+  'lean-stop': stopLean,
+  'lean-restart-file': () => restartLeanFile(selected?.uri),
+  'lean-show-goal': () => infoViewDisplay('showGoal'),
+  'lean-toggle-all-messages': () => infoViewDisplay('toggleAllMessages'),
+  'lean-toggle-expected-type': () => infoViewDisplay('toggleExpectedType'),
+  'lean-toggle-live-updates': () => infoViewDisplay('togglePaused'),
+  'lean-toggle-pin': () => infoViewDisplay('togglePin'),
+  'lean-copy-proof-comment': copyProofComment,
+  'lean-convert-abbreviation': () =>
+    !transition && unicodeInput.canConvert() && unicodeInput.convert(),
+  'lean-find-symbol': () => openSymbolPicker('find'),
+  'lean-insert-symbol': () => openSymbolPicker('insert'),
+  'lean-copy-symbol': () => openSymbolPicker('copy'),
+};
+
+void Promise.all([
+  listen('file-command', ({ payload }) => {
+    if (Object.hasOwn(commands, payload)) void runAction(commands[payload]);
+  }),
+  editorSettings.load(),
+])
+  .then(() => {
+    menuReady = true;
+    updateControls();
+  })
+  .catch(displayOperationError);
+action('welcome-open', commands['file-open-project']);
+element('dismiss-operation-error').addEventListener(
+  'click',
+  dismissOperationError,
+);
+window.addEventListener('resize', updateNotificationScrollTarget);
+window.addEventListener('resize', updateWorkspaceEditOverflow);
+window.addEventListener(
+  'keydown',
+  (event) => {
+    if (
+      !menuReady ||
+      transition ||
+      event.isComposing ||
+      event.code !== 'Backslash' ||
+      !event.metaKey ||
+      !event.altKey ||
+      event.shiftKey ||
+      event.ctrlKey
+    )
+      return;
+    event.preventDefault();
+    void runAction(() =>
+      openSymbolPicker(
+        editor.hasTextFocus() && isEditableLeanSource(selected)
+          ? 'insert'
+          : 'copy',
+      ),
+    );
+  },
+  { capture: true },
+);
+action('problems-button', commands['view-problems']);
+action('output-button', commands['view-lean-output']);
+FindController.get(editor)?.getState().onFindReplaceStateChange(updateControls);
+
+const appWindow = getCurrentWindow();
+void appWindow.onCloseRequested((event) => {
+  event.preventDefault();
+  if (installing) return;
+  void runAction(() =>
+    projectTransition(async () => {
+      if (!(await resolveUnsaved(documents.all()))) return;
+      editor.updateOptions({ readOnly: true });
+      await stop().catch(displayOperationError);
+      await appWindow.destroy();
+    }),
+  );
+});

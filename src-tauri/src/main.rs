@@ -1,0 +1,1014 @@
+use iron_lean::{
+    effective_toolchain, ipc_message, lake_command, lake_reported_fallback,
+    preferences::Preferences,
+    startup_log::read_startup_log,
+    workspace::{Configuration, ReadOnlyRoot, Snapshot, Workspace, CONFIGURATION_FILES},
+    LeanInput, ServerLifecycle, Toolchain,
+};
+use lsp_server::Message;
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::Serialize;
+use std::{
+    collections::BTreeMap,
+    env,
+    io::BufReader,
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{
+    ipc::Channel,
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
+    AppHandle, Emitter, Manager, State, Url,
+};
+
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Project {
+    id: u32,
+    path: PathBuf,
+    root_uri: String,
+    files: Vec<String>,
+}
+
+fn preferences_store(app: &AppHandle) -> Result<Preferences> {
+    let path = if cfg!(feature = "e2e") {
+        env::var_os("IRON_LEAN_PREFS_HOME").map(PathBuf::from)
+    } else {
+        None
+    };
+    let directory = match path {
+        Some(path) => path,
+        None => app
+            .path()
+            .app_config_dir()
+            .map_err(|error| error.to_string())?,
+    };
+    Ok(Preferences::new(directory.join("preferences.json")))
+}
+
+#[tauri::command]
+fn load_preferences(app: AppHandle) -> Result<Option<String>> {
+    preferences_store(&app)?
+        .load()
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn save_preferences(
+    app: AppHandle,
+    record: String,
+    expected: Option<String>,
+    reset: bool,
+) -> Result<()> {
+    preferences_store(&app)?
+        .save(&record, expected.as_deref(), reset)
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Default)]
+struct Projects {
+    next_id: u32,
+    active: Option<(u32, Workspace)>,
+    candidate: Option<(u32, Workspace)>,
+}
+
+impl Projects {
+    fn active(&self, id: u32) -> Result<&Workspace> {
+        self.active
+            .as_ref()
+            .filter(|(current, _)| *current == id)
+            .map(|(_, workspace)| workspace)
+            .ok_or_else(|| "The project is no longer active.".into())
+    }
+}
+
+#[derive(Default)]
+struct Workspaces(Arc<Mutex<Projects>>);
+
+#[tauri::command]
+async fn prepare_workspace(
+    path: Option<PathBuf>,
+    workspaces: State<'_, Workspaces>,
+) -> Result<Option<Project>> {
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let selected = match path {
+            Some(path) if cfg!(feature = "e2e") => Some(path),
+            Some(_) => return Err("Use the native folder picker to open a project.".into()),
+            None => rfd::FileDialog::new()
+                .set_title("Open Lean Project")
+                .pick_folder(),
+        };
+        let Some(path) = selected else {
+            return Ok(None);
+        };
+        let workspace = Workspace::open(&path).map_err(|error| error.to_string())?;
+        let root = workspace.root();
+        let root_uri = Url::from_directory_path(root).map_err(|()| "Invalid project URI")?;
+        let path = root.to_path_buf();
+        workspace.declared().map_err(|error| error.to_string())?;
+        let files = workspace.files().map_err(|error| error.to_string())?;
+        let mut state = workspaces.lock().map_err(|error| error.to_string())?;
+        state.next_id += 1;
+        let id = state.next_id;
+        state.candidate = Some((id, workspace));
+        Ok(Some(Project {
+            id,
+            path,
+            root_uri: root_uri.into(),
+            files,
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn commit_workspace(id: u32, previous: Option<u32>, workspaces: State<Workspaces>) -> Result<()> {
+    let mut state = workspaces.0.lock().map_err(|error| error.to_string())?;
+    let candidate = state
+        .candidate
+        .as_ref()
+        .filter(|(current, _)| {
+            *current == id && state.active.as_ref().map(|(active, _)| *active) == previous
+        })
+        .ok_or("The project change is no longer active.")?;
+    candidate
+        .1
+        .verify_root()
+        .map_err(|error| error.to_string())?;
+    state.active = state.candidate.take();
+    Ok(())
+}
+
+#[tauri::command]
+async fn read_workspace_file(
+    id: u32,
+    relative: String,
+    workspaces: State<'_, Workspaces>,
+) -> Result<Snapshot> {
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        workspaces
+            .lock()
+            .map_err(|error| error.to_string())?
+            .active(id)?
+            .read(&relative)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn save_workspace_file(
+    id: u32,
+    relative: String,
+    revision: String,
+    text: String,
+    workspaces: State<'_, Workspaces>,
+) -> Result<String> {
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        workspaces
+            .lock()
+            .map_err(|error| error.to_string())?
+            .active(id)?
+            .save(&relative, &revision, &text)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn find_elan() -> Result<PathBuf> {
+    env::var_os("ELAN_HOME")
+        .map(|home| PathBuf::from(home).join("bin"))
+        .into_iter()
+        .chain(env::var_os("HOME").map(|home| PathBuf::from(home).join(".elan/bin")))
+        .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default()))
+        .map(|bin| bin.join("elan"))
+        .find(|path| path.is_absolute() && path.is_file())
+        .ok_or_else(|| "Could not find elan. Install elan and reopen Iron Lean.".into())
+}
+
+fn preflight(elan: &Path, root: &Path) -> Result<Toolchain> {
+    let output = Command::new(elan)
+        .args(["dump-state", "--no-net"])
+        .current_dir(root)
+        .output()
+        .map_err(|error| {
+            format!(
+                "Cannot check the toolchain with {}: {error}",
+                elan.display()
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "Elan preflight failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let state = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Invalid elan state: {error}"))?;
+    Ok(effective_toolchain(&state))
+}
+
+#[tauri::command]
+async fn install_toolchain(
+    id: u32,
+    expected: String,
+    workspaces: State<'_, Workspaces>,
+) -> Result<()> {
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = project_path(&workspaces, id)?;
+        let elan = find_elan()?;
+        if preflight(&elan, &root)? != Toolchain::Missing(expected.clone()) {
+            return Err(
+                "The effective toolchain changed. Check the project again before installing."
+                    .into(),
+            );
+        }
+        let output = Command::new(elan)
+            .args(["toolchain", "install", "--", &expected])
+            .current_dir(&root)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(format!(
+                "Toolchain installation failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn project_path(workspaces: &Mutex<Projects>, id: u32) -> Result<PathBuf> {
+    let state = workspaces.lock().map_err(|error| error.to_string())?;
+    let project = state.active(id)?;
+    project.verify_root().map_err(|error| error.to_string())?;
+    Ok(project.root().to_path_buf())
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum ServerEvent {
+    Message { message: serde_json::Value },
+    Output { line: String },
+    WorkspaceFailure,
+    ConfigurationChanged,
+    Closed { reason: String },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum StartResult {
+    Started { name: String, declared: String },
+    Missing { name: String, declared: String },
+}
+
+struct Server {
+    project_id: u32,
+    child: Child,
+    input: Option<LeanInput>,
+    sources: Option<ReadOnlyRoot>,
+    configuration: Mutex<Configuration>,
+    initial_manifest: Arc<AtomicBool>,
+    _watch: Option<RecommendedWatcher>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Lean's watchdog also shuts down file workers when it detects EOF.
+        drop(self.input.take());
+        let deadline = Instant::now() + Duration::from_millis(750);
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+        // The child's unreaped PID still identifies the process group we created.
+        unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Default)]
+struct ServerSlot(Mutex<ServerLifecycle<Server>>);
+
+#[tauri::command]
+async fn start_lean(
+    id: u32,
+    session: u32,
+    events: Channel<ServerEvent>,
+    slot: State<'_, ServerSlot>,
+    workspaces: State<'_, Workspaces>,
+) -> Result<StartResult> {
+    if !slot
+        .0
+        .lock()
+        .map_err(|error| error.to_string())?
+        .reserve(session)
+    {
+        return Err("The Lean start request is no longer active.".into());
+    }
+    let prepared = (|| {
+        let (root, baseline) = {
+            let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+            let project = state.active(id)?;
+            (
+                project.root().to_path_buf(),
+                project.configuration().map_err(|error| error.to_string())?,
+            )
+        };
+        let declared = baseline
+            .declared()
+            .map_err(|error| error.to_string())?
+            .to_owned();
+        let elan = find_elan()?;
+        let toolchain = preflight(&elan, &root)?;
+        Ok((root, elan, toolchain, baseline, declared))
+    })();
+    let mut slot = slot.0.lock().map_err(|error| error.to_string())?;
+    match prepared {
+        Ok((root, elan, Toolchain::Installed(name, sysroot), baseline, declared)) => {
+            if !slot.launch(session, || {
+                let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+                state
+                    .active(id)?
+                    .verify_root()
+                    .map_err(|error| error.to_string())?;
+                spawn_lean(id, &root, &elan, &name, &sysroot, baseline, events)
+            })? {
+                return Err("The Lean start was cancelled.".into());
+            }
+            Ok(StartResult::Started { name, declared })
+        }
+        Ok((_, _, Toolchain::Missing(name), _, declared)) => {
+            slot.stop(session);
+            Ok(StartResult::Missing { name, declared })
+        }
+        Ok((_, _, Toolchain::Unverified, _, _)) => {
+            slot.stop(session);
+            Err("Cannot verify the effective toolchain without network access. Use a pinned project toolchain.".into())
+        }
+        Err(error) => {
+            slot.stop(session);
+            Err(error)
+        }
+    }
+}
+
+fn spawn_lean(
+    project_id: u32,
+    root: &Path,
+    elan: &Path,
+    name: &str,
+    sysroot: &Path,
+    baseline: Configuration,
+    events: Channel<ServerEvent>,
+) -> Result<Server> {
+    let mut launch = lake_command(sysroot, root)
+        .map_err(|error| format!("Cannot run Lake from {name}: {error}"))?;
+    let _ = events.send(ServerEvent::Output {
+        line: format!(
+            "Elan: {}\n{} serve -- {}",
+            elan.display(),
+            launch.get_program().to_string_lossy(),
+            root.display()
+        ),
+    });
+    let watch = match watch_configuration(root, events.clone()) {
+        Ok(watch) => Some(watch),
+        Err(error) => {
+            let _ = events.send(ServerEvent::Output {
+                line: format!("Cannot watch project configuration: {error}"),
+            });
+            None
+        }
+    };
+    let child = launch
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Cannot run Lake from {name}: {error}"))?;
+    let mut server = Server {
+        project_id,
+        child,
+        input: None,
+        sources: sysroot
+            .canonicalize()
+            .ok()
+            .and_then(|root| ReadOnlyRoot::open(root.join("src/lean")).ok()),
+        configuration: Mutex::new(baseline),
+        initial_manifest: Arc::new(AtomicBool::new(false)),
+        _watch: watch,
+    };
+    server.input = Some(
+        LeanInput::new(server.child.stdin.take().expect("piped stdin"))
+            .map_err(|error| format!("Cannot open Lean input: {error}"))?,
+    );
+    let output = server.child.stdout.take().expect("piped stdout");
+    let stderr = server.child.stderr.take().expect("piped stderr");
+    let logs = events.clone();
+    let initial_manifest = Arc::clone(&server.initial_manifest);
+    let hold_startup_logs =
+        cfg!(feature = "e2e") && env::var_os("IRON_LEAN_DELAY_STARTUP_LOG").is_some();
+    let start_logs = read_startup_log(stderr.into(), hold_startup_logs, move |line| {
+        let failed = lake_reported_fallback(&line);
+        if line.contains("no previous manifest, creating one from scratch") {
+            initial_manifest.store(true, Ordering::Relaxed);
+        }
+        let _ = logs.send(ServerEvent::Output { line });
+        if failed {
+            let _ = logs.send(ServerEvent::WorkspaceFailure);
+        }
+    })
+    .map_err(|error| format!("Cannot read Lean output: {error}"))?;
+    thread::spawn(move || {
+        let mut reader = BufReader::new(output);
+        let mut start_logs = Some(start_logs);
+        let reason = loop {
+            match Message::read(&mut reader) {
+                Ok(Some(message)) => {
+                    if let Some(logs) = start_logs.take() {
+                        logs.wait();
+                    }
+                    let message = match ipc_message(message) {
+                        Ok(value) => value,
+                        Err(error) => break format!("Cannot forward a Lean message: {error}"),
+                    };
+                    if events.send(ServerEvent::Message { message }).is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => break "Lean server closed its output.".into(),
+                Err(error) => break format!("Lean protocol error: {error}"),
+            }
+        };
+        let _ = events.send(ServerEvent::Closed { reason });
+    });
+    Ok(server)
+}
+
+fn watch_configuration(
+    root: &Path,
+    events: Channel<ServerEvent>,
+) -> notify::Result<RecommendedWatcher> {
+    let watched_root = root.to_path_buf();
+    let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
+        let relevant = match result {
+            Err(_) => true,
+            Ok(event) => {
+                !matches!(event.kind, EventKind::Access(_))
+                    && (event.need_rescan()
+                        || event.paths.iter().any(|path| {
+                            path == &watched_root
+                                || (path.parent() == Some(&watched_root)
+                                    && path.file_name().and_then(|name| name.to_str()).is_some_and(
+                                        |name| {
+                                            CONFIGURATION_FILES
+                                                .iter()
+                                                .any(|expected| expected.eq_ignore_ascii_case(name))
+                                        },
+                                    ))
+                        }))
+            }
+        };
+        if relevant {
+            let _ = events.send(ServerEvent::ConfigurationChanged);
+        }
+    })?;
+    watcher.watch(root, RecursiveMode::NonRecursive)?;
+    Ok(watcher)
+}
+
+#[tauri::command]
+async fn inspect_configuration(
+    id: u32,
+    session: u32,
+    ready: bool,
+    slot: State<'_, ServerSlot>,
+    workspaces: State<'_, Workspaces>,
+) -> Result<Vec<&'static str>> {
+    let running = slot.0.lock().map_err(|error| error.to_string())?;
+    let server = running
+        .running(session)
+        .filter(|server| server.project_id == id)
+        .ok_or("The Lean session is no longer active.")?;
+    let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+    let current = state
+        .active(id)?
+        .configuration()
+        .map_err(|error| error.to_string())?;
+    let mut baseline = server
+        .configuration
+        .lock()
+        .map_err(|error| error.to_string())?;
+    if ready {
+        baseline.adopt_initial_manifest(&current, server.initial_manifest.load(Ordering::Relaxed));
+    }
+    Ok(baseline.changes(&current))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DefinitionSource {
+    #[serde(flatten)]
+    snapshot: Snapshot,
+    read_only: bool,
+}
+
+#[tauri::command]
+async fn read_definition_file(
+    id: u32,
+    session: u32,
+    uri: String,
+    slot: State<'_, ServerSlot>,
+    workspaces: State<'_, Workspaces>,
+) -> Result<DefinitionSource> {
+    let url = Url::parse(&uri).map_err(|error| error.to_string())?;
+    if url.host_str().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return Err("The definition must be a local file.".into());
+    }
+    let path = url
+        .to_file_path()
+        .map_err(|()| "The definition must be a local file.")?;
+    let running = slot.0.lock().map_err(|error| error.to_string())?;
+    let server = running
+        .running(session)
+        .filter(|server| server.project_id == id)
+        .ok_or("The Lean session is no longer active for this project.")?;
+    let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+    let workspace = state.active(id)?;
+    let (snapshot, read_only) = if path.starts_with(workspace.root().join(".lake/packages")) {
+        (workspace.read_dependency(&path), true)
+    } else if let Ok(relative) = path.strip_prefix(workspace.root()) {
+        (
+            workspace.read(
+                relative
+                    .to_str()
+                    .ok_or("Invalid project definition path.")?,
+            ),
+            false,
+        )
+    } else {
+        (
+            server
+                .sources
+                .as_ref()
+                .ok_or("Toolchain sources are unavailable.")?
+                .read(&path),
+            true,
+        )
+    };
+    let snapshot = snapshot.map_err(|error| error.to_string())?;
+    if !snapshot.relative.ends_with(".lean") {
+        return Err("The definition must be a Lean source file.".into());
+    }
+    Ok(DefinitionSource {
+        snapshot,
+        read_only,
+    })
+}
+
+#[tauri::command]
+async fn send_lean(session: u32, message: Message, slot: State<'_, ServerSlot>) -> Result<()> {
+    let sender = slot
+        .0
+        .lock()
+        .map_err(|error| error.to_string())?
+        .running(session)
+        .and_then(|server| server.input.as_ref())
+        .ok_or("The Lean server is no longer active.")?
+        .sender();
+    LeanInput::send(sender, message)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn stop_lean(session: u32, slot: State<ServerSlot>) -> Result<()> {
+    let mut slot = slot.0.lock().map_err(|error| error.to_string())?;
+    slot.stop(session);
+    Ok(())
+}
+
+fn close_main_window(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window("main") {
+        window.close()?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn request_quit(app: AppHandle) -> Result<()> {
+    close_main_window(&app).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn test_window_appearance(app: AppHandle, dark: Option<bool>) -> Result<()> {
+    if !cfg!(feature = "e2e") {
+        return Err("The native test driver is unavailable.".into());
+    }
+    let theme = dark.map(|dark| {
+        if dark {
+            tauri::Theme::Dark
+        } else {
+            tauri::Theme::Light
+        }
+    });
+    app.get_webview_window("main")
+        .ok_or("The main window is unavailable.")?
+        .set_theme(theme)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn test_window_size(app: AppHandle, width: f64, height: f64) -> Result<()> {
+    if !cfg!(feature = "e2e") {
+        return Err("The native test driver is unavailable.".into());
+    }
+    app.get_webview_window("main")
+        .ok_or("The main window is unavailable.")?
+        .set_size(tauri::LogicalSize::new(width, height))
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Default)]
+struct FileMenu(Mutex<Option<FileItems>>);
+
+struct FileItems {
+    commands: BTreeMap<&'static str, MenuItem<tauri::Wry>>,
+    checks: BTreeMap<&'static str, CheckMenuItem<tauri::Wry>>,
+    revision: u32,
+}
+
+#[tauri::command]
+fn set_file_menu(
+    revision: u32,
+    enabled: Vec<String>,
+    checked: Vec<String>,
+    menu: State<FileMenu>,
+) -> Result<()> {
+    let mut menu = menu.0.lock().map_err(|error| error.to_string())?;
+    let items = menu.as_mut().ok_or("The File menu is unavailable.")?;
+    if revision > items.revision {
+        for (&id, item) in &items.commands {
+            item.set_enabled(enabled.iter().any(|command| command == id))
+                .map_err(|error| error.to_string())?;
+        }
+        for (&id, item) in &items.checks {
+            item.set_enabled(enabled.iter().any(|command| command == id))
+                .map_err(|error| error.to_string())?;
+            item.set_checked(checked.iter().any(|command| command == id))
+                .map_err(|error| error.to_string())?;
+        }
+        items.revision = revision;
+    }
+    Ok(())
+}
+
+fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
+    match id {
+        "quit-iron-lean" | "file-close-window" => close_main_window(app),
+        "file-open-project"
+        | "file-save"
+        | "file-save-all"
+        | "file-close-editor"
+        | "edit-find"
+        | "edit-find-next"
+        | "edit-find-previous"
+        | "view-lean-output"
+        | "view-problems"
+        | "view-lean-infoview"
+        | "go-definition"
+        | "lean-start"
+        | "lean-restart"
+        | "lean-stop"
+        | "lean-restart-file"
+        | "lean-show-goal"
+        | "lean-toggle-all-messages"
+        | "lean-toggle-expected-type"
+        | "lean-toggle-live-updates"
+        | "lean-toggle-pin"
+        | "lean-copy-proof-comment"
+        | "lean-convert-abbreviation"
+        | "lean-find-symbol"
+        | "lean-insert-symbol"
+        | "lean-copy-symbol"
+        | "app-settings" => app.emit("file-command", id),
+        _ => Ok(()),
+    }
+}
+
+#[tauri::command]
+fn test_file_menu(
+    app: AppHandle,
+    action: Option<String>,
+    checked_state: Option<bool>,
+    menu: State<FileMenu>,
+) -> Result<BTreeMap<&'static str, bool>> {
+    if !cfg!(feature = "e2e") {
+        return Err("The native test driver is unavailable.".into());
+    }
+    let state = menu.0.lock().map_err(|error| error.to_string())?;
+    let items = state.as_ref().ok_or("The File menu is unavailable.")?;
+    if checked_state == Some(true) {
+        return items
+            .checks
+            .iter()
+            .map(|(&id, item)| {
+                item.is_checked()
+                    .map(|checked| (id, checked))
+                    .map_err(|error| error.to_string())
+            })
+            .collect();
+    }
+    let mut enabled = BTreeMap::new();
+    for (&id, item) in &items.commands {
+        enabled.insert(id, item.is_enabled().map_err(|error| error.to_string())?);
+    }
+    for (&id, item) in &items.checks {
+        enabled.insert(id, item.is_enabled().map_err(|error| error.to_string())?);
+    }
+    if let Some(action) = action {
+        if enabled.get(action.as_str()) == Some(&true) {
+            dispatch_file_menu(&app, &action).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(enabled)
+}
+
+fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let menu = Menu::default(app)?;
+    let items = menu.items()?;
+    let application = items
+        .first()
+        .and_then(|item| item.as_submenu())
+        .ok_or_else(|| tauri::Error::AssetNotFound("macOS app menu".into()))?;
+    let submenu = |name| {
+        items
+            .iter()
+            .filter_map(|item| item.as_submenu())
+            .find(|submenu| submenu.text().is_ok_and(|text| text == name))
+            .ok_or_else(|| tauri::Error::AssetNotFound(format!("macOS {name} menu")))
+    };
+    let mut commands = BTreeMap::new();
+    let mut append = |submenu: &Submenu<tauri::Wry>,
+                      id: &'static str,
+                      label: &str,
+                      shortcut: Option<&str>,
+                      enabled|
+     -> tauri::Result<()> {
+        let item = MenuItem::with_id(app, id, label, enabled, shortcut)?;
+        submenu.append(&item)?;
+        commands.insert(id, item);
+        Ok(())
+    };
+    // Tauri's default macOS app submenu ends with the native Quit item.
+    let quit_index = application.items()?.len().saturating_sub(1);
+    application.remove_at(quit_index)?;
+    let settings = MenuItem::with_id(app, "app-settings", "Settings…", false, Some("Cmd+,"))?;
+    application.insert(&settings, 1)?;
+    append(
+        application,
+        "quit-iron-lean",
+        "Quit Iron Lean",
+        Some("Cmd+Q"),
+        true,
+    )?;
+    let file = submenu("File")?;
+    for item in file.items()? {
+        file.remove(&item)?;
+    }
+    append(
+        file,
+        "file-open-project",
+        "Open Project…",
+        Some("Cmd+O"),
+        false,
+    )?;
+    file.append(&PredefinedMenuItem::separator(app)?)?;
+    append(file, "file-save", "Save", Some("Cmd+S"), false)?;
+    append(file, "file-save-all", "Save All", Some("Alt+Cmd+S"), false)?;
+    file.append(&PredefinedMenuItem::separator(app)?)?;
+    append(
+        file,
+        "file-close-editor",
+        "Close Editor",
+        Some("Cmd+W"),
+        false,
+    )?;
+    append(
+        file,
+        "file-close-window",
+        "Close Window",
+        Some("Shift+Cmd+W"),
+        true,
+    )?;
+    let edit = submenu("Edit")?;
+    edit.append(&PredefinedMenuItem::separator(app)?)?;
+    append(edit, "edit-find", "Find…", Some("Cmd+F"), false)?;
+    append(edit, "edit-find-next", "Find Next", Some("Cmd+G"), false)?;
+    append(
+        edit,
+        "edit-find-previous",
+        "Find Previous",
+        Some("Shift+Cmd+G"),
+        false,
+    )?;
+    let view = submenu("View")?;
+    let infoview = CheckMenuItem::with_id(
+        app,
+        "view-lean-infoview",
+        "Lean InfoView",
+        true,
+        true,
+        None::<&str>,
+    )?;
+    let output = CheckMenuItem::with_id(
+        app,
+        "view-lean-output",
+        "Lean Output",
+        false,
+        false,
+        Some("Shift+Cmd+U"),
+    )?;
+    let problems = CheckMenuItem::with_id(
+        app,
+        "view-problems",
+        "Problems",
+        false,
+        false,
+        Some("Shift+Cmd+M"),
+    )?;
+    view.insert(&infoview, 0)?;
+    view.insert(&problems, 1)?;
+    view.insert(&output, 2)?;
+    view.insert(&PredefinedMenuItem::separator(app)?, 3)?;
+    let go = Submenu::new(app, "Go", true)?;
+    append(&go, "go-definition", "Go to Definition", Some("F12"), false)?;
+    let lean = Submenu::new(app, "Lean", true)?;
+    append(&lean, "lean-start", "Start Lean", None, false)?;
+    append(&lean, "lean-restart", "Restart Lean", None, false)?;
+    append(&lean, "lean-stop", "Stop Lean", None, false)?;
+    append(
+        &lean,
+        "lean-restart-file",
+        "Restart File",
+        Some("Shift+Cmd+X"),
+        false,
+    )?;
+    lean.append(&PredefinedMenuItem::separator(app)?)?;
+    append(&lean, "lean-show-goal", "Show Goal", None, false)?;
+    append(
+        &lean,
+        "lean-toggle-all-messages",
+        "Toggle All Messages",
+        Some("Shift+Alt+Cmd+Enter"),
+        false,
+    )?;
+    append(
+        &lean,
+        "lean-toggle-expected-type",
+        "Toggle Expected Type",
+        None,
+        false,
+    )?;
+    append(
+        &lean,
+        "lean-toggle-live-updates",
+        "Toggle Live Updates",
+        None,
+        false,
+    )?;
+    append(&lean, "lean-toggle-pin", "Toggle Pin", None, false)?;
+    append(
+        &lean,
+        "lean-copy-proof-comment",
+        "Copy Contents to Comment",
+        None,
+        false,
+    )?;
+    lean.append(&PredefinedMenuItem::separator(app)?)?;
+    append(
+        &lean,
+        "lean-convert-abbreviation",
+        "Convert Current Abbreviation",
+        None,
+        false,
+    )?;
+    append(
+        &lean,
+        "lean-find-symbol",
+        "Find Unicode Symbol…",
+        None,
+        false,
+    )?;
+    append(
+        &lean,
+        "lean-insert-symbol",
+        "Insert Unicode Symbol…",
+        None,
+        false,
+    )?;
+    append(
+        &lean,
+        "lean-copy-symbol",
+        "Copy Unicode Symbol…",
+        None,
+        false,
+    )?;
+    let window = submenu("Window")?;
+    // The Window submenu's last stock item is Close Window; File owns it now.
+    window.remove_at(window.items()?.len().saturating_sub(1))?;
+    let window_index = menu
+        .items()?
+        .iter()
+        .position(|item| item.id() == window.id())
+        .ok_or_else(|| tauri::Error::AssetNotFound("macOS Window menu".into()))?;
+    menu.insert(&go, window_index)?;
+    menu.insert(&lean, window_index + 1)?;
+    if let Ok(help) = submenu("Help") {
+        menu.remove(help)?;
+    }
+    commands.insert("app-settings", settings);
+    *app.state::<FileMenu>().0.lock().unwrap() = Some(FileItems {
+        commands,
+        checks: BTreeMap::from([
+            ("view-lean-output", output),
+            ("view-problems", problems),
+            ("view-lean-infoview", infoview),
+        ]),
+        revision: 0,
+    });
+    Ok(menu)
+}
+
+fn main() {
+    #[cfg(all(feature = "e2e", not(debug_assertions)))]
+    compile_error!("The native test driver is for debug builds only.");
+
+    let builder = tauri::Builder::default();
+    #[cfg(feature = "e2e")]
+    let builder = if let Ok(port) = env::var("TAURI_WEBDRIVER_PORT").unwrap_or_default().parse() {
+        builder.plugin(tauri_plugin_wdio_webdriver::init_with_port(port))
+    } else {
+        builder
+    };
+
+    builder
+        .manage(ServerSlot::default())
+        .manage(Workspaces::default())
+        .manage(FileMenu::default())
+        .menu(native_menu)
+        .on_menu_event(|app, event| {
+            let _ = dispatch_file_menu(app, event.id().as_ref());
+        })
+        .invoke_handler(tauri::generate_handler![
+            prepare_workspace,
+            load_preferences,
+            save_preferences,
+            commit_workspace,
+            read_workspace_file,
+            save_workspace_file,
+            read_definition_file,
+            inspect_configuration,
+            install_toolchain,
+            start_lean,
+            send_lean,
+            stop_lean,
+            request_quit,
+            set_file_menu,
+            test_window_appearance,
+            test_window_size,
+            test_file_menu
+        ])
+        .build(tauri::generate_context!())
+        .expect("build Iron Lean")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Ok(mut slot) = app.state::<ServerSlot>().0.lock() {
+                    slot.close();
+                }
+            }
+        });
+}
