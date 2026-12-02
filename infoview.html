@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>Lean InfoView</title>
+  </head>
+  <body class="infoview-window">
+    <aside id="proof-pane" aria-label="Lean InfoView">
+      <section id="lean-context" aria-label="Lean project status" hidden></section>
+      <div id="infoview" tabindex="-1" hidden></div>
+      <p id="infoview-window-empty" role="status">Opening Lean InfoView…</p>
+    </aside>
+    <div id="infoview-context-menu" role="menu" aria-label="InfoView actions" hidden></div>
+    <script type="module" src="/src/infoview-window.mjs"></script>
+  </body>
+</html>

@@ -32,6 +32,10 @@ function subscriptions() {
   };
 }
 
+export function createInfoviewSubscriptions() {
+  return { server: subscriptions(), client: subscriptions() };
+}
+
 export async function clearPanelDocument(panel, uri, version, processing = []) {
   await Promise.all([
     panel.gotServerNotification('textDocument/publishDiagnostics', {
@@ -57,8 +61,7 @@ export async function resetPanelDocument(panel, uri, version) {
 }
 
 export function createEditorApi(context, host) {
-  const server = subscriptions();
-  const client = subscriptions();
+  const { server, client } = createInfoviewSubscriptions();
   const sessions = new Map();
   const state = new Map();
   let generation = 0;
@@ -206,9 +209,10 @@ export function createEditorApi(context, host) {
         return host.insertProofComment(text);
       },
       applyEdit: readOnly,
-      showDocument: async ({ uri, selection }) => host.reveal(uri, selection),
+      showDocument: async ({ uri, selection }, current) =>
+        host.reveal(uri, selection, current),
       restartFile: async (uri) => host.restartFile(uri),
-      async createRpcSession(uri) {
+      async createRpcSession(uri, signal) {
         const worker = host.workerForUri(uri);
         if (!worker || !host.isSynchronized(uri))
           throw new Error('The document is no longer active.');
@@ -218,6 +222,7 @@ export function createEditorApi(context, host) {
         const { sessionId: serverId } = await host.request(
           '$/lean/rpc/connect',
           { uri },
+          signal,
         );
         if (
           generation !== atStart ||

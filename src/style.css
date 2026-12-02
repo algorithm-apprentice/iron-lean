@@ -703,3 +703,20 @@ main:has(#proof-pane[hidden]) {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.infoview-window {
+  display: block;
+  background: var(--canvas);
+}
+.infoview-window #proof-pane {
+  height: 100%;
+  border-left: 0;
+}
+#infoview-window-empty {
+  grid-row: 2;
+  margin: 0;
+  padding: 12px;
+}
+.infoview-window:has(#infoview[hidden]) .tooltip {
+  display: none;
+}

@@ -47,6 +47,7 @@ func exerciseComposition(pid: pid_t, mode: String?) throws {
     if mode == "--page-down" { try send(121); return }
     if mode == "--f2" { try send(120); return }
     if mode == "--escape" { try send(53); return }
+    if mode == "--enter" { try send(36); return }
     if mode == "--restart-file" { try send(7, flags: [.maskCommand, .maskShift]); return }
     if mode == "--toggle-all-messages" { try send(36, flags: [.maskCommand, .maskShift, .maskAlternate]); return }
 
@@ -67,8 +68,8 @@ func exerciseComposition(pid: pid_t, mode: String?) throws {
 
 let mode = CommandLine.arguments.dropFirst(2).first
 guard [2, 3].contains(CommandLine.arguments.count), let pid = pid_t(CommandLine.arguments[1]),
-      mode == nil || ["--tab", "--page-down", "--f2", "--escape", "--restart-file", "--toggle-all-messages"].contains(mode ?? "") else {
-    fail("Usage: swift ime.swift <test app PID> [--tab|--page-down|--f2|--escape|--restart-file|--toggle-all-messages]")
+      mode == nil || ["--tab", "--page-down", "--f2", "--escape", "--enter", "--restart-file", "--toggle-all-messages"].contains(mode ?? "") else {
+    fail("Usage: swift ime.swift <test app PID> [--tab|--page-down|--f2|--escape|--enter|--restart-file|--toggle-all-messages]")
 }
 do { try exerciseComposition(pid: pid, mode: mode) }
 catch { fail(error.localizedDescription) }

@@ -20,6 +20,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultUnicodePreferences } from '../../src/unicode-preferences.mjs';
+import { verifyDetachedInfoview } from './infoview-window.mjs';
 
 const binary = fileURLToPath(
   new URL('../../src-tauri/target/debug/iron-lean', import.meta.url),
@@ -623,8 +624,8 @@ try {
   }
   await eventually(
     'The empty File menu permits Open but not Save',
-    fileMenu,
-    (items) => items[0] && !items[1],
+    async () => ({ items: await fileMenu(), error: await operationError() }),
+    ({ items }) => items[0] && !items[1],
   );
   const verifySemantic = async () => {
     const text =
@@ -1069,7 +1070,30 @@ try {
     for (const character of value)
       await js('window.ironLeanTest.type(arguments[0]);', character);
   };
-  if (redisplaySetupErrorOnly) {
+  if (process.argv.includes('--detached-infoview')) {
+    await verifyDetachedInfoview({
+      js,
+      start,
+      dispatch,
+      menu,
+      eventually,
+      capture,
+      pointerAt,
+      source,
+      clickFile,
+      appPid: app.pid,
+      wd: (path, data, method) =>
+        webdriver(`/session/${session}${path}`, data, method),
+      leanProcesses,
+      waitForLeanExit,
+      waitForAppExit: () =>
+        eventually(
+          'Confirmed quit closes both windows and exits the app',
+          () => app.exitCode,
+          (code) => code === 0,
+        ),
+    });
+  } else if (redisplaySetupErrorOnly) {
     const paneHidden = () =>
       js('return document.querySelector("#proof-pane").hidden;');
     const checked = () => js('return window.ironLeanTest.menuChecked();');
@@ -7539,12 +7563,20 @@ try {
 
     await js(`window.ironLeanTest.addExtraTarget = true;
       window.ironLeanTest.beforeWorkspaceModel = (index) => { if (index === 1) throw new Error('Second model creation failed'); };`);
+    await dispatch('view-detach-infoview');
+    await eventually(
+      'InfoView is detached before opening the large preview',
+      () => js('return window.ironLeanTest.infoviewPresentation();'),
+      (mode) => mode === 'detached',
+    );
     await preview();
-    assert.equal(
-      await js(
-        `const files = document.querySelector('#workspace-edit-files'); return files.scrollHeight > files.clientHeight && !document.querySelector('#workspace-edit-scroll').hidden;`,
-      ),
-      true,
+    await eventually(
+      'The focused large preview shows its overflow hint without resizing',
+      () =>
+        js(
+          `const files = document.querySelector('#workspace-edit-files'); return files.scrollHeight > files.clientHeight && !document.querySelector('#workspace-edit-scroll').hidden;`,
+        ),
+      Boolean,
     );
     await choose('apply');
     await eventually(
@@ -7554,6 +7586,12 @@ try {
     );
     assert.equal(await text(), before);
     assert.equal(await scratchTab(), false);
+    await dispatch('view-detach-infoview');
+    await eventually(
+      'InfoView returns to the workbench after preview',
+      () => js('return window.ironLeanTest.infoviewPresentation();'),
+      (mode) => mode === 'docked-visible',
+    );
     await js(
       'window.ironLeanTest.addExtraTarget = false; window.ironLeanTest.beforeWorkspaceModel = undefined;',
     );

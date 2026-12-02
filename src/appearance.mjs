@@ -87,17 +87,38 @@ export function applyEditorAppearance(editor, dark) {
   editor.setTheme(modernThemeId(dark ? 'dark' : 'light'));
 }
 
+export function applyRootAppearance(root, dark) {
+  const mode = dark ? 'dark' : 'light';
+  root.style.colorScheme = mode;
+  root.classList.toggle('vscode-dark', dark);
+  root.classList.toggle('vscode-light', !dark);
+  for (const [role, color] of Object.entries(palettes[mode])) {
+    root.style.setProperty(`--${role}`, color);
+  }
+}
+
+export function applyInfoviewTypography(root, typography) {
+  const { fontFamily, fontSize, lineHeight, isDefault } = typography;
+  root.style.setProperty(
+    '--infoview-font-family',
+    isDefault.fontFamily ? '' : fontFamily,
+  );
+  root.style.setProperty(
+    '--infoview-font-size',
+    isDefault.fontSize ? '' : fontSize,
+  );
+  root.style.setProperty(
+    '--infoview-line-height',
+    isDefault.lineHeight ? '' : lineHeight,
+  );
+}
+
 export function bindAppearance(editor, root, media) {
   for (const [mode, theme] of Object.entries(modernEditorThemes())) {
     editor.defineTheme(modernThemeId(mode), theme);
   }
   const update = ({ matches }) => {
-    const mode = matches ? 'dark' : 'light';
-    root.style.colorScheme = mode;
-    root.classList?.toggle('vscode-dark', matches);
-    root.classList?.toggle('vscode-light', !matches);
-    for (const [role, color] of Object.entries(palettes[mode]))
-      root.style.setProperty(`--${role}`, color);
+    applyRootAppearance(root, matches);
     applyEditorAppearance(editor, matches);
   };
   update(media);

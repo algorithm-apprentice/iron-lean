@@ -5,7 +5,6 @@ import {
   TaggedText_stripTags,
 } from '@leanprover/infoview';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { FindController } from 'monaco-editor/editor/contrib/find/browser/findController.js';
 import * as monaco from 'monaco-editor/editor/editor.api.js';
@@ -14,7 +13,7 @@ import { UndoRedoGroup } from 'monaco-editor/platform/undoRedo/common/undoRedo.j
 import { flushSync } from 'react-dom';
 import '../node_modules/@leanprover/infoview/dist/index.css';
 import './style.css';
-import { bindAppearance } from './appearance.mjs';
+import { applyInfoviewTypography, bindAppearance } from './appearance.mjs';
 import {
   awaitWithCancellation,
   leanConnection,
@@ -43,11 +42,19 @@ import {
 } from './infoview-adapter.mjs';
 import { bindInfoviewContextMenu } from './infoview-context-menu.mjs';
 import {
+  afterInfoviewFrames,
+  createInfoviewHost,
+  createInfoviewSink,
+  replayInfoview,
+  suspendInfoview,
+} from './infoview-host.mjs';
+import {
   bindLanguageSupport,
   hasCodeActionProvider,
   leanCodeActionCapabilities,
   leanSignatureCapabilities,
 } from './language-support.mjs';
+import { focusLeanContext, renderLeanContextCard } from './lean-context.mjs';
 import {
   diagnosticGutter,
   leanDiagnostics,
@@ -230,6 +237,7 @@ if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
     serverSession: () => active?.session,
     infoviewConfig: () => infoviewConfig,
     infoviewConfigChanges: () => infoviewConfigChanges,
+    infoviewPresentation: () => infoview.mode,
     serverPreferences: () => serverPreferences,
     didOpenModes: [],
     transitionEpoch: () => transitionEpoch,
@@ -397,7 +405,10 @@ let applyingWorkspaceEdit = false;
 let fileActivation = 0;
 let pendingFileRead;
 let tabFocusSequence = 0;
-let infoviewInitialized = false;
+const appWindow = getCurrentWindow();
+let serverStoppedReason;
+let infoviewRevision = 0;
+let lastDetachedPresentation;
 let fileMenuRevision = 0;
 let fileMenuState;
 const {
@@ -536,6 +547,7 @@ const unicodeInput = bindLeanUnicodeInput(
 );
 let proofPreferences = defaultProofPreferences();
 let infoviewConfig = defaultInfoviewConfig;
+let infoviewTypography = resolveInfoviewTypography();
 let infoviewConfigChanges = 0;
 let serverPreferences = defaultServerPreferences();
 let configurationNotice = null;
@@ -560,22 +572,10 @@ const editorSettings = bindEditorSettings(
     if (startup) {
       const autoOpen =
         overrides.autoOpen ?? defaultInfoviewHostPreferences().autoOpen;
-      element('proof-pane').hidden = !autoOpen;
+      infoview.setVisible(autoOpen);
     }
-    const typography = resolveInfoviewTypography(overrides);
-    const rootStyle = document.documentElement.style;
-    rootStyle.setProperty(
-      '--infoview-font-family',
-      typography.isDefault.fontFamily ? '' : typography.fontFamily,
-    );
-    rootStyle.setProperty(
-      '--infoview-font-size',
-      typography.isDefault.fontSize ? '' : typography.fontSize,
-    );
-    rootStyle.setProperty(
-      '--infoview-line-height',
-      typography.isDefault.lineHeight ? '' : typography.lineHeight,
-    );
+    infoviewTypography = resolveInfoviewTypography(overrides);
+    applyInfoviewTypography(document.documentElement, infoviewTypography);
     const nextUpstream = infoviewUpstreamConfig(
       overrides,
       defaultInfoviewConfig,
@@ -585,8 +585,9 @@ const editorSettings = bindEditorSettings(
     infoviewConfig = nextUpstream;
     if (startup || reset || upstreamChanged) {
       infoviewConfigChanges++;
-      void infoview.changedInfoviewConfig(infoviewConfig);
+      void infoview.sink.api.changedInfoviewConfig(infoviewConfig);
     }
+    syncDetachedPresentation();
   },
   (server) => {
     serverPreferences = server;
@@ -829,9 +830,18 @@ const panel = createEditorApi(context, {
       displayOperationError(error);
     }
   },
-  async reveal(uri, range) {
+  async reveal(uri, range, current = () => true) {
     const lease = captureEditor(model);
-    if (lease) await revealDefinition(lease, uri, editorRange(range));
+    if (!lease) return;
+    const revealed = await revealDefinition(
+      {
+        ...lease,
+        current: () => current() && lease.current(),
+      },
+      uri,
+      editorRange(range),
+    );
+    if (revealed && infoview.detached) await focusMainWindow();
   },
   restartFile: (uri) => runAction(() => restartLeanFile(uri)),
   receivedGoals(selection, goals) {
@@ -842,7 +852,10 @@ const panel = createEditorApi(context, {
     }
   },
 });
-const infoview = renderInfoview(panel.api, element('infoview'));
+const dockedInfoview = createInfoviewSink(
+  renderInfoview(panel.api, element('infoview')),
+  panel,
+);
 const infoviewContextMenu = bindInfoviewContextMenu(
   element('infoview-context-menu'),
   {
@@ -883,7 +896,7 @@ const infoviewContextMenu = bindInfoviewContextMenu(
       };
     },
     copy: copyToClipboard,
-    dispatch: (action) => infoview.clickedContextMenu(action),
+    dispatch: (action) => dockedInfoview.api.clickedContextMenu(action),
     reportError: displayOperationError,
     focusFallback() {
       if (model) editor.focus();
@@ -891,6 +904,175 @@ const infoviewContextMenu = bindInfoviewContextMenu(
     },
   },
 );
+
+const infoview = createInfoviewHost(dockedInfoview, {
+  open: (epoch) => invoke('open_infoview_window', { epoch }),
+  close: (epoch) => invoke('close_infoview_window', { epoch }),
+  async send(epoch, packet) {
+    if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
+      const held = window.ironLeanTest.beforeDetachedSend?.();
+      if (held) await held;
+    }
+    return invoke('send_to_infoview_window', { epoch, packet });
+  },
+  focus: (epoch) => invoke('focus_infoview_window', { epoch }),
+  async focusDocked(show) {
+    await focusMainWindow(true);
+    if (!show && !transition) {
+      if (model) editor.focus();
+      else element(project ? 'problems-button' : 'welcome-open').focus();
+    }
+  },
+  suspendDocked(sink) {
+    infoviewContextMenu.dismiss();
+    flushSync(() => suspendInfoview(sink, infoviewDocuments()));
+  },
+  reset: panel.reset,
+  replay: replayCurrentInfoview,
+  changed() {
+    lastDetachedPresentation = undefined;
+    setDockedPaneVisible(infoview.visible);
+    updateControls();
+  },
+  handlers: detachedEditorHandlers,
+  report: displayOperationError,
+});
+
+function infoviewDocuments() {
+  return documents
+    .all()
+    .filter(isEditableLeanSource)
+    .map((tab) => ({
+      uri: tab.uri,
+      version: tab.wireVersion,
+      diagnostics: tab.diagnostics ?? [],
+      progress: tab.progress ?? [],
+    }));
+}
+
+function cursorLocation(selection) {
+  return (
+    selection && {
+      uri: selection.uri,
+      range: { start: selection.position, end: selection.position },
+    }
+  );
+}
+
+function replayCurrentInfoview(sink) {
+  const initialized = active && !active.broken && active.initializeResult;
+  const snapshot = {
+    initialized,
+    stopped: serverStoppedReason,
+    config: infoviewConfig,
+    documents: infoviewDocuments(),
+    location:
+      initialized && synchronizedLeanDocument(active, selected)
+        ? cursorLocation(context.current())
+        : undefined,
+  };
+  if (sink === dockedInfoview)
+    return flushSync(() => replayInfoview(sink, snapshot));
+  return replayInfoview(sink, snapshot);
+}
+
+function detachedEditorHandlers({ server, client }, isActive) {
+  const api = panel.api;
+  const serverNotifications = [
+    'textDocument/publishDiagnostics',
+    '$/lean/fileProgress',
+  ];
+  const clientNotifications = [
+    'textDocument/didChange',
+    'textDocument/didClose',
+  ];
+  const subscription =
+    (handler, methods) =>
+    ([method]) => {
+      if (!methods.includes(method))
+        throw new Error('Unsupported InfoView subscription.');
+      return handler(method);
+    };
+  const activeCall = (handler) => (args, signal) => {
+    if (!isActive())
+      throw new Error('The detached InfoView is no longer active.');
+    return handler(args, signal);
+  };
+  const usable = (revision) =>
+    isActive() && !transition && !toolsBusy() && revision === infoviewRevision;
+  const persistent = (handler) =>
+    activeCall(([container, key, ...args]) => {
+      if (
+        (container === 'infoview' || container === 'workspace') &&
+        typeof key === 'string'
+      ) {
+        return handler(container, key, ...args);
+      }
+    });
+  return {
+    subscribeServerNotifications: subscription(
+      server.subscribe,
+      serverNotifications,
+    ),
+    unsubscribeServerNotifications: subscription(
+      server.unsubscribe,
+      serverNotifications,
+    ),
+    subscribeClientNotifications: subscription(
+      client.subscribe,
+      clientNotifications,
+    ),
+    unsubscribeClientNotifications: subscription(
+      client.unsubscribe,
+      clientNotifications,
+    ),
+    sendClientRequest: activeCall(([uri, method, params], abortSignal) =>
+      api.sendClientRequest(uri, method, params, { abortSignal }),
+    ),
+    sendClientNotification: activeCall((args) =>
+      api.sendClientNotification(...args),
+    ),
+    createRpcSession: activeCall(([uri], signal) =>
+      api.createRpcSession(uri, signal),
+    ),
+    closeRpcSession: activeCall(([id]) => api.closeRpcSession(id)),
+    showDocument: ([document, revision]) => {
+      if (usable(revision) && typeof document?.uri === 'string') {
+        return api.showDocument(document, () => usable(revision));
+      }
+    },
+    restartFile: ([uri, revision]) => {
+      if (usable(revision)) return api.restartFile(uri);
+    },
+    saveConfig: ([config, revision]) => {
+      if (usable(revision)) return api.saveConfig(config);
+    },
+    readPersistentState: persistent(api.readPersistentState),
+    savePersistentState: persistent(api.savePersistentState),
+    deletePersistentState: persistent(api.deletePersistentState),
+    leanContext: ([id, revision]) => {
+      if (usable(revision)) return runAction(() => activateLeanContext(id));
+    },
+    requestClose: () => {
+      if (isActive()) return infoview.attach(false);
+    },
+    reportError: ([message]) => {
+      if (isActive() && typeof message === 'string')
+        displayOperationError(message.slice(0, 4_000));
+    },
+  };
+}
+
+function focusMainWindow(force = false) {
+  if (force || infoview.detached || infoview.pending)
+    return invoke('focus_main_window');
+}
+
+function dismissInfoviewMenu() {
+  infoviewContextMenu.dismiss();
+  infoviewRevision++;
+  syncDetachedPresentation();
+}
 
 let proofCommentRequest;
 
@@ -911,22 +1093,48 @@ function formattedProofGoals(goals) {
 
 async function copyProofComment() {
   const lease = captureEditor(model);
-  if (!lease || !active.goals?.length || proofCommentRequest) return;
+  if (
+    !lease ||
+    !active.goals?.length ||
+    proofCommentRequest ||
+    infoview.pending
+  )
+    return;
+  const sink = infoview.sink;
   if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
     await window.ironLeanTest.beforeCopyProofComment?.();
-  if (!lease.current() || !active.goals?.length) return;
+  if (!lease.current() || !active.goals?.length || infoview.sink !== sink)
+    return;
   const line = editor.getPosition().lineNumber;
-  const prefix = model.getValueInRange(new monaco.Range(1, 1, line, 1));
-  if (!canInsertProofComment(proofCommentGrammar, prefix)) {
+  if (!proofCommentAllowed(line)) {
     throw new Error(
       'Cannot safely insert a proof comment at this line. Copy the proof text instead.',
     );
   }
-  proofCommentRequest = {
-    lease,
-    line,
-    payload: `/-\n${formattedProofGoals(active.goals)}\n-/`,
-  };
+  const payload = `/-\n${formattedProofGoals(active.goals)}\n-/`;
+  if (infoview.detached) {
+    let insert;
+    try {
+      insert = await infoview.call('copyToComment', [], 2_000);
+    } catch (error) {
+      if (infoview.sink === sink && lease.current()) throw error;
+      return;
+    }
+    if (
+      infoview.sink === sink &&
+      lease.current() &&
+      isCurrentProofComment(payload) &&
+      insert?.kind === 'above' &&
+      insert.position === undefined &&
+      insert.text === payload &&
+      proofCommentAllowed(line)
+    ) {
+      insertProofComment(line, payload);
+      await focusMainWindow();
+    }
+    return;
+  }
+  proofCommentRequest = { lease, line, payload };
   try {
     if (
       import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
@@ -934,11 +1142,23 @@ async function copyProofComment() {
     ) {
       return window.ironLeanTest.proofCommentDispatch();
     }
-    return infoview.requestedAction({ kind: 'copyToComment' });
+    return sink.api.requestedAction({ kind: 'copyToComment' });
   } finally {
     // The pinned InfoView calls insertText synchronously during event dispatch.
     proofCommentRequest = undefined;
   }
+}
+
+function proofCommentAllowed(line) {
+  const prefix = model.getValueInRange(new monaco.Range(1, 1, line, 1));
+  return canInsertProofComment(proofCommentGrammar, prefix);
+}
+
+function isCurrentProofComment(payload) {
+  return (
+    active?.goals?.length &&
+    payload === `/-\n${formattedProofGoals(active.goals)}\n-/`
+  );
 }
 
 function applyProofComment(payload) {
@@ -947,9 +1167,13 @@ function applyProofComment(payload) {
   if (!pending?.lease.current() || pending.payload !== payload) {
     throw new Error('There is no matching current proof-comment request.');
   }
-  const indentation = model.getLineContent(pending.line).match(/^[ \t]*/)[0];
+  insertProofComment(pending.line, payload);
+}
+
+function insertProofComment(line, payload) {
+  const indentation = model.getLineContent(line).match(/^[ \t]*/)[0];
   const text = proofCommentInsertion(payload, indentation, model.getEOL());
-  const range = new monaco.Range(pending.line, 1, pending.line, 1);
+  const range = new monaco.Range(line, 1, line, 1);
   unicodeInput.withoutTracking(() => {
     editor.pushUndoStop();
     if (
@@ -1144,7 +1368,7 @@ async function revealDefinition(lease, uri, range) {
 
 function sendCursor(force = false) {
   if (applyingWorkspaceEdit) return;
-  infoviewContextMenu.dismiss();
+  dismissInfoviewMenu();
   const caret = selected ? editor.getPosition() : undefined;
   const locationLabel = element('cursor-position');
   locationLabel.hidden = !caret;
@@ -1153,7 +1377,7 @@ function sendCursor(force = false) {
     : '';
   if (!isEditableLeanSource(selected)) {
     context.clear();
-    void infoview.changedCursorLocation(undefined);
+    void infoview.sink.cursor(undefined);
     if (selected && !isLeanSource(selected)) setStatus('Editing Markdown');
     else if (selected?.readOnly) setStatus('Read-only Lean source');
     else if (active?.ready && !active.broken)
@@ -1171,17 +1395,10 @@ function sendCursor(force = false) {
     showProofStatus(active);
     if (!synchronizedLeanDocument(active, selected)) return;
   }
-  const location = {
-    uri: selected.uri,
-    range: { start: position, end: position },
-  };
-  if (!infoviewInitialized) {
-    infoviewInitialized = true;
-    void infoview.initialize(location);
-    void infoview.changedInfoviewConfig(infoviewConfig);
-  } else {
-    void infoview.changedCursorLocation(location);
-  }
+  const sink = infoview.sink;
+  const firstCursor = !sink.initialized;
+  void sink.cursor(cursorLocation(current));
+  if (firstCursor) void sink.api.changedInfoviewConfig(infoviewConfig);
 }
 
 function showProofStatus(run) {
@@ -1210,8 +1427,9 @@ async function notify(run, method, params, { forwardToPanel = true } = {}) {
     window.ironLeanTest.documentNotification?.(method, params);
   }
   await run.connection.sendNotification(method, params);
-  if (forwardToPanel && active === run && panel.client.has(method)) {
-    await infoview.sentClientNotification(method, params);
+  const sink = infoview.sink;
+  if (forwardToPanel && active === run && sink.client.has(method)) {
+    await sink.api.sentClientNotification(method, params);
   }
 }
 
@@ -1257,8 +1475,9 @@ function receiveNotification(run, method, params) {
     if (run.open.get(document).panelEditVersion === version) return;
     forward = { ...params, processing: document.progress };
   }
-  if (panel.server.has(method))
-    void infoview.gotServerNotification(method, forward);
+  const sink = infoview.sink;
+  if (sink.server.has(method))
+    void sink.api.gotServerNotification(method, forward);
 }
 
 function receiveInlayRefresh(run) {
@@ -1361,7 +1580,7 @@ function updateProofGlyphs() {
 
 function fail(run, reason) {
   if (active !== run) return;
-  infoviewContextMenu.dismiss();
+  dismissInfoviewMenu();
   run.broken = true;
   if (project?.id === run.projectId) project.leanFailure = reason;
   setLanguageCapabilities();
@@ -1370,7 +1589,7 @@ function fail(run, reason) {
   editorSettings.refreshServerStatus();
   void Promise.all(documents.all().map((document) => clearDocument(document)));
   setStatus(reason);
-  void infoview.serverStopped({ message: 'Lean server unavailable', reason });
+  void setInfoviewStopped({ message: 'Lean server unavailable', reason });
   updateControls();
 }
 
@@ -1408,7 +1627,7 @@ function stop() {
 
 async function stopRun(run) {
   try {
-    infoviewContextMenu.dismiss();
+    dismissInfoviewMenu();
     displayConfiguration(null);
     editorSettings.refreshServerStatus();
     setLanguageCapabilities();
@@ -1423,10 +1642,10 @@ async function stopRun(run) {
         return clearDocument(document);
       }),
     );
-    await infoview.changedCursorLocation(undefined);
+    await infoview.sink.cursor(undefined);
     if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
       await window.ironLeanTest.beforeStopDisplay?.();
-    await infoview.serverStopped({
+    await setInfoviewStopped({
       message: 'Lean server stopped',
       reason: '',
     });
@@ -1467,6 +1686,11 @@ async function stopRun(run) {
   }
 }
 
+function setInfoviewStopped(reason) {
+  serverStoppedReason = reason;
+  return infoview.sink.api.serverStopped(reason);
+}
+
 function clearDocument(document, updatePanel = resetPanelDocument) {
   if (!isLeanSource(document)) return Promise.resolve();
   if (updatePanel === resetPanelDocument) panel.retireDocument(document.uri);
@@ -1476,7 +1700,7 @@ function clearDocument(document, updatePanel = resetPanelDocument) {
   document.proofDiagnostics = [];
   monaco.editor.setModelMarkers(document.model, 'lean', []);
   if (document === selected) updateProofGlyphs();
-  return updatePanel(infoview, document.uri, document.wireVersion);
+  return updatePanel(infoview.sink.api, document.uri, document.wireVersion);
 }
 
 function button(text, label, action) {
@@ -1592,7 +1816,7 @@ function renderTabs() {
 
 function selectTab(tab) {
   if (selected === tab) return;
-  infoviewContextMenu.dismiss();
+  dismissInfoviewMenu();
   unicodeInput.detach();
   if (selected) selected.viewState = editor.saveViewState();
   selected = tab;
@@ -1763,7 +1987,9 @@ async function saveTab(tab) {
   }
 }
 
-function dialogDecision(dialog) {
+async function dialogDecision(dialog, onShow) {
+  const focusing = focusMainWindow();
+  if (focusing) await focusing;
   const previous = document.activeElement;
   return new Promise((resolve) => {
     dialog.returnValue = 'cancel';
@@ -1785,6 +2011,7 @@ function dialogDecision(dialog) {
       { once: true },
     );
     dialog.showModal();
+    onShow?.();
   });
 }
 
@@ -2002,9 +2229,11 @@ function applyWorkspaceEdit(lease, reply, rename) {
       verify(targets);
       if (targets.length !== 1 || targets[0].uri !== lease.uri) {
         renderWorkspaceEditPreview(targets);
-        const decision = dialogDecision(element('workspace-edit-preview'));
-        updateWorkspaceEditOverflow();
-        if ((await decision) !== 'apply') return;
+        const decision = await dialogDecision(
+          element('workspace-edit-preview'),
+          updateWorkspaceEditOverflow,
+        );
+        if (decision !== 'apply') return;
       }
       await Promise.all(
         targets
@@ -2064,9 +2293,10 @@ async function saveAll(tabs = documents.all()) {
 
 async function projectTransition(operation) {
   if (transition) return;
-  infoviewContextMenu.dismiss();
   transition = Symbol('project transition');
   transitionEpoch++;
+  infoview.abortDetach();
+  dismissInfoviewMenu();
   updateControls();
   try {
     return await operation(transition);
@@ -2082,6 +2312,7 @@ async function projectTransition(operation) {
 async function openProject(path) {
   if (installing) return;
   return projectTransition(async () => {
+    if (!path) await focusMainWindow();
     const candidate = await invoke('prepare_workspace', { path });
     if (!candidate || !(await resolveUnsaved(documents.all()))) return;
     editor.updateOptions({ readOnly: true });
@@ -2210,8 +2441,7 @@ async function startLean() {
     const result = await invoke('start_lean', {
       id: owner.id,
       session: run.session,
-      serverArgs: run.launchPreferences.serverArgs,
-      envPathExtensions: run.launchPreferences.envPathExtensions,
+      options: run.launchPreferences,
       events: run.events,
     });
     if (active !== run) return;
@@ -2291,8 +2521,12 @@ async function startLean() {
     if (run.sync !== 1 && run.sync !== 2)
       throw new Error('Lean does not support document changes.');
     await run.connection.sendNotification('initialized', {});
-    await infoview.serverStopped(undefined);
-    await infoview.serverRestarted(initialized);
+    if (active !== run || run.broken) return;
+    run.initializeResult = initialized;
+    await Promise.all([
+      setInfoviewStopped(undefined),
+      infoview.sink.api.serverRestarted(initialized),
+    ]);
     if (active !== run || run.broken) return;
     run.ready = true;
     run.capabilities = initialized.capabilities;
@@ -2313,7 +2547,7 @@ async function startLean() {
     if (owner !== project) return;
     owner.leanFailure = reason;
     setStatus(reason);
-    await infoview.serverStopped({
+    await setInfoviewStopped({
       message: 'Lean server unavailable',
       reason,
     });
@@ -2381,22 +2615,28 @@ async function openLeanDocument(run, tab, dependencyBuildMode) {
 }
 
 function infoviewEditFrames() {
+  const surface = infoview.frameSignal;
   if (
     import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
     window.ironLeanTest.infoviewEditFrames
   ) {
-    return window.ironLeanTest.infoviewEditFrames();
+    return awaitWithCancellation(
+      window.ironLeanTest.infoviewEditFrames(surface),
+      surface,
+    ).catch(() => {});
   }
-  return new Promise((resolve) => {
-    requestAnimationFrame(() => requestAnimationFrame(resolve));
-  });
+  if (infoview.detached)
+    return infoview.call('editFrames', [], 2_000).catch(() => {});
+  return afterInfoviewFrames(
+    AbortSignal.any([surface, AbortSignal.timeout(2_000)]),
+  );
 }
 
 editor.onDidChangeCursorPosition(() => sendCursor());
-editor.onDidChangeCursorSelection(() => infoviewContextMenu.dismiss());
+editor.onDidChangeCursorSelection(dismissInfoviewMenu);
 function changeDocument(tab, event) {
   if (applyingWorkspaceEdit) return;
-  infoviewContextMenu.dismiss();
+  dismissInfoviewMenu();
   documents.edit(tab, tab.model.getValue());
   renderTabs();
   const run = active;
@@ -2465,8 +2705,9 @@ function changeDocument(tab, event) {
         )
           return;
         opened.panelEditVersion = undefined;
-        if (panel.server.has('$/lean/fileProgress')) {
-          return infoview.gotServerNotification('$/lean/fileProgress', {
+        const sink = infoview.sink;
+        if (sink.server.has('$/lean/fileProgress')) {
+          return sink.api.gotServerNotification('$/lean/fileProgress', {
             textDocument,
             processing: tab.progress,
           });
@@ -2477,9 +2718,12 @@ function changeDocument(tab, event) {
   if (selected === tab) sendCursor();
 }
 
-function toggleBottomPanel(view) {
+async function toggleBottomPanel(view) {
   if (!project || transition) return;
-  infoviewContextMenu.dismiss();
+  const focusing = focusMainWindow();
+  if (focusing) await focusing;
+  if (!project || transition) return;
+  dismissInfoviewMenu();
   bottomView = bottomView === view ? undefined : view;
   for (const [panel, control] of [
     ['problems', 'problems-button'],
@@ -2498,11 +2742,18 @@ function toggleBottomPanel(view) {
 }
 
 function toggleLeanInfoView() {
-  if (transition) return;
-  setLeanInfoViewVisible(element('proof-pane').hidden);
+  if (transition || infoview.pending) return;
+  if (infoview.detached) return infoview.attach(false);
+  infoview.setVisible(!infoview.visible);
 }
 
-function setLeanInfoViewVisible(visible) {
+function toggleDetachedInfoView() {
+  if (transition || infoview.pending) return;
+  if (infoview.detached) return infoview.attach(true);
+  return infoview.detach();
+}
+
+function setDockedPaneVisible(visible) {
   const pane = element('proof-pane');
   if (pane.hidden === !visible) return;
   if (!visible) infoviewContextMenu.dismiss();
@@ -2512,12 +2763,12 @@ function setLeanInfoViewVisible(visible) {
     if (model) editor.focus();
     else element(project ? 'problems-button' : 'welcome-open').focus();
   }
-  updateControls();
 }
 
 function canUseInfoViewDisplay(kind) {
   return (
     !transition &&
+    !infoview.pending &&
     !toolsBusy() &&
     project?.trust === 'trusted' &&
     active?.projectId === project.id &&
@@ -2528,16 +2779,25 @@ function canUseInfoViewDisplay(kind) {
   );
 }
 
-function infoViewDisplay(kind) {
+async function infoViewDisplay(kind) {
   if (!canUseInfoViewDisplay(kind)) return;
-  infoviewContextMenu.dismiss();
+  dismissInfoviewMenu();
+  const sink = infoview.sink;
   if (
     kind === 'showGoal' ||
     kind === 'toggleAllMessages' ||
     kind === 'togglePin'
-  )
-    setLeanInfoViewVisible(true);
-  if (kind !== 'showGoal') return infoview.requestedAction({ kind });
+  ) {
+    if (infoview.detached) await infoview.focus();
+    else infoview.setVisible(true);
+  }
+  if (
+    kind !== 'showGoal' &&
+    infoview.sink === sink &&
+    canUseInfoViewDisplay(kind)
+  ) {
+    return sink.api.requestedAction({ kind });
+  }
 }
 
 function updateControls() {
@@ -2546,7 +2806,8 @@ function updateControls() {
     return;
   }
   const checked = [];
-  if (!element('proof-pane').hidden) checked.push('view-lean-infoview');
+  if (infoview.visible || infoview.detached) checked.push('view-lean-infoview');
+  if (infoview.detached) checked.push('view-detach-infoview');
   if (bottomView === 'output') checked.push('view-lean-output');
   if (bottomView === 'problems') checked.push('view-problems');
   const find = FindController.get(editor)?.getState();
@@ -2555,7 +2816,8 @@ function updateControls() {
     enabled.push('file-open-project', 'file-close-window', 'quit-iron-lean');
   if (!transition && !installing && !toolsBusy()) enabled.push('app-settings');
   if (!transition) {
-    enabled.push('view-lean-infoview');
+    if (!infoview.pending)
+      enabled.push('view-lean-infoview', 'view-detach-infoview');
     enabled.push('lean-find-symbol', 'lean-copy-symbol');
     if (isEditableLeanSource(selected)) enabled.push('lean-insert-symbol');
   }
@@ -2568,7 +2830,7 @@ function updateControls() {
     if (active?.capabilities?.definitionProvider && captureEditor(model))
       enabled.push('go-definition');
     if (unicodeInput.canConvert()) enabled.push('lean-convert-abbreviation');
-    if (active?.goals?.length && captureEditor(model))
+    if (!infoview.pending && active?.goals?.length && captureEditor(model))
       enabled.push('lean-copy-proof-comment');
     if (canUseInfoViewDisplay()) {
       enabled.push(
@@ -2632,8 +2894,8 @@ function toolsBusy() {
 async function withTools(operation, installs = false) {
   const owner = project;
   if (toolsBusy() || transition || !owner) return;
-  infoviewContextMenu.dismiss();
   toolOwner = owner;
+  dismissInfoviewMenu();
   if (installs) installing = true;
   updateControls();
   try {
@@ -2676,6 +2938,7 @@ function stopLean() {
 function canShowSetupError() {
   return Boolean(
     !transition &&
+      !infoview.pending &&
       !toolsBusy() &&
       !stopFailure &&
       project &&
@@ -2683,20 +2946,17 @@ function canShowSetupError() {
   );
 }
 
-function showSetupError() {
+async function showSetupError() {
   if (!canShowSetupError()) return;
-  infoviewContextMenu.dismiss();
-  setLeanInfoViewVisible(true);
-  renderLeanContext();
-  const pane = element('lean-context');
-  pane.scrollIntoView?.({ block: 'nearest' });
-  const actionButton = pane.querySelector('#install, #retry-lean');
-  if (actionButton) {
-    actionButton.scrollIntoView?.({ block: 'nearest' });
-    actionButton.focus();
+  dismissInfoviewMenu();
+  if (infoview.detached) {
+    const sink = infoview.sink;
+    await infoview.focus();
+    if (infoview.sink === sink && canShowSetupError())
+      await infoview.notify('focusSetup');
   } else {
-    if (pane.tabIndex < 0) pane.tabIndex = -1;
-    pane.focus();
+    infoview.setVisible(true);
+    focusLeanContext(element('lean-context'));
   }
 }
 
@@ -2819,80 +3079,89 @@ async function installToolchain(owner) {
   }, true);
 }
 
-function renderLeanContext() {
-  const pane = element('lean-context');
-  element('infoview').hidden = !(
-    active?.ready &&
-    !active.broken &&
-    isEditableLeanSource(selected)
-  );
-  const owner = project;
-  const view =
-    !owner || toolsBusy()
-      ? ''
-      : owner.trust === 'deferred'
-        ? 'deferred'
-        : missingToolchain
-          ? 'install'
-          : owner.leanFailure
-            ? 'failure'
-            : active?.ready && !element('configuration').hidden
-              ? 'configuration'
-              : '';
-  const key = JSON.stringify([
-    owner?.id,
-    view,
-    missingToolchain,
-    owner?.leanFailure,
-    view === 'configuration' ? configurationNotice?.title : '',
-    view === 'configuration' ? configurationNotice?.copy : '',
-  ]);
-  if (key === leanContextKey) return;
-  leanContextKey = key;
-  pane.replaceChildren();
-  pane.hidden = !view;
-  if (!view) return;
-  const title = document.createElement('h2');
-  const copy = document.createElement('p');
-  const actions = document.createElement('div');
-  actions.className = 'lean-actions';
-  const add = (id, label, handler) => {
-    const control = button(label, label, async () => {
-      if (project === owner && !transition && !toolsBusy()) await handler();
-    });
-    control.id = id;
-    actions.append(control);
-  };
-  if (view === 'deferred') {
-    title.textContent = 'Lean is not running';
-    copy.textContent =
-      'Editing and saving remain available. Use Lean → Start Lean when you are ready.';
-  } else if (view === 'install') {
-    title.textContent = 'Lean toolchain required';
-    copy.textContent = missingToolchain;
-    add('install', 'Install Toolchain…', () => installToolchain(owner));
-  } else {
-    title.textContent =
-      view === 'failure'
-        ? 'Lean could not check this project'
-        : (configurationNotice?.title ?? 'Project configuration changed');
-    copy.textContent =
-      view === 'failure'
-        ? owner.leanFailure
-        : (configurationNotice?.copy ??
-          'Restart Lean to use the current Lake configuration.');
-    add(
-      'retry-lean',
-      view === 'failure' ? 'Retry Lean' : 'Restart Lean',
-      requestLean,
-    );
-  }
-  pane.append(title, copy, actions);
+function leanContextCard() {
+  if (!project || toolsBusy()) return null;
+  if (project.trust === 'deferred')
+    return {
+      title: 'Lean is not running',
+      copy: 'Editing and saving remain available. Use Lean → Start Lean when you are ready.',
+    };
+  if (missingToolchain)
+    return {
+      title: 'Lean toolchain required',
+      copy: missingToolchain,
+      action: { id: 'install', label: 'Install Toolchain…' },
+    };
+  if (project.leanFailure)
+    return {
+      title: 'Lean could not check this project',
+      copy: project.leanFailure,
+      action: { id: 'retry-lean', label: 'Retry Lean' },
+    };
+  if (active?.ready && configurationNotice)
+    return {
+      title: configurationNotice.title,
+      copy: configurationNotice.copy,
+      action: { id: 'retry-lean', label: 'Restart Lean' },
+    };
+  return null;
 }
 
-function editorAction(id) {
+function activateLeanContext(id) {
+  if (transition || toolsBusy() || !id || leanContextCard()?.action?.id !== id)
+    return;
+  return id === 'install' ? installToolchain(project) : requestLean();
+}
+
+function showInfoviewProof() {
+  return Boolean(
+    active?.ready && !active.broken && isEditableLeanSource(selected),
+  );
+}
+
+function syncDetachedPresentation(
+  showProof = showInfoviewProof(),
+  card = leanContextCard(),
+) {
+  if (!infoview.detached) return;
+  const next = {
+    showProof,
+    card,
+    empty: toolsBusy() ? 'Waiting for Lean…' : 'No active Lean file.',
+    dark: appearance.matches,
+    typography: infoviewTypography,
+    blocked: Boolean(transition),
+    interactive: showProof && canUseInfoViewDisplay(),
+    revision: infoviewRevision,
+  };
+  const key = JSON.stringify(next);
+  if (key === lastDetachedPresentation) return;
+  lastDetachedPresentation = key;
+  void infoview.notify('presentation', next);
+}
+
+function renderLeanContext() {
+  const proof = showInfoviewProof();
+  element('infoview').hidden = !proof;
+  const card = leanContextCard();
+  const owner = project;
+  const key = JSON.stringify([owner?.id, card]);
+  if (key !== leanContextKey) {
+    leanContextKey = key;
+    renderLeanContextCard(element('lean-context'), card, () => {
+      if (owner === project)
+        void runAction(() => activateLeanContext(card?.action?.id));
+    });
+  }
+  syncDetachedPresentation(proof, card);
+}
+
+async function editorAction(id) {
   if (!selected || transition) return;
-  infoviewContextMenu.dismiss();
+  const focusing = focusMainWindow();
+  if (focusing) await focusing;
+  if (!selected || transition) return;
+  dismissInfoviewMenu();
   editor.focus();
   return editor.getAction(id)?.run();
 }
@@ -2918,6 +3187,7 @@ const commands = {
   'view-lean-output': () => toggleBottomPanel('output'),
   'view-problems': () => toggleBottomPanel('problems'),
   'view-lean-infoview': toggleLeanInfoView,
+  'view-detach-infoview': toggleDetachedInfoView,
   'lean-start': requestLean,
   'lean-restart': requestLean,
   'lean-stop': stopLean,
@@ -2937,10 +3207,25 @@ const commands = {
 };
 
 void Promise.all([
-  listen('file-command', ({ payload }) => {
+  appWindow.listen('file-command', ({ payload }) => {
     if (menuReady && Object.hasOwn(commands, payload))
       void runAction(commands[payload]);
   }),
+  appWindow.listen(
+    'infoview-from-detached',
+    ({ payload: { epoch, packet } }) => {
+      if (
+        import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+        packet.kind === 'ready' &&
+        window.ironLeanTest.dropInfoviewReady
+      )
+        return;
+      infoview.receive(epoch, packet);
+    },
+  ),
+  appWindow.listen('infoview-window-closed', ({ payload }) =>
+    infoview.closed(payload),
+  ),
   editorSettings.load(),
 ])
   .then(() => {
@@ -2984,7 +3269,7 @@ action('problems-button', commands['view-problems']);
 action('output-button', commands['view-lean-output']);
 FindController.get(editor)?.getState().onFindReplaceStateChange(updateControls);
 
-const appWindow = getCurrentWindow();
+appearance.addEventListener('change', () => syncDetachedPresentation());
 void appWindow.onCloseRequested((event) => {
   event.preventDefault();
   if (installing) return;
@@ -2993,6 +3278,7 @@ void appWindow.onCloseRequested((event) => {
       if (!(await resolveUnsaved(documents.all()))) return;
       editor.updateOptions({ readOnly: true });
       await stop().catch(displayOperationError);
+      await infoview.attach(false, { focus: false });
       await appWindow.destroy();
     }),
   );

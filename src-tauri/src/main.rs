@@ -1,3 +1,10 @@
+mod infoview_window;
+
+use infoview_window::{
+    close_focused_infoview, close_infoview_window, destroy_infoview, focus_infoview_window,
+    focus_main_window, infoview_bridge_message, open_infoview_window, require_main_window,
+    send_to_infoview_window, window_destroyed, InfoviewWindowState, TestTheme,
+};
 use iron_lean::{
     effective_toolchain, extended_path, find_elan_in, ipc_message, lake_command,
     lake_reported_fallback,
@@ -10,7 +17,7 @@ use iron_lean::{
 };
 use lsp_server::Message;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     env,
@@ -28,7 +35,7 @@ use std::{
 use tauri::{
     ipc::Channel,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
-    AppHandle, Emitter, Manager, State, Url,
+    AppHandle, Emitter, EventTarget, Manager, State, Url, WebviewWindow,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -59,7 +66,8 @@ fn preferences_store(app: &AppHandle) -> Result<Preferences> {
 }
 
 #[tauri::command]
-fn load_preferences(app: AppHandle) -> Result<Option<String>> {
+fn load_preferences(window: WebviewWindow, app: AppHandle) -> Result<Option<String>> {
+    require_main_window(window.label())?;
     preferences_store(&app)?
         .load()
         .map_err(|error| error.to_string())
@@ -67,11 +75,13 @@ fn load_preferences(app: AppHandle) -> Result<Option<String>> {
 
 #[tauri::command]
 fn save_preferences(
+    window: WebviewWindow,
     app: AppHandle,
     record: String,
     expected: Option<String>,
     reset: bool,
 ) -> Result<()> {
+    require_main_window(window.label())?;
     preferences_store(&app)?
         .save(&record, expected.as_deref(), reset)
         .map_err(|error| error.to_string())
@@ -99,9 +109,11 @@ struct Workspaces(Arc<Mutex<Projects>>);
 
 #[tauri::command]
 async fn prepare_workspace(
+    window: WebviewWindow,
     path: Option<PathBuf>,
     workspaces: State<'_, Workspaces>,
 ) -> Result<Option<Project>> {
+    require_main_window(window.label())?;
     let workspaces = Arc::clone(&workspaces.0);
     tauri::async_runtime::spawn_blocking(move || {
         let selected = match path {
@@ -136,7 +148,13 @@ async fn prepare_workspace(
 }
 
 #[tauri::command]
-fn commit_workspace(id: u32, previous: Option<u32>, workspaces: State<Workspaces>) -> Result<()> {
+fn commit_workspace(
+    window: WebviewWindow,
+    id: u32,
+    previous: Option<u32>,
+    workspaces: State<Workspaces>,
+) -> Result<()> {
+    require_main_window(window.label())?;
     let mut state = workspaces.0.lock().map_err(|error| error.to_string())?;
     let candidate = state
         .candidate
@@ -155,10 +173,12 @@ fn commit_workspace(id: u32, previous: Option<u32>, workspaces: State<Workspaces
 
 #[tauri::command]
 async fn read_workspace_file(
+    window: WebviewWindow,
     id: u32,
     relative: String,
     workspaces: State<'_, Workspaces>,
 ) -> Result<Snapshot> {
+    require_main_window(window.label())?;
     let workspaces = Arc::clone(&workspaces.0);
     tauri::async_runtime::spawn_blocking(move || {
         workspaces
@@ -174,12 +194,14 @@ async fn read_workspace_file(
 
 #[tauri::command]
 async fn save_workspace_file(
+    window: WebviewWindow,
     id: u32,
     relative: String,
     revision: String,
     text: String,
     workspaces: State<'_, Workspaces>,
 ) -> Result<String> {
+    require_main_window(window.label())?;
     let workspaces = Arc::clone(&workspaces.0);
     tauri::async_runtime::spawn_blocking(move || {
         workspaces
@@ -228,11 +250,13 @@ fn preflight(elan: &Path, root: &Path, env_path_extensions: &[String]) -> Result
 
 #[tauri::command]
 async fn install_toolchain(
+    window: WebviewWindow,
     id: u32,
     expected: String,
     env_path_extensions: Vec<String>,
     workspaces: State<'_, Workspaces>,
 ) -> Result<()> {
+    require_main_window(window.label())?;
     validate_server_options(&[], &env_path_extensions).map_err(|error| error.to_string())?;
     let workspaces = Arc::clone(&workspaces.0);
     tauri::async_runtime::spawn_blocking(move || {
@@ -328,16 +352,28 @@ impl Drop for Server {
 #[derive(Default)]
 struct ServerSlot(Mutex<ServerLifecycle<Server>>);
 
-#[tauri::command]
-async fn start_lean(
-    id: u32,
-    session: u32,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerOptions {
     server_args: Vec<String>,
     env_path_extensions: Vec<String>,
+}
+
+#[tauri::command]
+async fn start_lean(
+    window: WebviewWindow,
+    id: u32,
+    session: u32,
+    options: ServerOptions,
     events: Channel<ServerEvent>,
     slot: State<'_, ServerSlot>,
     workspaces: State<'_, Workspaces>,
 ) -> Result<StartResult> {
+    require_main_window(window.label())?;
+    let ServerOptions {
+        server_args,
+        env_path_extensions,
+    } = options;
     validate_server_options(&server_args, &env_path_extensions)
         .map_err(|error| error.to_string())?;
     if !slot
@@ -572,12 +608,14 @@ fn watch_configuration(
 
 #[tauri::command]
 async fn inspect_configuration(
+    window: WebviewWindow,
     id: u32,
     session: u32,
     ready: bool,
     slot: State<'_, ServerSlot>,
     workspaces: State<'_, Workspaces>,
 ) -> Result<Vec<&'static str>> {
+    require_main_window(window.label())?;
     let running = slot.0.lock().map_err(|error| error.to_string())?;
     let server = running
         .running(session)
@@ -608,12 +646,14 @@ struct DefinitionSource {
 
 #[tauri::command]
 async fn read_definition_file(
+    window: WebviewWindow,
     id: u32,
     session: u32,
     uri: String,
     slot: State<'_, ServerSlot>,
     workspaces: State<'_, Workspaces>,
 ) -> Result<DefinitionSource> {
+    require_main_window(window.label())?;
     let url = Url::parse(&uri).map_err(|error| error.to_string())?;
     if url.host_str().is_some() || url.query().is_some() || url.fragment().is_some() {
         return Err("The definition must be a local file.".into());
@@ -660,7 +700,13 @@ async fn read_definition_file(
 }
 
 #[tauri::command]
-async fn send_lean(session: u32, message: Message, slot: State<'_, ServerSlot>) -> Result<()> {
+async fn send_lean(
+    window: WebviewWindow,
+    session: u32,
+    message: Message,
+    slot: State<'_, ServerSlot>,
+) -> Result<()> {
+    require_main_window(window.label())?;
     let sender = slot
         .0
         .lock()
@@ -675,7 +721,8 @@ async fn send_lean(session: u32, message: Message, slot: State<'_, ServerSlot>) 
 }
 
 #[tauri::command]
-fn stop_lean(session: u32, slot: State<ServerSlot>) -> Result<()> {
+fn stop_lean(window: WebviewWindow, session: u32, slot: State<ServerSlot>) -> Result<()> {
+    require_main_window(window.label())?;
     let mut slot = slot.0.lock().map_err(|error| error.to_string())?;
     slot.stop(session);
     Ok(())
@@ -689,12 +736,19 @@ fn close_main_window(app: &AppHandle) -> tauri::Result<()> {
 }
 
 #[tauri::command]
-fn request_quit(app: AppHandle) -> Result<()> {
+fn request_quit(window: WebviewWindow, app: AppHandle) -> Result<()> {
+    require_main_window(window.label())?;
     close_main_window(&app).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-fn test_window_appearance(app: AppHandle, dark: Option<bool>) -> Result<()> {
+fn test_window_appearance(
+    window: WebviewWindow,
+    app: AppHandle,
+    dark: Option<bool>,
+    state: State<TestTheme>,
+) -> Result<()> {
+    require_main_window(window.label())?;
     if !cfg!(feature = "e2e") {
         return Err("The native test driver is unavailable.".into());
     }
@@ -705,19 +759,23 @@ fn test_window_appearance(app: AppHandle, dark: Option<bool>) -> Result<()> {
             tauri::Theme::Light
         }
     });
-    app.get_webview_window("main")
-        .ok_or("The main window is unavailable.")?
-        .set_theme(theme)
-        .map_err(|error| error.to_string())
+    *state.0.lock().map_err(|error| error.to_string())? = theme;
+    window.set_theme(theme).map_err(|error| error.to_string())?;
+    if let Some(detached) = app.get_webview_window("infoview") {
+        detached
+            .set_theme(theme)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn test_window_size(app: AppHandle, width: f64, height: f64) -> Result<()> {
+fn test_window_size(window: WebviewWindow, width: f64, height: f64) -> Result<()> {
+    require_main_window(window.label())?;
     if !cfg!(feature = "e2e") {
         return Err("The native test driver is unavailable.".into());
     }
-    app.get_webview_window("main")
-        .ok_or("The main window is unavailable.")?
+    window
         .set_size(tauri::LogicalSize::new(width, height))
         .map_err(|error| error.to_string())
 }
@@ -733,11 +791,13 @@ struct FileItems {
 
 #[tauri::command]
 fn set_file_menu(
+    window: WebviewWindow,
     revision: u32,
     enabled: Vec<String>,
     checked: Vec<String>,
     menu: State<FileMenu>,
 ) -> Result<()> {
+    require_main_window(window.label())?;
     let mut menu = menu.0.lock().map_err(|error| error.to_string())?;
     let items = menu.as_mut().ok_or("The File menu is unavailable.")?;
     if revision > items.revision {
@@ -757,6 +817,9 @@ fn set_file_menu(
 }
 
 fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
+    if matches!(id, "file-close-window" | "file-close-editor") && close_focused_infoview(app)? {
+        return Ok(());
+    }
     match id {
         "quit-iron-lean" | "file-close-window" => close_main_window(app),
         "file-open-project"
@@ -769,6 +832,7 @@ fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
         | "view-lean-output"
         | "view-problems"
         | "view-lean-infoview"
+        | "view-detach-infoview"
         | "go-definition"
         | "lean-start"
         | "lean-restart"
@@ -785,18 +849,20 @@ fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
         | "lean-find-symbol"
         | "lean-insert-symbol"
         | "lean-copy-symbol"
-        | "app-settings" => app.emit("file-command", id),
+        | "app-settings" => app.emit_to(EventTarget::window("main"), "file-command", id),
         _ => Ok(()),
     }
 }
 
 #[tauri::command]
 fn test_file_menu(
+    window: WebviewWindow,
     app: AppHandle,
     action: Option<String>,
     checked_state: Option<bool>,
     menu: State<FileMenu>,
 ) -> Result<BTreeMap<&'static str, bool>> {
+    require_main_window(window.label())?;
     if !cfg!(feature = "e2e") {
         return Err("The native test driver is unavailable.".into());
     }
@@ -915,6 +981,14 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         None::<&str>,
     )?;
+    let detach_infoview = CheckMenuItem::with_id(
+        app,
+        "view-detach-infoview",
+        "Detach InfoView",
+        false,
+        false,
+        None::<&str>,
+    )?;
     let output = CheckMenuItem::with_id(
         app,
         "view-lean-output",
@@ -932,9 +1006,10 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         Some("Shift+Cmd+M"),
     )?;
     view.insert(&infoview, 0)?;
-    view.insert(&problems, 1)?;
-    view.insert(&output, 2)?;
-    view.insert(&PredefinedMenuItem::separator(app)?, 3)?;
+    view.insert(&detach_infoview, 1)?;
+    view.insert(&problems, 2)?;
+    view.insert(&output, 3)?;
+    view.insert(&PredefinedMenuItem::separator(app)?, 4)?;
     let go = Submenu::new(app, "Go", true)?;
     append(&go, "go-definition", "Go to Definition", Some("F12"), false)?;
     let lean = Submenu::new(app, "Lean", true)?;
@@ -1035,6 +1110,7 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             ("view-lean-output", output),
             ("view-problems", problems),
             ("view-lean-infoview", infoview),
+            ("view-detach-infoview", detach_infoview),
         ]),
         revision: 0,
     });
@@ -1057,6 +1133,8 @@ fn main() {
         .manage(ServerSlot::default())
         .manage(Workspaces::default())
         .manage(FileMenu::default())
+        .manage(InfoviewWindowState::default())
+        .manage(TestTheme::default())
         .menu(native_menu)
         .on_menu_event(|app, event| {
             let _ = dispatch_file_menu(app, event.id().as_ref());
@@ -1076,17 +1154,32 @@ fn main() {
             stop_lean,
             request_quit,
             set_file_menu,
+            open_infoview_window,
+            close_infoview_window,
+            focus_infoview_window,
+            focus_main_window,
+            send_to_infoview_window,
+            infoview_bridge_message,
             test_window_appearance,
             test_window_size,
             test_file_menu
         ])
         .build(tauri::generate_context!())
         .expect("build Iron Lean")
-        .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
+        .run(|app, event| match event {
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } => {
+                window_destroyed(app, &label);
+            }
+            tauri::RunEvent::Exit => {
+                let _ = destroy_infoview(app);
                 if let Ok(mut slot) = app.state::<ServerSlot>().0.lock() {
                     slot.close();
                 }
             }
+            _ => {}
         });
 }

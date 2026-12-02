@@ -1,0 +1,5 @@
+{
+  "identifier": "infoview",
+  "windows": ["infoview"],
+  "permissions": ["core:event:allow-listen"]
+}
