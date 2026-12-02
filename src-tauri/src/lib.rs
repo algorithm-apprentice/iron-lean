@@ -4,9 +4,13 @@ pub mod startup_log;
 pub mod workspace;
 use serde_json::{json, Value};
 use std::{
-    io,
-    path::{Path, PathBuf},
-    process::{ChildStdin, Command},
+    env,
+    ffi::{OsStr, OsString},
+    io::{self, Read},
+    path::{Component, Path, PathBuf},
+    process::{ChildStdin, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -155,7 +159,259 @@ pub fn effective_toolchain(state: &Value) -> Toolchain {
     }
 }
 
-pub fn lake_command(sysroot: &Path, project_root: &Path) -> io::Result<Command> {
+const MAX_SERVER_LIST_ITEMS: usize = 32;
+const MAX_SERVER_ITEM_UTF8_BYTES: usize = 512;
+const BLOCKED_SERVER_LONG_FLAGS: &[&str] = &[
+    "--server",
+    "--worker",
+    "--stdin",
+    "--run",
+    "--help",
+    "--version",
+    "--short-version",
+    "--githash",
+    "--features",
+    "--print-prefix",
+    "--print-libdir",
+    "--deps",
+    "--src-deps",
+    "--json",
+    "--setup",
+    "--incr-save",
+    "--incr-load",
+    "--incr-header-save",
+    "--plugin",
+    "--load-dynlib",
+];
+
+fn valid_server_text_entry(value: &str) -> bool {
+    !value.is_empty()
+        && value == value.trim()
+        && value.len() <= MAX_SERVER_ITEM_UTF8_BYTES
+        && !value.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
+}
+
+fn blocked_server_arg(value: &str) -> bool {
+    if value == "--" {
+        return true;
+    }
+    if value.starts_with("--") {
+        let flag = value.split_once('=').map_or(value, |(flag, _)| flag);
+        return flag.len() > 2
+            && BLOCKED_SERVER_LONG_FLAGS
+                .iter()
+                .any(|blocked| blocked.starts_with(flag));
+    }
+    if let Some(short) = value.strip_prefix('-') {
+        let rest = short.trim_start_matches('q');
+        return matches!(rest.as_bytes().first(), Some(b'h' | b'v' | b'V' | b'g'));
+    }
+    false
+}
+
+fn valid_env_path_entry(value: &str) -> bool {
+    if !valid_server_text_entry(value) || value.contains(':') {
+        return false;
+    }
+    if value.starts_with('~') {
+        return false;
+    }
+    if value.split(['/', '\\']).any(|segment| segment == "..") {
+        return false;
+    }
+    !Path::new(value)
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+}
+
+pub fn validate_server_options(
+    server_args: &[String],
+    env_path_extensions: &[String],
+) -> io::Result<()> {
+    if server_args.len() > MAX_SERVER_LIST_ITEMS
+        || server_args
+            .iter()
+            .any(|arg| !valid_server_text_entry(arg) || blocked_server_arg(arg))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid Lean server arguments.",
+        ));
+    }
+    if env_path_extensions.len() > MAX_SERVER_LIST_ITEMS
+        || env_path_extensions
+            .iter()
+            .any(|entry| !valid_env_path_entry(entry))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid additional PATH directories.",
+        ));
+    }
+    Ok(())
+}
+
+pub fn extended_path(
+    base_path: Option<&OsStr>,
+    project_root: Option<&Path>,
+    extensions: &[String],
+) -> Option<OsString> {
+    if extensions.is_empty() {
+        return None;
+    }
+    let mut resolved = Vec::new();
+    for entry in extensions {
+        let path = Path::new(entry);
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(root) = project_root {
+            root.join(path)
+        } else {
+            continue;
+        };
+        if !resolved.contains(&candidate) {
+            resolved.push(candidate);
+        }
+    }
+    if resolved.is_empty() {
+        return None;
+    }
+    if let Some(base) = base_path {
+        for segment in env::split_paths(base) {
+            if !segment.as_os_str().is_empty() && !resolved.contains(&segment) {
+                resolved.push(segment);
+            }
+        }
+    }
+    env::join_paths(resolved).ok()
+}
+
+pub fn find_elan_in(
+    elan_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    base_path: Option<&OsStr>,
+    extensions: &[String],
+) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(elan_home) = elan_home {
+        if !elan_home.is_empty() {
+            dirs.push(PathBuf::from(elan_home).join("bin"));
+        }
+    }
+    if let Some(home) = home {
+        if !home.is_empty() {
+            dirs.push(PathBuf::from(home).join(".elan/bin"));
+        }
+    }
+    if let Some(base) = base_path {
+        for segment in env::split_paths(base) {
+            if !segment.as_os_str().is_empty() {
+                dirs.push(segment);
+            }
+        }
+    }
+    for entry in extensions {
+        let path = Path::new(entry);
+        if path.is_absolute() {
+            dirs.push(path.to_path_buf());
+        }
+    }
+    dirs.into_iter()
+        .map(|bin| bin.join("elan"))
+        .find(|path| path.is_absolute() && path.is_file())
+}
+
+pub fn parse_lean_short_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+        return None;
+    }
+    let normalized = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let (core, prerelease) = match normalized.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (normalized, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let patch = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    if major.is_empty()
+        || !major.bytes().all(|b| b.is_ascii_digit())
+        || minor.is_empty()
+        || !minor.bytes().all(|b| b.is_ascii_digit())
+        || major.parse::<u32>().is_err()
+        || minor.parse::<u32>().is_err()
+    {
+        return None;
+    }
+    if let Some(patch) = patch {
+        if patch.is_empty()
+            || !patch.bytes().all(|b| b.is_ascii_digit())
+            || patch.parse::<u32>().is_err()
+        {
+            return None;
+        }
+    }
+    if let Some(pre) = prerelease {
+        if pre.is_empty() || !pre.chars().all(|c| c.is_ascii_graphic()) {
+            return None;
+        }
+    }
+    Some(normalized.to_string())
+}
+
+pub fn probe_lean_short_version(sysroot: &Path) -> Option<String> {
+    let lean = sysroot.join("bin/lean");
+    if !lean.is_file() {
+        return None;
+    }
+    let mut child = Command::new(lean)
+        .arg("--short-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env("LEAN_SYSROOT", sysroot)
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(257).read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    if !status?.success() {
+        return None;
+    }
+    let output = reader.join().ok()?;
+    if output.len() > 256 {
+        return None;
+    }
+    let text = String::from_utf8(output).ok()?;
+    parse_lean_short_version(&text)
+}
+
+pub fn lake_command(
+    sysroot: &Path,
+    project_root: &Path,
+    server_args: &[String],
+    env_path_extensions: &[String],
+) -> io::Result<Command> {
+    validate_server_options(server_args, env_path_extensions)?;
     let lake = sysroot.join("bin/lake");
     if !lake.is_file() || !sysroot.join("bin/lean").is_file() {
         return Err(io::Error::new(
@@ -167,8 +423,16 @@ pub fn lake_command(sysroot: &Path, project_root: &Path) -> io::Result<Command> 
     command
         .args(["serve", "--"])
         .arg(project_root)
+        .args(server_args)
         .current_dir(project_root)
         .env("LEAN_SYSROOT", sysroot);
+    if let Some(path) = extended_path(
+        env::var_os("PATH").as_deref(),
+        Some(project_root),
+        env_path_extensions,
+    ) {
+        command.env("PATH", path);
+    }
     Ok(command)
 }
 

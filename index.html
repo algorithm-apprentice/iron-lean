@@ -114,6 +114,19 @@
               <option value="Sort by message location">Source order</option>
             </select>
           </label>
+          <h3 id="server-settings-heading">Lean Server</h3>
+          <label><input id="server-auto-build-deps" type="checkbox"> Automatically build dependencies on open</label>
+          <p id="server-auto-build-note" hidden></p>
+          <label>Server trace
+            <select id="server-trace">
+              <option value="off">Off</option>
+              <option value="messages">Messages</option>
+              <option value="compact">Compact</option>
+              <option value="verbose">Verbose</option>
+            </select>
+          </label>
+          <label>Extra server arguments (one per line) <textarea id="server-args" rows="3" spellcheck="false" placeholder="One argument per line (e.g. -DwarningAsError=true)"></textarea></label>
+          <label>Additional PATH directories (one per line) <textarea id="server-env-path" rows="3" spellcheck="false" placeholder="One directory per line"></textarea></label>
         </div>
         <p id="unicode-settings-error" role="alert" hidden></p>
         <div class="settings-actions">

@@ -67,6 +67,12 @@ const infoviewRenderingMode = process.argv.find((arg) =>
 const infoviewTypographyMode = process.argv.find((arg) =>
   arg.startsWith('--infoview-typography-'),
 );
+const serverPreferencesMode = process.argv.find((arg) =>
+  arg.startsWith('--server-preferences-'),
+);
+const redisplaySetupErrorOnly = process.argv.includes(
+  '--redisplay-setup-error',
+);
 const diagnosticDecorationsOnly = process.argv.includes(
   '--diagnostic-decorations',
 );
@@ -132,6 +138,26 @@ if (!mathlib) {
     await writeFile(
       join(project, 'lakefile.toml'),
       `${lakeConfig}\n[[lean_lib]]\nname = "RestartDependency"\n`,
+    );
+  }
+  if (serverPreferencesMode) {
+    await mkdir(join(project, 'tools/bin'), { recursive: true });
+    await writeFile(join(project, 'DepA.lean'), 'def depVal : Nat := 1\n');
+    await writeFile(
+      join(project, 'DepB.lean'),
+      'import DepA\nexample : depVal = 2 := rfl\n',
+    );
+    await writeFile(
+      join(project, 'Proof.lean'),
+      [
+        'example : True := by sorry',
+        '#eval (show IO Unit from do IO.println ((← IO.getEnv "PATH").getD ""))',
+        '',
+      ].join('\n'),
+    );
+    await writeFile(
+      join(project, 'lakefile.toml'),
+      `${lakeConfig}\n[[lean_lib]]\nname = "DepA"\n[[lean_lib]]\nname = "DepB"\n`,
     );
   }
   await mkdir(join(project, 'Sources é'));
@@ -227,12 +253,28 @@ const override = approvedInstall
   ? 'leanprover/lean4:v4.36.0'
   : 'leanprover/lean4:v4.35.0';
 const localElan = process.env.ELAN_HOME || join(homedir(), '.elan');
-if (workspaceEditsOnly || renameOnly) {
+if (
+  workspaceEditsOnly ||
+  renameOnly ||
+  restartLeanFileOnly ||
+  serverPreferencesMode === '--server-preferences-save'
+) {
+  const target = renameOnly
+    ? 'Proof'
+    : restartLeanFileOnly
+      ? 'RestartDependency'
+      : serverPreferencesMode
+        ? 'DepA'
+        : 'ImportsFixture';
   execFileSync(
     join(localElan, 'toolchains', 'leanprover--lean4---v4.36.0', 'bin', 'lake'),
-    ['build', renameOnly ? 'Proof' : 'ImportsFixture'],
+    ['build', target],
     { cwd: project, timeout: 15_000 },
   );
+  if (serverPreferencesMode === '--server-preferences-save') {
+    await delay(50);
+    await writeFile(join(project, 'DepA.lean'), 'def depVal : Nat := 2\n');
+  }
 }
 const prefsHome = process.env.IRON_LEAN_PREFS_HOME || join(sandbox, 'settings');
 const prefsFile = join(prefsHome, 'preferences.json');
@@ -291,6 +333,38 @@ const malformedTypographyRecord = JSON.stringify({
 if (infoviewTypographyMode === '--infoview-typography-malformed') {
   await mkdir(prefsHome, { recursive: true });
   await writeFile(prefsFile, malformedTypographyRecord, { flag: 'wx' });
+}
+const malformedServerRecord = JSON.stringify({
+  ...JSON.parse(legacyInfoviewRecord),
+  server: { traceServer: 'loud', serverArgs: ['--plugin=evil.dylib'] },
+});
+if (serverPreferencesMode === '--server-preferences-malformed') {
+  await mkdir(prefsHome, { recursive: true });
+  await writeFile(prefsFile, malformedServerRecord, { flag: 'wx' });
+}
+if (dependencyFailure) {
+  await mkdir(prefsHome, { recursive: true });
+  await writeFile(
+    prefsFile,
+    JSON.stringify({
+      version: 1,
+      unicode: defaultUnicodePreferences(),
+      server: { automaticallyBuildDependencies: true },
+    }),
+    { flag: 'wx' },
+  );
+}
+if (redisplaySetupErrorOnly) {
+  await mkdir(prefsHome, { recursive: true });
+  await writeFile(
+    prefsFile,
+    JSON.stringify({
+      version: 1,
+      unicode: defaultUnicodePreferences(),
+      infoview: { autoOpen: false },
+    }),
+    { flag: 'wx' },
+  );
 }
 const invalidProofSettings = JSON.stringify({
   ...legacyProofSettings,
@@ -995,7 +1069,762 @@ try {
     for (const character of value)
       await js('window.ironLeanTest.type(arguments[0]);', character);
   };
-  if (infoviewTypographyMode) {
+  if (redisplaySetupErrorOnly) {
+    const paneHidden = () =>
+      js('return document.querySelector("#proof-pane").hidden;');
+    const checked = () => js('return window.ironLeanTest.menuChecked();');
+    // 1. Starts hidden via autoOpen: false; deferred trust is not a setup error.
+    await eventually(
+      'Starts hidden and Show Setup Error is disabled under deferred trust',
+      async () => ({
+        hidden: await paneHidden(),
+        showErrEnabled: (await menu())['lean-show-setup-error'],
+      }),
+      ({ hidden, showErrEnabled }) => hidden && !showErrEnabled,
+    );
+    await js(
+      'void window.ironLeanTest.dispatchCommand("lean-show-setup-error");',
+    );
+    await delay(100);
+    assert.equal(
+      await paneHidden(),
+      true,
+      'Stale Show Setup Error dispatch leaves hidden #proof-pane hidden',
+    );
+
+    // 2. Trigger genuinely overflowing startup failure while #proof-pane is hidden.
+    const originalToolchain = await readFile(
+      join(project, 'lean-toolchain'),
+      'utf8',
+    );
+    const longInvalidToolchain = `${[
+      'invalid-toolchain',
+      ...Array.from(
+        { length: 65 },
+        (_, i) => `detail-segment-${String(i).padStart(2, '0')}`,
+      ),
+    ].join(' ')}\n`;
+    await writeFile(join(project, 'lean-toolchain'), longInvalidToolchain);
+    await start();
+    await eventually(
+      'Long preflight failure enables Show Setup Error while #proof-pane remains hidden',
+      async () => ({
+        hidden: await paneHidden(),
+        showErrEnabled: (await menu())['lean-show-setup-error'],
+      }),
+      ({ hidden, showErrEnabled }) => hidden && showErrEnabled,
+    );
+
+    // Compact 840x600 size: invoke Show Setup Error -> reveals #proof-pane, checks menu, overflows #lean-context, and scrolls/focuses #retry-lean.
+    await js('void window.ironLeanTest.resize(840, 600);');
+    await eventually(
+      'Window is compact for setup-error visual review',
+      () => js('return innerWidth <= 840 && innerHeight <= 601;'),
+      Boolean,
+    );
+    await dispatch('lean-show-setup-error');
+    await eventually(
+      'Show Setup Error reveals #proof-pane, checks View → Lean InfoView, scrolls overflowing #lean-context, and focuses #retry-lean',
+      async () => ({
+        hidden: await paneHidden(),
+        viewChecked: (await checked())['view-lean-infoview'],
+        activeId: await js('return document.activeElement?.id ?? "";'),
+        overflows:
+          await js(`const ctx = document.querySelector('#lean-context');
+          return Boolean(ctx && ctx.scrollHeight > ctx.clientHeight);`),
+        retryVisible:
+          await js(`const btn = document.querySelector('#retry-lean');
+          const ctx = document.querySelector('#lean-context');
+          const status = document.querySelector('#status-bar');
+          if (!btn || !ctx || !status) return false;
+          const b = btn.getBoundingClientRect();
+          const c = ctx.getBoundingClientRect();
+          const s = status.getBoundingClientRect();
+          return b.height > 0 && b.top >= c.top - 1 && b.bottom <= c.bottom + 1 && b.bottom <= s.top + 1;`),
+      }),
+      ({ hidden, viewChecked, activeId, overflows, retryVisible }) =>
+        !hidden &&
+        viewChecked &&
+        activeId === 'retry-lean' &&
+        overflows &&
+        retryVisible,
+    );
+    if (screenshotDirectory) {
+      for (const [dark, name] of [
+        [false, 'setup-error-redisplay-light'],
+        [true, 'setup-error-redisplay-dark'],
+      ]) {
+        await js('void window.ironLeanTest.appearance(arguments[0]);', dark);
+        await delay(80);
+        await js('window.ironLeanTest.renderEditor();');
+        await capture(name);
+      }
+      await js('void window.ironLeanTest.appearance(false);');
+    }
+
+    // 3. When #proof-pane is already visible, Show Setup Error still moves focus to #retry-lean.
+    await js('window.ironLeanTest.focusEditor();');
+    await eventually(
+      'Editor focused before re-invoking Show Setup Error',
+      () =>
+        js(
+          'return document.querySelector("#editor").contains(document.activeElement);',
+        ),
+      Boolean,
+    );
+    await dispatch('lean-show-setup-error');
+    await eventually(
+      'Show Setup Error focuses #retry-lean even when #proof-pane is already visible',
+      () => js('return document.activeElement?.id ?? "";'),
+      (id) => id === 'retry-lean',
+    );
+
+    // 4. Recover cleanly -> Show Setup Error disables in healthy, restart-notice, and stopped states.
+    await writeFile(join(project, 'lean-toolchain'), originalToolchain);
+    await start();
+    await eventually(
+      'Healthy Lean disables Show Setup Error',
+      async () => ({
+        ready: (await menu())['lean-stop'],
+        showErrEnabled: (await menu())['lean-show-setup-error'],
+      }),
+      ({ ready, showErrEnabled }) => ready && !showErrEnabled,
+    );
+    await dispatch('app-settings');
+    await eventually(
+      'Settings opens to trigger restart-notice state',
+      () => js('return document.querySelector("#unicode-settings").open;'),
+      Boolean,
+    );
+    await js(`document.querySelector('#server-args').value = '-q';
+      document.querySelector('#unicode-settings button[value=apply]').click();`);
+    await eventually(
+      'Restart notice is active while Show Setup Error stays disabled',
+      async () => ({
+        banner: await js(
+          'return document.querySelector("#configuration").textContent;',
+        ),
+        showErrEnabled: (await menu())['lean-show-setup-error'],
+      }),
+      ({ banner, showErrEnabled }) =>
+        banner.includes('server arguments') && !showErrEnabled,
+    );
+    await dispatch('lean-stop');
+    await eventually(
+      'Stopped state keeps Show Setup Error disabled',
+      async () => ({
+        stopped: !(await menu())['lean-stop'],
+        showErrEnabled: (await menu())['lean-show-setup-error'],
+      }),
+      ({ stopped, showErrEnabled }) => stopped && !showErrEnabled,
+    );
+
+    // 5. Project switch clears an active setup error and disables Show Setup Error.
+    await writeFile(join(project, 'lean-toolchain'), longInvalidToolchain);
+    await start();
+    await eventually(
+      'Setup error active before project switch',
+      menu,
+      (items) => items['lean-show-setup-error'],
+    );
+    const secondProject = join(sandbox, 'SecondProject');
+    await mkdir(secondProject);
+    for (const file of ['lean-toolchain', 'lakefile.toml', 'Proof.lean']) {
+      await copyFile(join(fixture, file), join(secondProject, file));
+    }
+    await js(
+      'void window.ironLeanTest.openProject(arguments[0]);',
+      secondProject,
+    );
+    await eventually(
+      'Switching projects clears setup error and disables Show Setup Error',
+      async () => ({
+        title: await js(
+          'return document.querySelector("#project").textContent;',
+        ),
+        showErrEnabled: (await menu())['lean-show-setup-error'],
+      }),
+      ({ title, showErrEnabled }) =>
+        title === 'SecondProject' && !showErrEnabled,
+    );
+    console.log('Native setup-error redisplay passed.');
+  } else if (serverPreferencesMode) {
+    const reload = serverPreferencesMode === '--server-preferences-reload';
+    const malformed =
+      serverPreferencesMode === '--server-preferences-malformed';
+    const settingsOpen = () =>
+      js('return document.querySelector("#unicode-settings").open;');
+    const openSettings = async () => {
+      await dispatch('app-settings');
+      await eventually('Settings opens', settingsOpen, Boolean);
+    };
+    const apply = async () => {
+      await js(
+        'document.querySelector("#unicode-settings button[value=apply]").click();',
+      );
+      await eventually(
+        'Applying closes Settings',
+        settingsOpen,
+        (open) => !open,
+      );
+    };
+    const realProject = await realpath(project);
+    const expectedToolDir = join(realProject, 'tools', 'bin');
+    const markers = () => js('return window.ironLeanTest.markers();');
+    const configBanner = () =>
+      js(`const node = document.querySelector('#configuration');
+      return node.hidden ? '' : node.textContent;`);
+    const contextView = () =>
+      js(`const node = document.querySelector('#lean-context');
+      return node.hidden ? null : {
+        title: node.querySelector('h2')?.textContent ?? '',
+        copy: node.querySelector('p')?.textContent ?? '',
+      };`);
+    const outputText = () =>
+      js('return document.querySelector("#output").textContent;');
+    const evalPathText = () =>
+      js(`const msgs = [...document.querySelectorAll('#infoview details')];
+      return msgs.map(n => n.textContent).join('\\n');`);
+
+    if (malformed) {
+      await eventually(
+        'Malformed server preferences fall back to defaults and log to output',
+        outputText,
+        (text) => /Invalid Lean server/i.test(text),
+      );
+      assert.equal(await readFile(prefsFile, 'utf8'), malformedServerRecord);
+      assert.deepEqual(
+        await js('return window.ironLeanTest.serverPreferences();'),
+        {
+          automaticallyBuildDependencies: false,
+          serverArgs: [],
+          envPathExtensions: [],
+          traceServer: 'off',
+        },
+      );
+      await start();
+      await eventually(
+        'Lean starts with fallback defaults',
+        menu,
+        (m) => m['lean-stop'],
+      );
+      await openSettings();
+      await js(
+        'document.querySelector("#unicode-settings button[value=reset]").click();',
+      );
+      await eventually(
+        'Reset Unsupported Preferences closes Settings',
+        settingsOpen,
+        (open) => !open,
+      );
+      assert.deepEqual(JSON.parse(await readFile(prefsFile, 'utf8')).server, {
+        automaticallyBuildDependencies: false,
+        serverArgs: [],
+        envPathExtensions: [],
+        traceServer: 'off',
+      });
+      console.log(
+        `Native Lean server preferences passed (${serverPreferencesMode}).`,
+      );
+    } else if (reload) {
+      await eventually(
+        'Relaunch restores all four server preferences',
+        () => js('return window.ironLeanTest.serverPreferences();'),
+        (prefs) =>
+          prefs.automaticallyBuildDependencies === true &&
+          JSON.stringify(prefs.serverArgs) ===
+            JSON.stringify(['-DwarningAsError=true']) &&
+          JSON.stringify(prefs.envPathExtensions) ===
+            JSON.stringify(['tools/bin']) &&
+          prefs.traceServer === 'messages',
+      );
+      await js('window.ironLeanTest.position(2, 1);');
+      await start();
+      await eventually(
+        'Persisted -DwarningAsError=true promotes sorry to Error and persisted PATH extension reaches Lean #eval',
+        async () => ({
+          sorryError: (await markers()).some(
+            (m) => m.severity === 8 && m.message.includes('sorry'),
+          ),
+          pathShown: (await evalPathText()).includes(expectedToolDir),
+          traced: (await outputText()).includes('[Trace - '),
+        }),
+        ({ sorryError, pathShown, traced }) =>
+          sorryError && pathShown && traced,
+      );
+
+      // Clear envPathExtensions and restart -> proves host PATH was never mutated.
+      await openSettings();
+      await js('document.querySelector("#server-env-path").value = "";');
+      await apply();
+      await eventually(
+        'Clearing PATH extensions shows restart notice',
+        configBanner,
+        (text) => text.includes('PATH extensions'),
+      );
+      await dispatch('lean-restart');
+      await eventually(
+        'Restarting clears the notice and removes tools/bin from child PATH',
+        async () => ({
+          banner: await configBanner(),
+          ready: (await menu())['lean-stop'],
+          panel: await evalPathText(),
+        }),
+        ({ banner, ready, panel }) =>
+          ready &&
+          banner === '' &&
+          panel.includes('/usr/bin') &&
+          !panel.includes(expectedToolDir),
+      );
+      console.log(
+        `Native Lean server preferences passed (${serverPreferencesMode}).`,
+      );
+    } else {
+      await start();
+      await eventually(
+        'Lean starts on Proof.lean',
+        menu,
+        (m) => m['lean-stop'],
+      );
+
+      // 1. Default automaticallyBuildDependencies: false -> opens DepB with 'never' and reports out-of-date imports
+      assert.equal(await clickFile('DepB.lean'), true);
+      await eventually(
+        'DepB opens with dependencyBuildMode: never and reports out-of-date imports',
+        async () => ({
+          modes: await js('return window.ironLeanTest.didOpenModes;'),
+          diags: await markers(),
+        }),
+        ({ modes, diags }) =>
+          modes.some(
+            (m) =>
+              m.uri.endsWith('/DepB.lean') && m.dependencyBuildMode === 'never',
+          ) && diags.some((d) => /out of date|out-of-date/i.test(d.message)),
+      );
+
+      // Switch to Proof.lean, type unfinished Unicode abbreviation, test invalid inputs and server-only save isolation
+      assert.equal(await clickFile('Proof.lean'), true);
+      await eventually(
+        'Proof.lean renders warning for sorry and child PATH without tools/bin',
+        async () => ({
+          diags: await markers(),
+          panel: await evalPathText(),
+        }),
+        ({ diags, panel }) =>
+          diags.some((d) => d.severity === 4 && d.message.includes('sorry')) &&
+          !panel.includes(expectedToolDir),
+      );
+      await js('window.ironLeanTest.position(2, 1);');
+      await type('-- \\a');
+      const canConvert = async () =>
+        (await menu())['lean-convert-abbreviation'];
+      await eventually(
+        'Unfinished abbreviation is convertible before server Settings save',
+        canConvert,
+        Boolean,
+      );
+
+      const sessionBefore = await js(
+        'return window.ironLeanTest.serverSession();',
+      );
+      const configChangesBefore = await js(
+        'return window.ironLeanTest.infoviewConfigChanges();',
+      );
+      await openSettings();
+      for (const [selector, bad] of [
+        ['#server-env-path', '/a:/b'],
+        ['#server-env-path', '../escape'],
+        ['#server-env-path', '~/bin'],
+        ['#server-args', '--plugin=evil.dylib'],
+        ['#server-args', '--worker'],
+        ['#server-args', '--'],
+      ]) {
+        await js(
+          `document.querySelector('#server-args').value = '';
+          document.querySelector('#server-env-path').value = '';
+          document.querySelector(arguments[0]).value = arguments[1];
+          document.querySelector('#unicode-settings button[value=apply]').click();`,
+          selector,
+          bad,
+        );
+        await eventually(
+          `Invalid ${selector} value "${bad}" reports error and keeps Settings open`,
+          async () => ({
+            open: await settingsOpen(),
+            err: await js(
+              'return document.querySelector("#unicode-settings-error").textContent;',
+            ),
+          }),
+          ({ open, err }) => open && err.length > 0,
+        );
+      }
+
+      // Apply valid automaticallyBuildDependencies: true (server-only save)
+      await js(`document.querySelector('#server-args').value = '';
+        document.querySelector('#server-env-path').value = '';
+        document.querySelector('#server-auto-build-deps').checked = true;`);
+      await apply();
+      assert.equal(
+        await js('return window.ironLeanTest.serverSession();'),
+        sessionBefore,
+        'Changing automaticallyBuildDependencies does not restart Lean',
+      );
+      assert.equal(
+        await js('return window.ironLeanTest.infoviewConfigChanges();'),
+        configChangesBefore,
+        'Server-only Apply emits zero redundant changedInfoviewConfig calls',
+      );
+      assert.equal(
+        await configBanner(),
+        '',
+        'Changing automaticallyBuildDependencies shows no restart notice',
+      );
+      await eventually(
+        'Unfinished abbreviation survives server-only Apply',
+        canConvert,
+        Boolean,
+      );
+      await dispatch('lean-convert-abbreviation');
+      await eventually(
+        'Abbreviation converts to alpha',
+        () => js('return window.ironLeanTest.text();'),
+        (text) => text.includes('-- α'),
+      );
+      await js(
+        'window.ironLeanTest.replace(arguments[0]); window.ironLeanTest.position(2, 1);',
+        await readFile(join(project, 'Proof.lean'), 'utf8'),
+      );
+
+      // Reopen DepB -> sends dependencyBuildMode: 'always', builds DepA automatically, clears error;
+      // Restart File also sends 'always' when automaticallyBuildDependencies is true.
+      assert.equal(await clickFile('DepB.lean'), true);
+      await dispatch('file-close-editor');
+      await eventually(
+        'DepB closed',
+        () => js('return window.ironLeanTest.tab()?.relative ?? "";'),
+        (rel) => !rel.endsWith('DepB.lean'),
+      );
+      assert.equal(await clickFile('DepB.lean'), true);
+      await eventually(
+        'DepB reopens with dependencyBuildMode: always and builds DepA cleanly',
+        async () => ({
+          modes: await js('return window.ironLeanTest.didOpenModes;'),
+          diags: await markers(),
+          ready: (await menu())['lean-restart-file'],
+        }),
+        ({ modes, diags, ready }) =>
+          ready &&
+          modes.at(-1)?.uri.endsWith('/DepB.lean') &&
+          modes.at(-1)?.dependencyBuildMode === 'always' &&
+          diags.length === 0,
+      );
+      await dispatch('lean-restart-file');
+      await eventually(
+        'Restart File under automaticallyBuildDependencies: true sends dependencyBuildMode: always',
+        () => js('return window.ironLeanTest.didOpenModes;'),
+        (modes) =>
+          modes.filter(
+            (m) =>
+              m.uri.endsWith('/DepB.lean') &&
+              m.dependencyBuildMode === 'always',
+          ).length >= 2,
+      );
+
+      // 2. serverArgs + envPathExtensions + configuration-notice composition
+      assert.equal(await clickFile('Proof.lean'), true);
+      await openSettings();
+      await js(`document.querySelector('#server-args').value = '-DwarningAsError=true';
+        document.querySelector('#server-env-path').value = 'tools/bin';`);
+      await apply();
+      assert.equal(
+        await js('return window.ironLeanTest.serverSession();'),
+        sessionBefore,
+        'Changing serverArgs/envPathExtensions does not kill the running server',
+      );
+      await eventually(
+        'Server-preferences restart notice renders in #configuration and #lean-context',
+        async () => ({
+          banner: await configBanner(),
+          ctx: await contextView(),
+        }),
+        ({ banner, ctx }) =>
+          banner.includes(
+            'Server preferences changed (server arguments, PATH extensions)',
+          ) && ctx?.title === 'Lean server preferences changed',
+      );
+      await js('void window.ironLeanTest.resize(840, 600);');
+      await eventually(
+        'Window compact for 2F captures',
+        () => js('return innerWidth <= 840 && innerHeight <= 601;'),
+        Boolean,
+      );
+      if (screenshotDirectory) {
+        for (const [dark, name] of [
+          [false, 'server-prefs-restart-notice-light'],
+          [true, 'server-prefs-restart-notice-dark'],
+        ]) {
+          await js('void window.ironLeanTest.appearance(arguments[0]);', dark);
+          await delay(80);
+          await js('window.ironLeanTest.renderEditor();');
+          await capture(name);
+        }
+        await js('void window.ironLeanTest.appearance(false);');
+      }
+
+      // Compose with a Lake config change, revert server prefs independently, then restore Lake file.
+      const originalLake = await readFile(
+        join(project, 'lakefile.toml'),
+        'utf8',
+      );
+      await writeFile(
+        join(project, 'lakefile.toml'),
+        `${originalLake}\n# trigger\n`,
+      );
+      await eventually(
+        'Combined Lake + server-preferences restart notice renders',
+        async () => ({
+          banner: await configBanner(),
+          ctx: await contextView(),
+        }),
+        ({ banner, ctx }) =>
+          banner.includes('lakefile.toml') &&
+          banner.includes('server arguments, PATH extensions') &&
+          ctx?.title === 'Configuration and server preferences changed',
+      );
+      await openSettings();
+      await js(`document.querySelector('#server-args').value = '';
+        document.querySelector('#server-env-path').value = '';`);
+      await apply();
+      await eventually(
+        'Reverting server prefs keeps Lake config notice intact',
+        async () => ({
+          banner: await configBanner(),
+          ctx: await contextView(),
+        }),
+        ({ banner, ctx }) =>
+          banner.includes('Project configuration changed (lakefile.toml)') &&
+          ctx?.title === 'Project configuration changed',
+      );
+      await writeFile(join(project, 'lakefile.toml'), originalLake);
+      await eventually(
+        'Restoring lakefile.toml clears notice',
+        configBanner,
+        (b) => b === '',
+      );
+
+      // Re-apply -DwarningAsError=true + tools/bin, then Restart Lean and verify both live effects!
+      await openSettings();
+      await js(`document.querySelector('#server-args').value = '-DwarningAsError=true';
+        document.querySelector('#server-env-path').value = 'tools/bin';`);
+      await apply();
+      await eventually(
+        'Restart notice returns before Restart Lean',
+        configBanner,
+        (b) => b.includes('server arguments, PATH extensions'),
+      );
+      await js('window.ironLeanTest.position(2, 1);');
+      await dispatch('lean-restart');
+      await eventually(
+        'Restart applies -DwarningAsError=true (sorry -> Error) and tools/bin in real child PATH',
+        async () => ({
+          banner: await configBanner(),
+          sorryError: (await markers()).some(
+            (m) => m.severity === 8 && m.message.includes('sorry'),
+          ),
+          pathShown: (await evalPathText()).includes(expectedToolDir),
+        }),
+        ({ banner, sorryError, pathShown }) =>
+          banner === '' && sorryError && pathShown,
+      );
+
+      // 3. Live traceServer: off -> messages -> compact -> verbose -> off (without restarting or auto-opening Output)
+      assert.equal(
+        await js('return document.querySelector("#lean-output").hidden;'),
+        true,
+      );
+      const setTrace = async (level) => {
+        await openSettings();
+        await js(
+          'document.querySelector("#server-trace").value = arguments[0];',
+          level,
+        );
+        await apply();
+      };
+      const sessionAfterRestart = await js(
+        'return window.ironLeanTest.serverSession();',
+      );
+      await setTrace('messages');
+      await js('window.ironLeanTest.position(1, 5);');
+      await eventually(
+        'messages trace logs request/response headers without auto-opening Output',
+        async () => ({
+          hidden: await js(
+            'return document.querySelector("#lean-output").hidden;',
+          ),
+          text: await outputText(),
+          session: await js('return window.ironLeanTest.serverSession();'),
+        }),
+        ({ hidden, text, session }) =>
+          hidden &&
+          session === sessionAfterRestart &&
+          text.includes('[Trace - ') &&
+          text.includes('Sending request') &&
+          text.includes('Received response'),
+      );
+      const lenAfterMessages = (await outputText()).length;
+      await setTrace('compact');
+      await js('window.ironLeanTest.position(2, 5);');
+      await eventually(
+        'compact trace appends single-line JSON preview',
+        async () => (await outputText()).slice(lenAfterMessages),
+        (chunk) =>
+          /\[Trace - \d\d:\d\d:\d\d\] (?:Sending|Received) [^\n]+\{/.test(
+            chunk,
+          ),
+      );
+      const lenAfterCompact = (await outputText()).length;
+      await setTrace('verbose');
+      await js('window.ironLeanTest.position(1, 10);');
+      await eventually(
+        'verbose trace appends multiline formatted JSON',
+        async () => (await outputText()).slice(lenAfterCompact),
+        (chunk) => chunk.includes('[Trace - ') && /\n\{\n {2}"/.test(chunk),
+      );
+      if (screenshotDirectory) {
+        await dispatch('view-lean-output');
+        await eventually(
+          'Lean output visible for trace screenshot',
+          () => js('return !document.querySelector("#lean-output").hidden;'),
+          Boolean,
+        );
+        for (const [dark, name] of [
+          [false, 'server-trace-output-light'],
+          [true, 'server-trace-output-dark'],
+        ]) {
+          await js('void window.ironLeanTest.appearance(arguments[0]);', dark);
+          await delay(80);
+          await js(`window.ironLeanTest.renderEditor();
+            const pane = document.querySelector('#lean-output');
+            pane.scrollTop = pane.scrollHeight;`);
+          await capture(name);
+        }
+        await js('void window.ironLeanTest.appearance(false);');
+        await dispatch('view-lean-output');
+      }
+      await setTrace('off');
+      await delay(150);
+      const snapshotOff = await outputText();
+      await js('window.ironLeanTest.position(2, 10);');
+      await delay(300);
+      assert.equal(
+        (await outputText()).slice(snapshotOff.length).includes('[Trace - '),
+        false,
+        'Returning traceServer to off stops emitting trace lines',
+      );
+
+      // 4. Active-tracing retired-session isolation, stopped-session no-notice, and pre-4.2 unavailability
+      await setTrace('messages');
+      assert.equal(
+        await js('return window.ironLeanTest.probeLastConnectionTrace();'),
+        true,
+        'Active connection emits traces when traceServer is messages',
+      );
+      await dispatch('lean-stop');
+      await eventually('Lean stopped', menu, (m) => !m['lean-stop']);
+      const outputAfterStop = await outputText();
+      assert.equal(
+        await js('return window.ironLeanTest.probeLastConnectionTrace();'),
+        false,
+        'Retired connection emits zero traces after stop even with traceServer active',
+      );
+      assert.equal(await outputText(), outputAfterStop);
+      await openSettings();
+      await js('document.querySelector("#server-trace").value = "messages";');
+      await apply();
+      assert.equal(
+        await configBanner(),
+        '',
+        'Changing server prefs while stopped shows no restart notice',
+      );
+
+      await js('window.ironLeanTest.leanVersion = "4.1.0";');
+      await start();
+      await eventually(
+        'Pre-4.2 server logs explicit unavailability notice to output',
+        async () => ({
+          ready: (await menu())['lean-stop'],
+          text: await outputText(),
+        }),
+        ({ ready, text }) =>
+          ready && text.includes('Lean 4.1.0 is older than 4.2.0'),
+      );
+      await openSettings();
+      assert.deepEqual(
+        await js(`const cb = document.querySelector('#server-auto-build-deps');
+          const note = document.querySelector('#server-auto-build-note');
+          note.scrollIntoView({ block: 'nearest' });
+          return {
+            disabled: cb.disabled,
+            describedBy: cb.getAttribute('aria-describedby'),
+            noteHidden: note.hidden,
+            noteText: note.textContent,
+          };`),
+        {
+          disabled: true,
+          describedBy: 'server-auto-build-note',
+          noteHidden: false,
+          noteText:
+            'Unavailable on Lean 4.1.0 (requires Lean 4.2.0 or newer; older servers always build dependencies).',
+        },
+      );
+      if (screenshotDirectory) {
+        for (const [dark, name] of [
+          [false, 'server-settings-pre42-light'],
+          [true, 'server-settings-pre42-dark'],
+        ]) {
+          await js('void window.ironLeanTest.appearance(arguments[0]);', dark);
+          await delay(80);
+          await js(`window.ironLeanTest.renderEditor();
+            document.querySelector('#server-env-path').scrollIntoView({ block: 'nearest' });`);
+          await capture(name);
+        }
+        await js('void window.ironLeanTest.appearance(false);');
+      }
+      // Saving a distinct sibling field while checkbox is disabled preserves stored automaticallyBuildDependencies: true.
+      await js('document.querySelector("#server-trace").value = "compact";');
+      await apply();
+      assert.deepEqual(
+        {
+          autoBuild: JSON.parse(await readFile(prefsFile, 'utf8')).server
+            .automaticallyBuildDependencies,
+          trace: JSON.parse(await readFile(prefsFile, 'utf8')).server
+            .traceServer,
+        },
+        { autoBuild: true, trace: 'compact' },
+        'Disabled checkbox on Lean < 4.2 preserves stored automaticallyBuildDependencies while saving sibling fields',
+      );
+      await dispatch('lean-stop');
+      await eventually(
+        'Lean stopped after pre-4.2 check',
+        menu,
+        (m) => !m['lean-stop'],
+      );
+      await openSettings();
+      assert.equal(
+        await js(
+          'return !document.querySelector("#server-auto-build-deps").disabled && document.querySelector("#server-auto-build-note").hidden;',
+        ),
+        true,
+        'Stopping Lean re-enables automaticallyBuildDependencies checkbox',
+      );
+      // Restore traceServer: messages for --server-preferences-reload.
+      await js('document.querySelector("#server-trace").value = "messages";');
+      await apply();
+      console.log(
+        `Native Lean server preferences passed (${serverPreferencesMode}).`,
+      );
+    }
+  } else if (infoviewTypographyMode) {
     const reload = infoviewTypographyMode === '--infoview-typography-reload';
     const malformed =
       infoviewTypographyMode === '--infoview-typography-malformed';
@@ -8367,6 +9196,42 @@ try {
         js(
           'return document.querySelector("#proof-pane").hidden && document.activeElement.id === "problems-button";',
         ),
+      Boolean,
+    );
+    assert.equal(
+      (await menu())['lean-show-setup-error'],
+      true,
+      'Show Setup Error is enabled while missing toolchain is active',
+    );
+    await dispatch('lean-show-setup-error');
+    await eventually(
+      'Show Setup Error reveals the exact recovery action and toolchain and focuses #install without installation',
+      async () => ({
+        visible: await js(
+          'return !document.querySelector("#proof-pane").hidden;',
+        ),
+        viewChecked: (await js('return window.ironLeanTest.menuChecked();'))[
+          'view-lean-infoview'
+        ],
+        body: await js(
+          'return document.querySelector("#lean-context").textContent;',
+        ),
+        action: await js(
+          'return document.querySelector("#install")?.textContent;',
+        ),
+        activeId: await js('return document.activeElement?.id ?? "";'),
+      }),
+      ({ visible, viewChecked, body, action, activeId }) =>
+        visible &&
+        viewChecked &&
+        body.includes(override) &&
+        action === 'Install Toolchain…' &&
+        activeId === 'install',
+    );
+    await dispatch('view-lean-infoview');
+    await eventually(
+      'Re-hiding recovery pane succeeds',
+      () => js('return document.querySelector("#proof-pane").hidden;'),
       Boolean,
     );
     await dispatch('view-lean-infoview');

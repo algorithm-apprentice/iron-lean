@@ -7,20 +7,54 @@ import {
   parseEditorPreferences,
   validateInfoviewPreferences,
   validateProofPreferences,
+  validateServerPreferences,
 } from './editor-preferences.mjs';
 import { validateUnicodePreferences } from './unicode-preferences.mjs';
 
-export function bindEditorSettings(dialog, apply, report, applyInfoview) {
+function parseMultilineEntries(text) {
+  return text
+    .split('\n')
+    .map((line) => line.replace(/\r$/, '').trim())
+    .filter(Boolean);
+}
+
+export function bindEditorSettings(
+  dialog,
+  apply,
+  report,
+  applyInfoview,
+  applyServer = () => {},
+  serverStatus = () => ({}),
+) {
   let current = defaultEditorPreferences();
   let record = null;
   let unsupported;
   let saving = false;
   const field = (name) => dialog.querySelector(`#unicode-${name}`);
   const infoviewField = (name) => dialog.querySelector(`#infoview-${name}`);
+  const serverField = (name) => dialog.querySelector(`#server-${name}`);
   const form = dialog.querySelector('form');
   const applyButton = form.querySelector('button[value=apply]');
   const resetButton = form.querySelector('button[value=reset]');
   const cancelButton = form.querySelector('button[value=cancel]');
+
+  function refreshServerStatus() {
+    const checkbox = serverField('auto-build-deps');
+    const note = serverField('auto-build-note');
+    if (!checkbox || !note) return;
+    const reason = serverStatus()?.dependencyBuildUnavailableReason;
+    if (reason) {
+      checkbox.disabled = true;
+      checkbox.setAttribute('aria-describedby', 'server-auto-build-note');
+      note.textContent = reason;
+      note.hidden = false;
+    } else {
+      checkbox.disabled = false;
+      checkbox.removeAttribute('aria-describedby');
+      note.textContent = '';
+      note.hidden = true;
+    }
+  }
 
   function showError(message) {
     const error = field('settings-error');
@@ -76,6 +110,18 @@ export function bindEditorSettings(dialog, apply, report, applyInfoview) {
     return validateInfoviewPreferences(infoview);
   }
 
+  function readServer() {
+    const autoBuild = serverField('auto-build-deps');
+    return validateServerPreferences({
+      automaticallyBuildDependencies: autoBuild.disabled
+        ? current.server.automaticallyBuildDependencies
+        : autoBuild.checked,
+      serverArgs: parseMultilineEntries(serverField('args').value),
+      envPathExtensions: parseMultilineEntries(serverField('env-path').value),
+      traceServer: serverField('trace').value,
+    });
+  }
+
   dialog.addEventListener('cancel', (event) => {
     if (saving) event.preventDefault();
   });
@@ -122,6 +168,7 @@ export function bindEditorSettings(dialog, apply, report, applyInfoview) {
                 null,
             }),
             infoview: readInfoview(),
+            server: readServer(),
           };
       const previous = current;
       await commit(next, reset);
@@ -136,6 +183,12 @@ export function bindEditorSettings(dialog, apply, report, applyInfoview) {
         JSON.stringify(previous.infoview) !== JSON.stringify(next.infoview)
       ) {
         applyInfoview(next.infoview, { reset });
+      }
+      if (
+        reset ||
+        JSON.stringify(previous.server) !== JSON.stringify(next.server)
+      ) {
+        applyServer(next.server, { reset });
       }
       dialog.close('applied');
     } catch (error) {
@@ -174,6 +227,7 @@ export function bindEditorSettings(dialog, apply, report, applyInfoview) {
         current = parseEditorPreferences(record);
         apply(current);
         applyInfoview(current.infoview, { startup: true });
+        applyServer(current.server, { startup: true });
       } catch (error) {
         const action =
           record === null
@@ -181,15 +235,17 @@ export function bindEditorSettings(dialog, apply, report, applyInfoview) {
             : 'Reset explicitly to replace the stored preferences.';
         unsupported = `${error instanceof Error ? error.message : String(error)} Iron Lean is using defaults. ${action}`;
         applyInfoview(current.infoview, { startup: true });
+        applyServer(current.server, { startup: true });
         report(unsupported);
       }
     },
+    refreshServerStatus,
     open(decide) {
       if (saving)
         throw new Error(
           'Wait for InfoView defaults to finish saving before opening Settings.',
         );
-      const { unicode, proof } = current;
+      const { unicode, proof, server } = current;
       field('enabled').checked = unicode.enabled;
       field('leader').value = unicode.leader;
       field('languages').value = unicode.languages.join(', ');
@@ -219,6 +275,12 @@ export function bindEditorSettings(dialog, apply, report, applyInfoview) {
       infoviewField('update-delay').value = infoview.debounceTime;
       infoviewField('expected-type').value = infoview.expectedTypeVisibility;
       infoviewField('message-order').value = infoview.messageOrder;
+      serverField('auto-build-deps').checked =
+        server.automaticallyBuildDependencies;
+      serverField('trace').value = server.traceServer;
+      serverField('args').value = server.serverArgs.join('\n');
+      serverField('env-path').value = server.envPathExtensions.join('\n');
+      refreshServerStatus();
       showError(unsupported);
       updateButtons();
       return decide(dialog);

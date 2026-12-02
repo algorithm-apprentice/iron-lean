@@ -473,6 +473,14 @@ main:has(#proof-pane[hidden]) {
   grid-row: 1;
   padding: 12px;
   border-bottom: 1px solid var(--border);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  max-height: min(220px, 40dvh);
+}
+#proof-pane:has(#infoview[hidden]) #lean-context {
+  grid-row: 1 / -1;
+  max-height: none;
+  border-bottom: 0;
 }
 #lean-context h2 {
   font-size: 14px;
@@ -606,9 +614,20 @@ main:has(#proof-pane[hidden]) {
   padding: 6px;
   font: inherit;
 }
-#unicode-translations {
+#unicode-translations,
+#server-args,
+#server-env-path {
   resize: vertical;
   font-family: var(--vscode-editor-font-family);
+}
+#server-auto-build-note {
+  margin: -4px 0 0;
+  padding: 6px 8px;
+  border-left: 3px solid var(--warning);
+  background: var(--hover);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
 }
 #unicode-settings-error {
   color: var(--error);

@@ -61,3 +61,24 @@ test('exposes labeled InfoView auto-open and typography controls in Lean Setting
     /<label>InfoView line spacing[\s\S]*?<select id="infoview-line-spacing">[\s\S]*?<option value="compact">Compact<\/option>[\s\S]*?<option value="default">Default<\/option>[\s\S]*?<option value="relaxed">Relaxed<\/option>/,
   );
 });
+
+test('exposes labeled Lean Server controls in Lean Settings', () => {
+  assert.match(html, /<h3 id="server-settings-heading">Lean Server<\/h3>/);
+  assert.match(
+    html,
+    /<label><input id="server-auto-build-deps" type="checkbox"> Automatically build dependencies on open<\/label>/,
+  );
+  assert.match(html, /<p id="server-auto-build-note" hidden><\/p>/);
+  assert.match(
+    html,
+    /<label>Server trace[\s\S]*?<select id="server-trace">[\s\S]*?<option value="off">Off<\/option>[\s\S]*?<option value="messages">Messages<\/option>[\s\S]*?<option value="compact">Compact<\/option>[\s\S]*?<option value="verbose">Verbose<\/option>/,
+  );
+  assert.match(
+    html,
+    /<label>Extra server arguments \(one per line\) <textarea id="server-args" rows="3" spellcheck="false"[^>]*><\/textarea><\/label>/,
+  );
+  assert.match(
+    html,
+    /<label>Additional PATH directories \(one per line\) <textarea id="server-env-path" rows="3" spellcheck="false"[^>]*><\/textarea><\/label>/,
+  );
+});

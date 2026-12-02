@@ -179,11 +179,196 @@ export function validateProofPreferences(value) {
   };
 }
 
+const utf8Encoder = new TextEncoder();
+const MAX_SERVER_LIST_ITEMS = 32;
+const MAX_SERVER_ITEM_UTF8_BYTES = 512;
+const serverTraceLevels = ['off', 'messages', 'compact', 'verbose'];
+const blockedServerLongFlags = [
+  '--server',
+  '--worker',
+  '--stdin',
+  '--run',
+  '--help',
+  '--version',
+  '--short-version',
+  '--githash',
+  '--features',
+  '--print-prefix',
+  '--print-libdir',
+  '--deps',
+  '--src-deps',
+  '--json',
+  '--setup',
+  '--incr-save',
+  '--incr-load',
+  '--incr-header-save',
+  '--plugin',
+  '--load-dynlib',
+];
+const blockedServerShortFlags = new Set(['h', 'v', 'V', 'g']);
+const serverPreferenceKeys = new Set([
+  'automaticallyBuildDependencies',
+  'serverArgs',
+  'envPathExtensions',
+  'traceServer',
+]);
+
+function isValidServerTextEntry(value) {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value === value.trim() &&
+    !/[\0\r\n]/.test(value) &&
+    utf8Encoder.encode(value).length <= MAX_SERVER_ITEM_UTF8_BYTES
+  );
+}
+
+function isBlockedServerArg(value) {
+  if (value === '--') return true;
+  if (value.startsWith('--')) {
+    const flag = value.split('=')[0];
+    return (
+      flag.length > 2 &&
+      blockedServerLongFlags.some((blocked) => blocked.startsWith(flag))
+    );
+  }
+  if (value.startsWith('-') && value.length > 1) {
+    const rest = value.slice(1).replace(/^q+/, '');
+    return rest.length > 0 && blockedServerShortFlags.has(rest[0]);
+  }
+  return false;
+}
+
+function isValidEnvPathEntry(value) {
+  if (!isValidServerTextEntry(value)) return false;
+  if (value.includes(':')) return false;
+  if (value.startsWith('~')) return false;
+  if (value.split(/[\\/]/).includes('..')) return false;
+  return true;
+}
+
+export function defaultServerPreferences() {
+  return {
+    automaticallyBuildDependencies: false,
+    serverArgs: [],
+    envPathExtensions: [],
+    traceServer: 'off',
+  };
+}
+
+export function validateServerPreferences(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid Lean server preferences.');
+  }
+  for (const key of Object.keys(value)) {
+    if (!serverPreferenceKeys.has(key)) {
+      throw new Error('Invalid Lean server preferences.');
+    }
+  }
+  const defaults = defaultServerPreferences();
+  const automaticallyBuildDependencies = Object.hasOwn(
+    value,
+    'automaticallyBuildDependencies',
+  )
+    ? value.automaticallyBuildDependencies
+    : defaults.automaticallyBuildDependencies;
+  const serverArgs = Object.hasOwn(value, 'serverArgs')
+    ? value.serverArgs
+    : defaults.serverArgs;
+  const envPathExtensions = Object.hasOwn(value, 'envPathExtensions')
+    ? value.envPathExtensions
+    : defaults.envPathExtensions;
+  const traceServer = Object.hasOwn(value, 'traceServer')
+    ? value.traceServer
+    : defaults.traceServer;
+
+  if (
+    typeof automaticallyBuildDependencies !== 'boolean' ||
+    !serverTraceLevels.includes(traceServer)
+  ) {
+    throw new Error('Invalid Lean server preferences.');
+  }
+  if (
+    !Array.isArray(serverArgs) ||
+    serverArgs.length > MAX_SERVER_LIST_ITEMS ||
+    serverArgs.some(
+      (arg) => !isValidServerTextEntry(arg) || isBlockedServerArg(arg),
+    )
+  ) {
+    throw new Error(
+      'Invalid Lean server arguments. Use one safe argument per line (no mode-switching or dynamic-library flags).',
+    );
+  }
+  if (
+    !Array.isArray(envPathExtensions) ||
+    envPathExtensions.length > MAX_SERVER_LIST_ITEMS ||
+    envPathExtensions.some((entry) => !isValidEnvPathEntry(entry))
+  ) {
+    throw new Error(
+      'Invalid additional PATH directories. Use one directory per line without ":", "~", or "..".',
+    );
+  }
+  return {
+    automaticallyBuildDependencies,
+    serverArgs: [...serverArgs],
+    envPathExtensions: [...envPathExtensions],
+    traceServer,
+  };
+}
+
+export function supportsDependencyBuildMode(version) {
+  if (typeof version !== 'string') return undefined;
+  const match = version.trim().match(/^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-|$)/);
+  if (!match) return undefined;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 4 || (major === 4 && minor >= 2);
+}
+
+export function composeConfigurationNotice({
+  changedFiles = [],
+  configCheckError = '',
+  changedServerPreferences = [],
+} = {}) {
+  const hasFiles = changedFiles.length > 0;
+  const hasServer = changedServerPreferences.length > 0;
+  const hasError = Boolean(configCheckError);
+  if (!hasFiles && !hasServer && !hasError) return null;
+
+  let banner;
+  let title;
+  let copy;
+  if (hasFiles && hasServer) {
+    banner = `Project configuration (${changedFiles.join(', ')}) and server preferences (${changedServerPreferences.join(', ')}) changed. Restart Lean to apply them.`;
+    title = 'Configuration and server preferences changed';
+    copy =
+      'Restart Lean to use the current Lake configuration and server preferences.';
+  } else if (hasFiles) {
+    banner = `Project configuration changed (${changedFiles.join(', ')}). Restart Lean to apply it.`;
+    title = 'Project configuration changed';
+    copy = 'Restart Lean to use the current Lake configuration.';
+  } else if (hasServer) {
+    banner = `Server preferences changed (${changedServerPreferences.join(', ')}). Restart Lean to apply them.`;
+    title = 'Lean server preferences changed';
+    copy = 'Restart Lean to use the current server preferences.';
+  } else {
+    banner = `Cannot verify project configuration: ${configCheckError}`;
+    title = 'Project configuration changed';
+    copy = 'Restart Lean to use the current Lake configuration.';
+  }
+
+  if (hasError && (hasFiles || hasServer)) {
+    banner = `${banner} Cannot verify project configuration: ${configCheckError}`;
+  }
+  return { banner, title, copy };
+}
+
 export function defaultEditorPreferences() {
   return {
     unicode: defaultUnicodePreferences(),
     proof: defaultProofPreferences(),
     infoview: {},
+    server: defaultServerPreferences(),
   };
 }
 
@@ -200,5 +385,8 @@ export function parseEditorPreferences(record) {
     infoview: Object.hasOwn(parsed, 'infoview')
       ? validateInfoviewPreferences(parsed.infoview)
       : {},
+    server: Object.hasOwn(parsed, 'server')
+      ? validateServerPreferences(parsed.server)
+      : defaultServerPreferences(),
   };
 }

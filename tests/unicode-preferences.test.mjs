@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  composeConfigurationNotice,
   defaultInfoviewHostPreferences,
+  defaultServerPreferences,
   infoviewGearPreferences,
   infoviewUpstreamConfig,
   parseEditorPreferences,
   resolveInfoviewTypography,
+  supportsDependencyBuildMode,
   validateInfoviewPreferences,
+  validateServerPreferences,
 } from '../src/editor-preferences.mjs';
 import {
   defaultUnicodePreferences,
@@ -377,4 +381,228 @@ test('rejects unknown schemas and leaders the upstream rewriter cannot track', (
       /leader/i,
     );
   }
+});
+
+test('validates 2F server preferences, partial records, UTF-8 byte limits, blocked flags, and PATH safety', () => {
+  const unicode = defaultUnicodePreferences();
+  const parse = (server) =>
+    parseEditorPreferences(JSON.stringify({ version: 1, unicode, server }))
+      .server;
+
+  assert.deepEqual(defaultServerPreferences(), {
+    automaticallyBuildDependencies: false,
+    serverArgs: [],
+    envPathExtensions: [],
+    traceServer: 'off',
+  });
+  // Legacy records without `server` receive defaults; partial `server` defaults omitted keys.
+  assert.deepEqual(
+    parseEditorPreferences(JSON.stringify({ version: 1, unicode })).server,
+    defaultServerPreferences(),
+  );
+  assert.deepEqual(parse({ traceServer: 'messages' }), {
+    automaticallyBuildDependencies: false,
+    serverArgs: [],
+    envPathExtensions: [],
+    traceServer: 'messages',
+  });
+  assert.deepEqual(
+    parse({
+      automaticallyBuildDependencies: true,
+      serverArgs: [
+        '-DwarningAsError=true',
+        '-Dpp.heavy=true',
+        '-M',
+        '4096',
+        '--profile',
+        '--stats',
+        '-q',
+      ],
+      envPathExtensions: ['.', 'tools/bin', '/opt/homebrew/bin'],
+      traceServer: 'verbose',
+    }),
+    {
+      automaticallyBuildDependencies: true,
+      serverArgs: [
+        '-DwarningAsError=true',
+        '-Dpp.heavy=true',
+        '-M',
+        '4096',
+        '--profile',
+        '--stats',
+        '-q',
+      ],
+      envPathExtensions: ['.', 'tools/bin', '/opt/homebrew/bin'],
+      traceServer: 'verbose',
+    },
+  );
+  assert.equal(parse({ traceServer: 'compact' }).traceServer, 'compact');
+
+  // UTF-8 byte limit (512 bytes): 171 * 3-byte CJK chars = 513 bytes rejected; 170 * 3 = 510 accepted.
+  const cjk510 = '中'.repeat(170);
+  const cjk513 = '中'.repeat(171);
+  assert.deepEqual(
+    parse({ serverArgs: [`-Dfoo=${cjk510.slice(0, 168)}`] }).serverArgs.length,
+    1,
+  );
+  assert.throws(() => parse({ serverArgs: [cjk513] }), /server/i);
+  assert.throws(() => parse({ envPathExtensions: [cjk513] }), /server|PATH/i);
+
+  // Count limit (> 32 entries).
+  assert.equal(
+    validateServerPreferences({ serverArgs: Array(32).fill('-q') }).serverArgs
+      .length,
+    32,
+  );
+  assert.throws(
+    () => validateServerPreferences({ serverArgs: Array(33).fill('-q') }),
+    /server/i,
+  );
+  assert.throws(
+    () =>
+      validateServerPreferences({ envPathExtensions: Array(33).fill('bin') }),
+    /server|PATH/i,
+  );
+
+  // Invalid shapes, unknown keys, whitespace, NUL/newlines, blocked flags, :, .., and ~.
+  for (const invalid of [
+    null,
+    [],
+    { unknownKey: true },
+    { automaticallyBuildDependencies: 'true' },
+    { traceServer: 'debug' },
+    { serverArgs: '-q' },
+    { serverArgs: [123] },
+    { serverArgs: [''] },
+    { serverArgs: ['   '] },
+    { serverArgs: [' -q'] },
+    { serverArgs: ['-q '] },
+    { serverArgs: ['-q\0'] },
+    { serverArgs: ['-q\n-Dfoo=true'] },
+    { serverArgs: ['--'] },
+    { serverArgs: ['--server'] },
+    { serverArgs: ['--worker'] },
+    { serverArgs: ['--stdin'] },
+    { serverArgs: ['--run'] },
+    { serverArgs: ['-h'] },
+    { serverArgs: ['--help'] },
+    { serverArgs: ['-v'] },
+    { serverArgs: ['--version'] },
+    { serverArgs: ['-V'] },
+    { serverArgs: ['--short-version'] },
+    { serverArgs: ['-g'] },
+    { serverArgs: ['--githash'] },
+    { serverArgs: ['--features'] },
+    { serverArgs: ['--print-prefix'] },
+    { serverArgs: ['--print-libdir'] },
+    { serverArgs: ['--deps'] },
+    { serverArgs: ['--src-deps'] },
+    { serverArgs: ['--json'] },
+    { serverArgs: ['--setup'] },
+    { serverArgs: ['--setup=foo.json'] },
+    { serverArgs: ['--incr-save=a'] },
+    { serverArgs: ['--incr-load=a'] },
+    { serverArgs: ['--incr-header-save=a'] },
+    { serverArgs: ['--plugin'] },
+    { serverArgs: ['--plugin=evil.dylib'] },
+    { serverArgs: ['--pl=/tmp/evil.dylib'] },
+    { serverArgs: ['--plug=/tmp/evil.dylib'] },
+    { serverArgs: ['--load-dynlib'] },
+    { serverArgs: ['--load-dynlib=/tmp/evil.dylib'] },
+    { serverArgs: ['--l=/tmp/evil.dylib'] },
+    { serverArgs: ['--load=/tmp/evil.dylib'] },
+    { serverArgs: ['--w'] },
+    { serverArgs: ['--ru'] },
+    { serverArgs: ['--run=foo.lean'] },
+    { serverArgs: ['--server=1'] },
+    { serverArgs: ['--help=1'] },
+    { serverArgs: ['-qh'] },
+    { serverArgs: ['-qv'] },
+    { serverArgs: ['-qqV'] },
+    { serverArgs: ['-qg'] },
+    { envPathExtensions: '/opt/bin' },
+    { envPathExtensions: [''] },
+    { envPathExtensions: ['  '] },
+    { envPathExtensions: [' /opt/bin'] },
+    { envPathExtensions: ['/a:/b'] },
+    { envPathExtensions: ['/a\0b'] },
+    { envPathExtensions: ['/a\nb'] },
+    { envPathExtensions: ['~/bin'] },
+    { envPathExtensions: ['~'] },
+    { envPathExtensions: ['~user/bin'] },
+    { envPathExtensions: ['..'] },
+    { envPathExtensions: ['../tools'] },
+    { envPathExtensions: ['tools/../bin'] },
+  ]) {
+    assert.throws(() => parse(invalid), /server|PATH|argument/i);
+  }
+});
+
+test('checks Lean >= 4.2.0 dependencyBuildMode support and composes restart notices', () => {
+  assert.equal(supportsDependencyBuildMode('4.0.0'), false);
+  assert.equal(supportsDependencyBuildMode('4.1.0'), false);
+  assert.equal(supportsDependencyBuildMode('4.1.9-rc1'), false);
+  assert.equal(supportsDependencyBuildMode('3.51.1'), false);
+  assert.equal(supportsDependencyBuildMode('4.2.0-rc1'), true);
+  assert.equal(supportsDependencyBuildMode('4.2.0'), true);
+  assert.equal(supportsDependencyBuildMode('4.36.0'), true);
+  assert.equal(supportsDependencyBuildMode('5.0.0'), true);
+  assert.equal(supportsDependencyBuildMode(undefined), undefined);
+  assert.equal(supportsDependencyBuildMode('custom'), undefined);
+
+  assert.equal(composeConfigurationNotice({}, null), null);
+  assert.deepEqual(
+    composeConfigurationNotice({ changedFiles: ['lakefile.toml'] }),
+    {
+      banner:
+        'Project configuration changed (lakefile.toml). Restart Lean to apply it.',
+      title: 'Project configuration changed',
+      copy: 'Restart Lean to use the current Lake configuration.',
+    },
+  );
+  assert.deepEqual(
+    composeConfigurationNotice({
+      changedServerPreferences: ['server arguments'],
+    }),
+    {
+      banner:
+        'Server preferences changed (server arguments). Restart Lean to apply them.',
+      title: 'Lean server preferences changed',
+      copy: 'Restart Lean to use the current server preferences.',
+    },
+  );
+  assert.deepEqual(
+    composeConfigurationNotice({
+      changedFiles: ['lean-toolchain'],
+      changedServerPreferences: ['server arguments', 'PATH extensions'],
+    }),
+    {
+      banner:
+        'Project configuration (lean-toolchain) and server preferences (server arguments, PATH extensions) changed. Restart Lean to apply them.',
+      title: 'Configuration and server preferences changed',
+      copy: 'Restart Lean to use the current Lake configuration and server preferences.',
+    },
+  );
+  assert.deepEqual(
+    composeConfigurationNotice({
+      configCheckError: 'EACCES',
+    }),
+    {
+      banner: 'Cannot verify project configuration: EACCES',
+      title: 'Project configuration changed',
+      copy: 'Restart Lean to use the current Lake configuration.',
+    },
+  );
+  assert.deepEqual(
+    composeConfigurationNotice({
+      configCheckError: 'EACCES',
+      changedServerPreferences: ['PATH extensions'],
+    }),
+    {
+      banner:
+        'Server preferences changed (PATH extensions). Restart Lean to apply them. Cannot verify project configuration: EACCES',
+      title: 'Lean server preferences changed',
+      copy: 'Restart Lean to use the current server preferences.',
+    },
+  );
 });

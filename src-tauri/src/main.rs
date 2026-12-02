@@ -1,7 +1,10 @@
 use iron_lean::{
-    effective_toolchain, ipc_message, lake_command, lake_reported_fallback,
+    effective_toolchain, extended_path, find_elan_in, ipc_message, lake_command,
+    lake_reported_fallback,
     preferences::Preferences,
+    probe_lean_short_version,
     startup_log::read_startup_log,
+    validate_server_options,
     workspace::{Configuration, ReadOnlyRoot, Snapshot, Workspace, CONFIGURATION_FILES},
     LeanInput, ServerLifecycle, Toolchain,
 };
@@ -190,28 +193,28 @@ async fn save_workspace_file(
     .map_err(|error| error.to_string())?
 }
 
-fn find_elan() -> Result<PathBuf> {
-    env::var_os("ELAN_HOME")
-        .map(|home| PathBuf::from(home).join("bin"))
-        .into_iter()
-        .chain(env::var_os("HOME").map(|home| PathBuf::from(home).join(".elan/bin")))
-        .chain(env::split_paths(&env::var_os("PATH").unwrap_or_default()))
-        .map(|bin| bin.join("elan"))
-        .find(|path| path.is_absolute() && path.is_file())
-        .ok_or_else(|| "Could not find elan. Install elan and reopen Iron Lean.".into())
+fn find_elan(env_path_extensions: &[String]) -> Result<PathBuf> {
+    find_elan_in(
+        env::var_os("ELAN_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+        env::var_os("PATH").as_deref(),
+        env_path_extensions,
+    )
+    .ok_or_else(|| "Could not find elan. Install elan and reopen Iron Lean.".into())
 }
 
-fn preflight(elan: &Path, root: &Path) -> Result<Toolchain> {
-    let output = Command::new(elan)
-        .args(["dump-state", "--no-net"])
-        .current_dir(root)
-        .output()
-        .map_err(|error| {
-            format!(
-                "Cannot check the toolchain with {}: {error}",
-                elan.display()
-            )
-        })?;
+fn preflight(elan: &Path, root: &Path, env_path_extensions: &[String]) -> Result<Toolchain> {
+    let mut command = Command::new(elan);
+    command.args(["dump-state", "--no-net"]).current_dir(root);
+    if let Some(path) = extended_path(env::var_os("PATH").as_deref(), None, env_path_extensions) {
+        command.env("PATH", path);
+    }
+    let output = command.output().map_err(|error| {
+        format!(
+            "Cannot check the toolchain with {}: {error}",
+            elan.display()
+        )
+    })?;
     if !output.status.success() {
         return Err(format!(
             "Elan preflight failed: {}",
@@ -227,23 +230,30 @@ fn preflight(elan: &Path, root: &Path) -> Result<Toolchain> {
 async fn install_toolchain(
     id: u32,
     expected: String,
+    env_path_extensions: Vec<String>,
     workspaces: State<'_, Workspaces>,
 ) -> Result<()> {
+    validate_server_options(&[], &env_path_extensions).map_err(|error| error.to_string())?;
     let workspaces = Arc::clone(&workspaces.0);
     tauri::async_runtime::spawn_blocking(move || {
         let root = project_path(&workspaces, id)?;
-        let elan = find_elan()?;
-        if preflight(&elan, &root)? != Toolchain::Missing(expected.clone()) {
+        let elan = find_elan(&env_path_extensions)?;
+        if preflight(&elan, &root, &env_path_extensions)? != Toolchain::Missing(expected.clone()) {
             return Err(
                 "The effective toolchain changed. Check the project again before installing."
                     .into(),
             );
         }
-        let output = Command::new(elan)
+        let mut command = Command::new(elan);
+        command
             .args(["toolchain", "install", "--", &expected])
-            .current_dir(&root)
-            .output()
-            .map_err(|error| error.to_string())?;
+            .current_dir(&root);
+        if let Some(path) =
+            extended_path(env::var_os("PATH").as_deref(), None, &env_path_extensions)
+        {
+            command.env("PATH", path);
+        }
+        let output = command.output().map_err(|error| error.to_string())?;
         if !output.status.success() {
             return Err(format!(
                 "Toolchain installation failed: {}",
@@ -276,8 +286,15 @@ enum ServerEvent {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum StartResult {
-    Started { name: String, declared: String },
-    Missing { name: String, declared: String },
+    Started {
+        name: String,
+        declared: String,
+        version: Option<String>,
+    },
+    Missing {
+        name: String,
+        declared: String,
+    },
 }
 
 struct Server {
@@ -315,10 +332,14 @@ struct ServerSlot(Mutex<ServerLifecycle<Server>>);
 async fn start_lean(
     id: u32,
     session: u32,
+    server_args: Vec<String>,
+    env_path_extensions: Vec<String>,
     events: Channel<ServerEvent>,
     slot: State<'_, ServerSlot>,
     workspaces: State<'_, Workspaces>,
 ) -> Result<StartResult> {
+    validate_server_options(&server_args, &env_path_extensions)
+        .map_err(|error| error.to_string())?;
     if !slot
         .0
         .lock()
@@ -327,9 +348,11 @@ async fn start_lean(
     {
         return Err("The Lean start request is no longer active.".into());
     }
-    let prepared = (|| {
+    let workspaces_ref = Arc::clone(&workspaces.0);
+    let extensions_for_prep = env_path_extensions.clone();
+    let prepared = tauri::async_runtime::spawn_blocking(move || -> Result<_> {
         let (root, baseline) = {
-            let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+            let state = workspaces_ref.lock().map_err(|error| error.to_string())?;
             let project = state.active(id)?;
             (
                 project.root().to_path_buf(),
@@ -340,30 +363,51 @@ async fn start_lean(
             .declared()
             .map_err(|error| error.to_string())?
             .to_owned();
-        let elan = find_elan()?;
-        let toolchain = preflight(&elan, &root)?;
-        Ok((root, elan, toolchain, baseline, declared))
-    })();
+        let elan = find_elan(&extensions_for_prep)?;
+        let toolchain = preflight(&elan, &root, &extensions_for_prep)?;
+        let version = match &toolchain {
+            Toolchain::Installed(_, sysroot) => probe_lean_short_version(sysroot),
+            _ => None,
+        };
+        Ok((root, elan, toolchain, version, baseline, declared))
+    })
+    .await
+    .map_err(|error| error.to_string())
+    .and_then(|result| result);
     let mut slot = slot.0.lock().map_err(|error| error.to_string())?;
     match prepared {
-        Ok((root, elan, Toolchain::Installed(name, sysroot), baseline, declared)) => {
+        Ok((root, elan, Toolchain::Installed(name, sysroot), version, baseline, declared)) => {
             if !slot.launch(session, || {
                 let state = workspaces.0.lock().map_err(|error| error.to_string())?;
                 state
                     .active(id)?
                     .verify_root()
                     .map_err(|error| error.to_string())?;
-                spawn_lean(id, &root, &elan, &name, &sysroot, baseline, events)
+                spawn_lean(
+                    id,
+                    &root,
+                    &elan,
+                    &name,
+                    &sysroot,
+                    &server_args,
+                    &env_path_extensions,
+                    baseline,
+                    events,
+                )
             })? {
                 return Err("The Lean start was cancelled.".into());
             }
-            Ok(StartResult::Started { name, declared })
+            Ok(StartResult::Started {
+                name,
+                declared,
+                version,
+            })
         }
-        Ok((_, _, Toolchain::Missing(name), _, declared)) => {
+        Ok((_, _, Toolchain::Missing(name), _, _, declared)) => {
             slot.stop(session);
             Ok(StartResult::Missing { name, declared })
         }
-        Ok((_, _, Toolchain::Unverified, _, _)) => {
+        Ok((_, _, Toolchain::Unverified, _, _, _)) => {
             slot.stop(session);
             Err("Cannot verify the effective toolchain without network access. Use a pinned project toolchain.".into())
         }
@@ -374,23 +418,49 @@ async fn start_lean(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_lean(
     project_id: u32,
     root: &Path,
     elan: &Path,
     name: &str,
     sysroot: &Path,
+    server_args: &[String],
+    env_path_extensions: &[String],
     baseline: Configuration,
     events: Channel<ServerEvent>,
 ) -> Result<Server> {
-    let mut launch = lake_command(sysroot, root)
+    let mut launch = lake_command(sysroot, root, server_args, env_path_extensions)
         .map_err(|error| format!("Cannot run Lake from {name}: {error}"))?;
+    let extra_args = if server_args.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", server_args.join(" "))
+    };
+    let path_note = if env_path_extensions.is_empty() {
+        String::new()
+    } else {
+        let resolved: Vec<String> = env_path_extensions
+            .iter()
+            .map(|entry| {
+                let path = Path::new(entry);
+                if path.is_absolute() {
+                    path.display().to_string()
+                } else {
+                    root.join(path).display().to_string()
+                }
+            })
+            .collect();
+        format!("\nPATH extensions: {}", resolved.join(", "))
+    };
     let _ = events.send(ServerEvent::Output {
         line: format!(
-            "Elan: {}\n{} serve -- {}",
+            "Elan: {}\n{} serve -- {}{}{}",
             elan.display(),
             launch.get_program().to_string_lossy(),
-            root.display()
+            root.display(),
+            extra_args,
+            path_note
         ),
     });
     let watch = match watch_configuration(root, events.clone()) {
@@ -704,6 +774,7 @@ fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
         | "lean-restart"
         | "lean-stop"
         | "lean-restart-file"
+        | "lean-show-setup-error"
         | "lean-show-goal"
         | "lean-toggle-all-messages"
         | "lean-toggle-expected-type"
@@ -875,6 +946,13 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         "lean-restart-file",
         "Restart File",
         Some("Shift+Cmd+X"),
+        false,
+    )?;
+    append(
+        &lean,
+        "lean-show-setup-error",
+        "Show Setup Error",
+        None,
         false,
     )?;
     lean.append(&PredefinedMenuItem::separator(app)?)?;

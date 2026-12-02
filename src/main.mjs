@@ -22,10 +22,13 @@ import {
 } from './connection.mjs';
 import { Documents } from './documents.mjs';
 import {
+  composeConfigurationNotice,
   defaultInfoviewHostPreferences,
   defaultProofPreferences,
+  defaultServerPreferences,
   infoviewUpstreamConfig,
   resolveInfoviewTypography,
+  supportsDependencyBuildMode,
 } from './editor-preferences.mjs';
 import {
   editorRange,
@@ -227,6 +230,8 @@ if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
     serverSession: () => active?.session,
     infoviewConfig: () => infoviewConfig,
     infoviewConfigChanges: () => infoviewConfigChanges,
+    serverPreferences: () => serverPreferences,
+    didOpenModes: [],
     transitionEpoch: () => transitionEpoch,
     dispatchCommand: (id) => runAction(commands[id]),
     restartPanelFile: (uri) => panel.api.restartFile(uri),
@@ -532,6 +537,8 @@ const unicodeInput = bindLeanUnicodeInput(
 let proofPreferences = defaultProofPreferences();
 let infoviewConfig = defaultInfoviewConfig;
 let infoviewConfigChanges = 0;
+let serverPreferences = defaultServerPreferences();
+let configurationNotice = null;
 const editorSettings = bindEditorSettings(
   element('unicode-settings'),
   ({ unicode, proof }) => {
@@ -580,6 +587,22 @@ const editorSettings = bindEditorSettings(
       infoviewConfigChanges++;
       void infoview.changedInfoviewConfig(infoviewConfig);
     }
+  },
+  (server) => {
+    serverPreferences = server;
+    refreshConfigurationNotice();
+  },
+  () => {
+    if (
+      active?.ready &&
+      !active.broken &&
+      supportsDependencyBuildMode(active.leanVersion) === false
+    ) {
+      return {
+        dependencyBuildUnavailableReason: `Unavailable on Lean ${active.leanVersion} (requires Lean 4.2.0 or newer; older servers always build dependencies).`,
+      };
+    }
+    return {};
   },
 );
 const copyToClipboard = (text) => {
@@ -645,11 +668,44 @@ void installLeanHighlighting(
   },
 );
 
-function displayConfiguration(message = '') {
-  const notice = element('configuration');
-  notice.textContent = message;
-  notice.hidden = !message;
+function displayConfiguration(notice = null) {
+  configurationNotice = notice;
+  const banner = element('configuration');
+  banner.textContent = notice?.banner ?? '';
+  banner.hidden = !notice;
   renderLeanContext();
+}
+
+function changedServerPreferenceLabels(run) {
+  if (!run?.launchPreferences) return [];
+  const changed = [];
+  if (
+    JSON.stringify(run.launchPreferences.serverArgs) !==
+    JSON.stringify(serverPreferences.serverArgs)
+  ) {
+    changed.push('server arguments');
+  }
+  if (
+    JSON.stringify(run.launchPreferences.envPathExtensions) !==
+    JSON.stringify(serverPreferences.envPathExtensions)
+  ) {
+    changed.push('PATH extensions');
+  }
+  return changed;
+}
+
+function refreshConfigurationNotice(run = active) {
+  if (!run || active !== run || !run.ready || run.broken) {
+    displayConfiguration(null);
+    return;
+  }
+  displayConfiguration(
+    composeConfigurationNotice({
+      changedFiles: run.changedConfigFiles ?? [],
+      configCheckError: run.configCheckError ?? '',
+      changedServerPreferences: changedServerPreferenceLabels(run),
+    }),
+  );
 }
 
 function updateNotificationScrollTarget() {
@@ -693,15 +749,15 @@ function checkConfiguration(run, ready = false) {
         ready,
       });
       if (active === run && !run.broken) {
-        displayConfiguration(
-          changed.length
-            ? `Project configuration changed (${changed.join(', ')}). Restart Lean to apply it.`
-            : '',
-        );
+        run.changedConfigFiles = changed;
+        run.configCheckError = '';
+        refreshConfigurationNotice(run);
       }
     } catch (error) {
-      if (active === run && !run.broken)
-        displayConfiguration(`Cannot verify project configuration: ${error}`);
+      if (active === run && !run.broken) {
+        run.configCheckError = String(error);
+        refreshConfigurationNotice(run);
+      }
     }
   });
   return run.configChecks;
@@ -1310,7 +1366,8 @@ function fail(run, reason) {
   if (project?.id === run.projectId) project.leanFailure = reason;
   setLanguageCapabilities();
   semantics.configure();
-  displayConfiguration();
+  displayConfiguration(null);
+  editorSettings.refreshServerStatus();
   void Promise.all(documents.all().map((document) => clearDocument(document)));
   setStatus(reason);
   void infoview.serverStopped({ message: 'Lean server unavailable', reason });
@@ -1352,7 +1409,8 @@ function stop() {
 async function stopRun(run) {
   try {
     infoviewContextMenu.dismiss();
-    displayConfiguration();
+    displayConfiguration(null);
+    editorSettings.refreshServerStatus();
     setLanguageCapabilities();
     semantics.configure();
     panel.reset();
@@ -2101,10 +2159,20 @@ async function startLean() {
     ready: false,
     broken: false,
     open: new Map(),
+    changedConfigFiles: [],
+    configCheckError: '',
+    launchPreferences: {
+      serverArgs: [...serverPreferences.serverArgs],
+      envPathExtensions: [...serverPreferences.envPathExtensions],
+    },
   };
   Object.assign(
     run,
-    leanConnection(run.session, (event) => receiveStatus(run, event)),
+    leanConnection(run.session, (event) => receiveStatus(run, event), {
+      isActive: () => active === run && !run.broken,
+      level: () => serverPreferences.traceServer,
+      write: writeOutput,
+    }),
   );
   active = run;
   run.connection.onNotification((method, params) => {
@@ -2142,6 +2210,8 @@ async function startLean() {
     const result = await invoke('start_lean', {
       id: owner.id,
       session: run.session,
+      serverArgs: run.launchPreferences.serverArgs,
+      envPathExtensions: run.launchPreferences.envPathExtensions,
       events: run.events,
     });
     if (active !== run) return;
@@ -2155,6 +2225,16 @@ async function startLean() {
       return;
     }
     run.toolchain = result.name;
+    run.leanVersion =
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      window.ironLeanTest.leanVersion !== undefined
+        ? window.ironLeanTest.leanVersion
+        : result.version;
+    if (supportsDependencyBuildMode(run.leanVersion) === false) {
+      writeOutput(
+        `Lean ${run.leanVersion} is older than 4.2.0; automatically building dependencies is always enabled by the server regardless of the preference.`,
+      );
+    }
     if (!run.broken)
       setStatus(
         `Starting ${result.name} (project declares ${result.declared})…`,
@@ -2216,6 +2296,8 @@ async function startLean() {
     if (active !== run || run.broken) return;
     run.ready = true;
     run.capabilities = initialized.capabilities;
+    editorSettings.refreshServerStatus();
+    refreshConfigurationNotice(run);
     setLanguageCapabilities(initialized.capabilities);
     semantics.configure(initialized.capabilities.semanticTokensProvider);
     await Promise.all(documents.all().map((tab) => openLeanDocument(run, tab)));
@@ -2266,6 +2348,15 @@ async function openLeanDocument(run, tab, dependencyBuildMode) {
     opening: true,
   };
   run.open.set(tab, opened);
+  const mode = serverPreferences.automaticallyBuildDependencies
+    ? 'always'
+    : (dependencyBuildMode ?? 'never');
+  if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
+    window.ironLeanTest.didOpenModes.push({
+      uri: tab.uri,
+      dependencyBuildMode: mode,
+    });
+  }
   opened.pending = notify(run, 'textDocument/didOpen', {
     textDocument: {
       uri: tab.uri,
@@ -2273,7 +2364,7 @@ async function openLeanDocument(run, tab, dependencyBuildMode) {
       version: tab.wireVersion,
       text: tab.model.getValue(),
     },
-    dependencyBuildMode,
+    dependencyBuildMode: mode,
   }).then(async () => {
     if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
       await window.ironLeanTest.beforeDocumentOpen?.(tab.uri);
@@ -2503,6 +2594,7 @@ function updateControls() {
       );
     if (canStopLean()) enabled.push('lean-stop');
     if (canRestartLeanFile(selected?.uri)) enabled.push('lean-restart-file');
+    if (canShowSetupError()) enabled.push('lean-show-setup-error');
   }
   const projection = JSON.stringify([enabled, checked]);
   if (projection !== fileMenuState) {
@@ -2579,6 +2671,33 @@ function stopLean() {
     await stop();
     if (project === owner) setStatus('Lean stopped.');
   });
+}
+
+function canShowSetupError() {
+  return Boolean(
+    !transition &&
+      !toolsBusy() &&
+      !stopFailure &&
+      project &&
+      (missingToolchain || project.leanFailure),
+  );
+}
+
+function showSetupError() {
+  if (!canShowSetupError()) return;
+  infoviewContextMenu.dismiss();
+  setLeanInfoViewVisible(true);
+  renderLeanContext();
+  const pane = element('lean-context');
+  pane.scrollIntoView?.({ block: 'nearest' });
+  const actionButton = pane.querySelector('#install, #retry-lean');
+  if (actionButton) {
+    actionButton.scrollIntoView?.({ block: 'nearest' });
+    actionButton.focus();
+  } else {
+    if (pane.tabIndex < 0) pane.tabIndex = -1;
+    pane.focus();
+  }
 }
 
 function canRestartLeanFile(uri) {
@@ -2691,7 +2810,11 @@ async function installToolchain(owner) {
   if (decision !== 'install' || owner !== project) return;
   await withTools(async () => {
     setStatus(`Installing ${expected}…`);
-    await invoke('install_toolchain', { id: owner.id, expected });
+    await invoke('install_toolchain', {
+      id: owner.id,
+      expected,
+      envPathExtensions: [...serverPreferences.envPathExtensions],
+    });
     if (project === owner) await startLean();
   }, true);
 }
@@ -2721,6 +2844,8 @@ function renderLeanContext() {
     view,
     missingToolchain,
     owner?.leanFailure,
+    view === 'configuration' ? configurationNotice?.title : '',
+    view === 'configuration' ? configurationNotice?.copy : '',
   ]);
   if (key === leanContextKey) return;
   leanContextKey = key;
@@ -2750,11 +2875,12 @@ function renderLeanContext() {
     title.textContent =
       view === 'failure'
         ? 'Lean could not check this project'
-        : 'Project configuration changed';
+        : (configurationNotice?.title ?? 'Project configuration changed');
     copy.textContent =
       view === 'failure'
         ? owner.leanFailure
-        : 'Restart Lean to use the current Lake configuration.';
+        : (configurationNotice?.copy ??
+          'Restart Lean to use the current Lake configuration.');
     add(
       'retry-lean',
       view === 'failure' ? 'Retry Lean' : 'Restart Lean',
@@ -2796,6 +2922,7 @@ const commands = {
   'lean-restart': requestLean,
   'lean-stop': stopLean,
   'lean-restart-file': () => restartLeanFile(selected?.uri),
+  'lean-show-setup-error': showSetupError,
   'lean-show-goal': () => infoViewDisplay('showGoal'),
   'lean-toggle-all-messages': () => infoViewDisplay('toggleAllMessages'),
   'lean-toggle-expected-type': () => infoViewDisplay('toggleExpectedType'),

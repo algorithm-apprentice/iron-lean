@@ -1,5 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 import rpc from 'vscode-jsonrpc/lib/browser/main.js';
+import { createLspTracer } from './lsp-trace.mjs';
 import { messageScheduler } from './message-scheduler.mjs';
 
 const {
@@ -37,9 +38,10 @@ class IpcReader extends AbstractMessageReader {
 class IpcWriter extends AbstractMessageWriter {
   #previous = Promise.resolve();
 
-  constructor(session, reader) {
+  constructor(session, reader, trace) {
     super();
     this.session = session;
+    this.trace = trace;
     if (import.meta.env.VITE_IRON_LEAN_E2E === '1') this.testReader = reader;
   }
 
@@ -61,6 +63,10 @@ class IpcWriter extends AbstractMessageWriter {
         result: { ok: true },
       });
       return Promise.resolve();
+    }
+    if (this.trace?.isActive()) {
+      const line = this.trace.format('send', message);
+      if (line) this.trace.write(line);
     }
     if (
       import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
@@ -106,14 +112,27 @@ class IpcWriter extends AbstractMessageWriter {
   }
 }
 
-export function leanConnection(session, onStatus) {
+export function leanConnection(session, onStatus, traceOptions) {
   const reader = new IpcReader();
+  const tracer = traceOptions ? createLspTracer() : undefined;
+  const trace = traceOptions
+    ? {
+        isActive: traceOptions.isActive,
+        write: traceOptions.write,
+        format: (direction, message) =>
+          tracer.format(direction, message, traceOptions.level()),
+      }
+    : undefined;
   const connection = createMessageConnection(
     reader,
-    new IpcWriter(session, reader),
+    new IpcWriter(session, reader, trace),
   );
   const events = new Channel((event) => {
     if (event.kind === 'message') {
+      if (trace?.isActive()) {
+        const line = trace.format('receive', event.message);
+        if (line) trace.write(line);
+      }
       if (
         import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
         event.message.id !== undefined &&
@@ -129,6 +148,18 @@ export function leanConnection(session, onStatus) {
       reader.receive(event.message);
     } else onStatus(event);
   });
+  if (import.meta.env.VITE_IRON_LEAN_E2E === '1' && trace) {
+    window.ironLeanTest.probeLastConnectionTrace = () => {
+      if (!trace.isActive()) return false;
+      const line = trace.format('receive', {
+        jsonrpc: '2.0',
+        method: '$/lean/retiredTraceProbe',
+        params: {},
+      });
+      if (line) trace.write(line);
+      return Boolean(line);
+    };
+  }
   return { connection, events };
 }
 

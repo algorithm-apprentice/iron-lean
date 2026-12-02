@@ -1,6 +1,15 @@
-use iron_lean::{effective_toolchain, lake_command, lake_reported_fallback, Toolchain};
+use iron_lean::{
+    effective_toolchain, extended_path, find_elan_in, lake_command, lake_reported_fallback,
+    parse_lean_short_version, validate_server_options, Toolchain,
+};
 use serde_json::json;
-use std::{fs, io::ErrorKind};
+use std::{
+    env,
+    ffi::OsStr,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 #[test]
 fn launch_pins_the_toolchain_and_fails_if_lake_disappears() {
@@ -9,15 +18,264 @@ fn launch_pins_the_toolchain_and_fails_if_lake_disappears() {
     let bin = sysroot.join("bin");
     fs::create_dir(&bin).unwrap();
     fs::write(bin.join("lake"), "").unwrap();
-    assert!(lake_command(sysroot, sysroot).is_err());
+    assert!(lake_command(sysroot, sysroot, &[], &[]).is_err());
     fs::write(bin.join("lean"), "").unwrap();
-    let mut launch = lake_command(sysroot, sysroot).unwrap();
+    let args = vec![
+        "-DwarningAsError=true".to_string(),
+        "-M".to_string(),
+        "4096".to_string(),
+    ];
+    let exts = vec!["tools/bin".to_string()];
+    let mut launch = lake_command(sysroot, sysroot, &args, &exts).unwrap();
     assert_eq!(launch.get_program(), bin.join("lake"));
+    let argv: Vec<_> = launch.get_args().collect();
+    assert_eq!(
+        argv,
+        vec![
+            OsStr::new("serve"),
+            OsStr::new("--"),
+            sysroot.as_os_str(),
+            OsStr::new("-DwarningAsError=true"),
+            OsStr::new("-M"),
+            OsStr::new("4096"),
+        ]
+    );
     assert!(launch
         .get_envs()
         .any(|(key, value)| { key == "LEAN_SYSROOT" && value == Some(sysroot.as_os_str()) }));
+    assert!(launch.get_envs().any(|(key, value)| {
+        key == "PATH"
+            && value
+                .map(|path| env::split_paths(path).next() == Some(sysroot.join("tools/bin")))
+                .unwrap_or(false)
+    }));
     fs::remove_file(bin.join("lake")).unwrap();
     assert_eq!(launch.spawn().unwrap_err().kind(), ErrorKind::NotFound);
+}
+
+#[test]
+fn validates_server_args_and_env_path_extensions() {
+    assert!(validate_server_options(
+        &[
+            "-DwarningAsError=true".into(),
+            "-Dpp.heavy=true".into(),
+            "--profile".into(),
+            "--stats".into(),
+            "-q".into()
+        ],
+        &[".".into(), "tools/bin".into(), "/opt/homebrew/bin".into()]
+    )
+    .is_ok());
+    for bad_arg in [
+        "",
+        "   ",
+        " -q",
+        "-q ",
+        "-q\0",
+        "-q\n-q",
+        "--",
+        "--server",
+        "--server=1",
+        "--worker",
+        "--w",
+        "--stdin",
+        "--run",
+        "--ru",
+        "--run=foo.lean",
+        "-h",
+        "-qh",
+        "--help",
+        "--help=1",
+        "-v",
+        "-qv",
+        "--version",
+        "-V",
+        "-qqV",
+        "--short-version",
+        "-g",
+        "-qg",
+        "--githash",
+        "--features",
+        "--print-prefix",
+        "--print-libdir",
+        "--deps",
+        "--src-deps",
+        "--json",
+        "--setup",
+        "--setup=foo.json",
+        "--set=foo.json",
+        "--incr-save=a",
+        "--incr-load=a",
+        "--incr-header-save=a",
+        "--plugin",
+        "--plugin=evil.dylib",
+        "--pl=/tmp/evil.dylib",
+        "--plug=/tmp/evil.dylib",
+        "--load-dynlib",
+        "--load-dynlib=/tmp/evil.dylib",
+        "--l=/tmp/evil.dylib",
+        "--load=/tmp/evil.dylib",
+    ] {
+        assert!(
+            validate_server_options(&[bad_arg.into()], &[]).is_err(),
+            "expected rejection for arg: {bad_arg:?}"
+        );
+    }
+    let long_utf8 = "中".repeat(171);
+    assert!(validate_server_options(std::slice::from_ref(&long_utf8), &[]).is_err());
+    assert!(validate_server_options(&[], std::slice::from_ref(&long_utf8)).is_err());
+    assert!(validate_server_options(&vec!["-q".into(); 33], &[]).is_err());
+    assert!(validate_server_options(&[], &vec!["bin".into(); 33]).is_err());
+
+    for bad_path in [
+        "",
+        "  ",
+        " /opt/bin",
+        "/a:/b",
+        "/a\0b",
+        "/a\nb",
+        "~",
+        "~/bin",
+        "~user/bin",
+        "..",
+        "../bin",
+        "tools/../bin",
+    ] {
+        assert!(
+            validate_server_options(&[], &[bad_path.into()]).is_err(),
+            "expected rejection for PATH entry: {bad_path:?}"
+        );
+    }
+}
+
+#[test]
+fn extends_path_safely_and_never_injects_empty_cwd_segments() {
+    let root = Path::new("/workspace/proj");
+    assert_eq!(
+        extended_path(Some(OsStr::new("/usr/bin")), Some(root), &[]),
+        None
+    );
+
+    let empty_base = extended_path(
+        Some(OsStr::new("")),
+        Some(root),
+        &["tools/bin".into(), "/opt/bin".into(), "tools/bin".into()],
+    )
+    .unwrap();
+    let entries: Vec<PathBuf> = env::split_paths(&empty_base).collect();
+    assert_eq!(
+        entries,
+        vec![
+            PathBuf::from("/workspace/proj/tools/bin"),
+            PathBuf::from("/opt/bin")
+        ]
+    );
+    assert!(!empty_base.to_string_lossy().ends_with(':'));
+
+    let with_base = extended_path(
+        Some(OsStr::new("/usr/bin::/opt/bin:/bin")),
+        Some(root),
+        &["/opt/bin".into(), "tools/bin".into()],
+    )
+    .unwrap();
+    let entries: Vec<PathBuf> = env::split_paths(&with_base).collect();
+    assert_eq!(
+        entries,
+        vec![
+            PathBuf::from("/opt/bin"),
+            PathBuf::from("/workspace/proj/tools/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ]
+    );
+}
+
+#[test]
+fn find_elan_in_respects_precedence_and_ignores_project_relative_extensions() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let elan_home = sandbox.path().join("elan_home");
+    let home = sandbox.path().join("home");
+    let base_dir = sandbox.path().join("base_bin");
+    let ext_abs = sandbox.path().join("ext_abs");
+    let proj_rel = sandbox.path().join("proj/bin");
+    for dir in [
+        elan_home.join("bin"),
+        home.join(".elan/bin"),
+        base_dir.clone(),
+        ext_abs.clone(),
+        proj_rel.clone(),
+    ] {
+        fs::create_dir_all(&dir).unwrap();
+    }
+
+    // Only project-relative extension has elan -> ignored for find_elan_in.
+    fs::write(proj_rel.join("elan"), "").unwrap();
+    assert!(find_elan_in(None, None, None, &["bin".into()]).is_none());
+
+    // Absolute extension finds elan when standard dirs do not have it.
+    fs::write(ext_abs.join("elan"), "").unwrap();
+    assert_eq!(
+        find_elan_in(
+            None,
+            None,
+            Some(OsStr::new("")),
+            &[ext_abs.to_string_lossy().into_owned()]
+        ),
+        Some(ext_abs.join("elan"))
+    );
+
+    // Inherited PATH beats absolute extension.
+    fs::write(base_dir.join("elan"), "").unwrap();
+    assert_eq!(
+        find_elan_in(
+            None,
+            None,
+            Some(base_dir.as_os_str()),
+            &[ext_abs.to_string_lossy().into_owned()]
+        ),
+        Some(base_dir.join("elan"))
+    );
+
+    // $HOME/.elan/bin beats inherited PATH.
+    fs::write(home.join(".elan/bin/elan"), "").unwrap();
+    assert_eq!(
+        find_elan_in(
+            None,
+            Some(home.as_os_str()),
+            Some(base_dir.as_os_str()),
+            &[ext_abs.to_string_lossy().into_owned()]
+        ),
+        Some(home.join(".elan/bin/elan"))
+    );
+
+    // $ELAN_HOME/bin beats $HOME/.elan/bin.
+    fs::write(elan_home.join("bin/elan"), "").unwrap();
+    assert_eq!(
+        find_elan_in(
+            Some(elan_home.as_os_str()),
+            Some(home.as_os_str()),
+            Some(base_dir.as_os_str()),
+            &[ext_abs.to_string_lossy().into_owned()]
+        ),
+        Some(elan_home.join("bin/elan"))
+    );
+}
+
+#[test]
+fn parses_lean_short_version_strictly() {
+    assert_eq!(parse_lean_short_version("4.36.0\n"), Some("4.36.0".into()));
+    assert_eq!(
+        parse_lean_short_version("v4.2.0-rc1\r\n"),
+        Some("4.2.0-rc1".into())
+    );
+    assert_eq!(
+        parse_lean_short_version("4.1.0-nightly-2023-09-01"),
+        Some("4.1.0-nightly-2023-09-01".into())
+    );
+    assert_eq!(parse_lean_short_version("4.1"), Some("4.1".into()));
+    assert_eq!(parse_lean_short_version(""), None);
+    assert_eq!(parse_lean_short_version("4.36.0\nextra"), None);
+    assert_eq!(parse_lean_short_version("not-a-version"), None);
 }
 
 #[test]
