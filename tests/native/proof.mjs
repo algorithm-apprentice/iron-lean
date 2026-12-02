@@ -49,6 +49,10 @@ const restartLeanFileOnly = process.argv.includes('--restart-lean-file');
 const infoviewPauseEditsOnly = process.argv.includes('--infoview-pause-edits');
 const infoviewPinsOnly = process.argv.includes('--infoview-pins');
 const infoviewPinEditsOnly = process.argv.includes('--infoview-pin-edits');
+const infoviewColorsOnly = process.argv.includes('--infoview-colors');
+const infoviewTraceContextOnly = process.argv.includes(
+  '--infoview-trace-context',
+);
 const infoviewDisplayOnly = process.argv.includes(
   '--infoview-display-commands',
 );
@@ -59,6 +63,9 @@ const infoviewSettingsMode = process.argv.find((arg) =>
 );
 const infoviewRenderingMode = process.argv.find((arg) =>
   arg.startsWith('--infoview-rendering-'),
+);
+const infoviewTypographyMode = process.argv.find((arg) =>
+  arg.startsWith('--infoview-typography-'),
 );
 const diagnosticDecorationsOnly = process.argv.includes(
   '--diagnostic-decorations',
@@ -276,6 +283,14 @@ if (infoviewRenderingMode === '--infoview-rendering-save') {
     }),
     { flag: 'wx' },
   );
+}
+const malformedTypographyRecord = JSON.stringify({
+  ...JSON.parse(legacyInfoviewRecord),
+  infoview: { autoOpen: false, fontSize: 99 },
+});
+if (infoviewTypographyMode === '--infoview-typography-malformed') {
+  await mkdir(prefsHome, { recursive: true });
+  await writeFile(prefsFile, malformedTypographyRecord, { flag: 'wx' });
 }
 const invalidProofSettings = JSON.stringify({
   ...legacyProofSettings,
@@ -980,7 +995,1434 @@ try {
     for (const character of value)
       await js('window.ironLeanTest.type(arguments[0]);', character);
   };
-  if (infoviewPinEditsOnly) {
+  if (infoviewTypographyMode) {
+    const reload = infoviewTypographyMode === '--infoview-typography-reload';
+    const malformed =
+      infoviewTypographyMode === '--infoview-typography-malformed';
+    const hostKeys = ['autoOpen', 'fontFamily', 'fontSize', 'lineSpacing'];
+    const settingsOpen = () =>
+      js('return document.querySelector("#unicode-settings").open;');
+    const openSettings = async () => {
+      await dispatch('app-settings');
+      await eventually('Settings opens', settingsOpen, Boolean);
+    };
+    const apply = async () => {
+      await js(
+        'document.querySelector("#unicode-settings button[value=apply]").click();',
+      );
+      await eventually(
+        'Applying closes Settings',
+        settingsOpen,
+        (open) => !open,
+      );
+    };
+    const checked = () => js('return window.ironLeanTest.menuChecked();');
+    const paneHidden = () =>
+      js('return document.querySelector("#proof-pane").hidden;');
+    const defaults = () => js('return window.ironLeanTest.infoviewConfig();');
+    const codeMetrics = (selector) =>
+      js(
+        `const node = document.querySelector(arguments[0]);
+      if (!node) return null;
+      const style = getComputedStyle(node);
+      return { fontFamily: style.fontFamily, fontSize: style.fontSize, lineHeight: style.lineHeight };`,
+        selector,
+      );
+    const hasNoHostKeys = (config) =>
+      hostKeys.every((key) => !Object.hasOwn(config, key));
+    const hasGoals = ({ panel }) =>
+      /hp\s*:\s*P/.test(panel) && /hq\s*:\s*Q/.test(panel);
+
+    if (malformed) {
+      await eventually(
+        'Malformed 2E.2 preferences fall back to visible InfoView and checked menu',
+        async () => ({
+          hidden: await paneHidden(),
+          viewChecked: (await checked())['view-lean-infoview'],
+          output: await js(
+            'return document.querySelector("#output").textContent;',
+          ),
+        }),
+        ({ hidden, viewChecked, output }) =>
+          !hidden &&
+          viewChecked &&
+          /Invalid InfoView preferences/i.test(output),
+      );
+      assert.equal(
+        await readFile(prefsFile, 'utf8'),
+        malformedTypographyRecord,
+      );
+      await js('window.ironLeanTest.position(2, 14);');
+      await start();
+      await eventually(
+        'Live goals render with fallback defaults',
+        state,
+        hasGoals,
+      );
+      const fallbackMetrics = await codeMetrics('#infoview .font-code');
+      assert.equal(fallbackMetrics.fontSize, '13px');
+      assert.equal(fallbackMetrics.lineHeight, '20px');
+      await dispatch('view-lean-infoview');
+      await eventually(
+        'InfoView hides before Reset Unsupported Preferences',
+        paneHidden,
+        Boolean,
+      );
+      await openSettings();
+      await js(
+        'document.querySelector("#unicode-settings button[value=reset]").click();',
+      );
+      await eventually(
+        'Reset Unsupported Preferences closes Settings',
+        settingsOpen,
+        (open) => !open,
+      );
+      assert.equal(
+        await paneHidden(),
+        true,
+        'Reset Unsupported Preferences keeps #proof-pane hidden in the current session',
+      );
+      assert.deepEqual(
+        JSON.parse(await readFile(prefsFile, 'utf8')).infoview,
+        {},
+      );
+      console.log(
+        `Native InfoView auto-open and typography preferences passed (${infoviewTypographyMode}).`,
+      );
+    } else if (reload) {
+      await eventually(
+        'Relaunch with autoOpen: false starts with #proof-pane hidden and View → Lean InfoView unchecked',
+        async () => ({
+          hidden: await paneHidden(),
+          enabled: (await menu())['view-lean-infoview'],
+          viewChecked: (await checked())['view-lean-infoview'],
+        }),
+        ({ hidden, enabled, viewChecked }) => hidden && enabled && !viewChecked,
+      );
+      await js(
+        'window.ironLeanTest.mountedInfoview = document.querySelector("#infoview"); window.ironLeanTest.position(2, 14);',
+      );
+      await start();
+      await eventually(
+        'Lean goals sync while InfoView stays hidden',
+        state,
+        hasGoals,
+      );
+      assert.equal(
+        await paneHidden(),
+        true,
+        'Opening/starting Lean does not auto-reveal hidden InfoView',
+      );
+      assert.equal(
+        hasNoHostKeys(await defaults()),
+        true,
+        'infoviewConfig omits all four host-only keys after first sendCursor',
+      );
+      await dispatch('lean-toggle-expected-type');
+      await dispatch('lean-toggle-live-updates');
+      await delay(150);
+      assert.equal(
+        await paneHidden(),
+        true,
+        'Toggle Expected Type and Toggle Live Updates do not reveal hidden InfoView',
+      );
+      await dispatch('lean-toggle-live-updates');
+
+      await dispatch('lean-show-goal');
+      await eventually(
+        'Lean → Show Goal reveals the same mounted renderer and checks View → Lean InfoView',
+        async () => ({
+          hidden: await paneHidden(),
+          viewChecked: (await checked())['view-lean-infoview'],
+          sameNode: await js(
+            'return document.querySelector("#infoview") === window.ironLeanTest.mountedInfoview;',
+          ),
+          metrics: await codeMetrics('#infoview .font-code'),
+        }),
+        ({ hidden, viewChecked, sameNode, metrics }) =>
+          !hidden &&
+          viewChecked &&
+          sameNode &&
+          metrics?.fontSize === '16px' &&
+          metrics?.lineHeight === '29px',
+      );
+      const reloadMetrics = await codeMetrics('#infoview .font-code');
+      assert.match(
+        reloadMetrics.fontFamily,
+        /system-ui|sans-serif|-apple-system/i,
+      );
+
+      // Verify View → Lean InfoView, Lean → Toggle Pin, and Lean → Toggle All Messages all reveal on demand
+      await dispatch('view-lean-infoview');
+      await eventually('Hide before Toggle Pin', paneHidden, Boolean);
+      await dispatch('lean-toggle-pin');
+      await eventually(
+        'Lean → Toggle Pin reveals InfoView and checks View → Lean InfoView',
+        async () => ({
+          hidden: await paneHidden(),
+          viewChecked: (await checked())['view-lean-infoview'],
+        }),
+        ({ hidden, viewChecked }) => !hidden && viewChecked,
+      );
+      await dispatch('lean-toggle-pin');
+      await dispatch('view-lean-infoview');
+      await eventually('Hide before Toggle All Messages', paneHidden, Boolean);
+      await dispatch('lean-toggle-all-messages');
+      await eventually(
+        'Lean → Toggle All Messages reveals InfoView and checks View → Lean InfoView',
+        async () => ({
+          hidden: await paneHidden(),
+          viewChecked: (await checked())['view-lean-infoview'],
+        }),
+        ({ hidden, viewChecked }) => !hidden && viewChecked,
+      );
+
+      // Gear save preserves all four 2E.2 fields
+      await js(
+        'document.querySelector("#infoview .codicon-settings-gear").click();',
+      );
+      await eventually(
+        'Gear menu opens',
+        () => js('return !!document.querySelector(".saveConfigButton");'),
+        Boolean,
+      );
+      await js(`Array.from(document.querySelectorAll('.tooltip-menu-text'))
+        .find(node => node.textContent === 'Hide goal names').closest('a').click();`);
+      await pointerAt('.saveConfigButton', true);
+      await eventually(
+        'Gear saves showGoalNames: false',
+        defaults,
+        (config) => config.showGoalNames === false,
+      );
+      const afterGear = JSON.parse(await readFile(prefsFile, 'utf8')).infoview;
+      assert.equal(afterGear.autoOpen, false);
+      assert.equal(afterGear.fontFamily, 'sans');
+      assert.equal(afterGear.fontSize, 16);
+      assert.equal(afterGear.lineSpacing, 'relaxed');
+      assert.equal(afterGear.showGoalNames, false);
+
+      // Changing autoOpen false -> true and restoring defaults via Apply while hidden keeps pane hidden
+      await dispatch('view-lean-infoview');
+      await eventually(
+        'Hide InfoView before valid Apply back to defaults',
+        paneHidden,
+        Boolean,
+      );
+      await openSettings();
+      await js(`document.querySelector('#infoview-auto-open').checked = true;
+        document.querySelector('#infoview-font-family').value = 'monospace';
+        document.querySelector('#infoview-font-size').value = '13';
+        document.querySelector('#infoview-line-spacing').value = 'default';`);
+      await apply();
+      assert.equal(
+        await paneHidden(),
+        true,
+        'Apply with autoOpen: true keeps #proof-pane hidden in the current session',
+      );
+      await dispatch('view-lean-infoview');
+      await eventually(
+        'Reveal InfoView after restoring defaults',
+        paneHidden,
+        (h) => !h,
+      );
+      const restored = await codeMetrics('#infoview .font-code');
+      assert.equal(restored.fontSize, '13px');
+      assert.equal(restored.lineHeight, '20px');
+      assert.match(restored.fontFamily, /SF Mono|Menlo|monospace/i);
+      console.log(
+        `Native InfoView auto-open and typography preferences passed (${infoviewTypographyMode}).`,
+      );
+    } else {
+      await js('window.ironLeanTest.position(2, 14);');
+      await start();
+      await eventually('Live Lean 4.36 goals are available', state, hasGoals);
+
+      // Sparse persistence: unrelated Unicode-only save writes zero default 2E.2 keys into infoview
+      await openSettings();
+      await js(`document.querySelector('#unicode-leader').value = ';';
+        document.querySelector('#unicode-eager').checked = false;`);
+      await apply();
+      assert.deepEqual(
+        JSON.parse(await readFile(prefsFile, 'utf8')).infoview,
+        {},
+        'Unrelated Unicode save writes no default 2E.2 keys into infoview',
+      );
+
+      const sessionBefore = await js(
+        'return window.ironLeanTest.serverSession();',
+      );
+      const baselineCode = await codeMetrics('#infoview .font-code');
+      assert.equal(baselineCode.fontSize, '13px');
+      assert.equal(baselineCode.lineHeight, '20px');
+      const baselineMonacoSize = await js(
+        'return getComputedStyle(document.querySelector("#editor .view-lines")).fontSize;',
+      );
+      const baselineTranslationsFont = await js(
+        'return getComputedStyle(document.querySelector("#unicode-translations")).fontFamily;',
+      );
+
+      // Unfinished Unicode abbreviation before Settings
+      await type(' -- ;alpha');
+      const canConvert = async () =>
+        (await menu())['lean-convert-abbreviation'];
+      await eventually(
+        'Unfinished abbreviation is convertible before Settings',
+        canConvert,
+        Boolean,
+      );
+
+      await openSettings();
+      // Verify all four new labeled controls and pinned heading/actions at 840x600
+      await js('void window.ironLeanTest.resize(840, 600);');
+      await eventually(
+        'Window is compact for Settings review',
+        () => js('return innerWidth <= 840 && innerHeight <= 601;'),
+        Boolean,
+      );
+      assert.equal(
+        await js(`document.querySelector('#infoview-line-spacing').scrollIntoView({ block: 'nearest' });
+          const modal = document.querySelector('#unicode-settings');
+          const bounds = modal.getBoundingClientRect();
+          const title = document.querySelector('#unicode-settings-heading').getBoundingClientRect();
+          const applyBtn = modal.querySelector('[value=apply]').getBoundingClientRect();
+          const labels = ['#infoview-auto-open', '#infoview-font-family', '#infoview-font-size', '#infoview-line-spacing']
+            .map(sel => document.querySelector(sel)?.closest('label')?.textContent?.trim());
+          return bounds.top <= title.top && applyBtn.bottom <= bounds.bottom && labels.every(Boolean);`),
+        true,
+      );
+      if (screenshotDirectory) {
+        for (const [dark, name] of [
+          [false, 'infoview-typography-settings-light'],
+          [true, 'infoview-typography-settings-dark'],
+        ]) {
+          await js('void window.ironLeanTest.appearance(arguments[0]);', dark);
+          await delay(80);
+          await js(
+            'window.ironLeanTest.renderEditor(); document.querySelector("#infoview-line-spacing").scrollIntoView({ block: "nearest" });',
+          );
+          await capture(name);
+        }
+        await js('void window.ironLeanTest.appearance(false);');
+      }
+
+      // Invalid fontSize values keep Settings open without writing
+      const recordBeforeInvalid = await readFile(prefsFile, 'utf8');
+      for (const bad of ['9', '25', '13.5', '']) {
+        await js(
+          `document.querySelector('#infoview-font-size').value = arguments[0];
+          document.querySelector('#unicode-settings button[value=apply]').click();`,
+          bad,
+        );
+        assert.equal(
+          await settingsOpen(),
+          true,
+          `Invalid fontSize "${bad}" keeps Settings open`,
+        );
+        assert.equal(await readFile(prefsFile, 'utf8'), recordBeforeInvalid);
+      }
+
+      // Cancel discards invalid draft (exercising formnovalidate) and edited draft
+      await js(
+        'document.querySelector("#unicode-settings button[value=cancel]").click();',
+      );
+      await eventually(
+        'Cancel closes Settings with invalid draft',
+        settingsOpen,
+        (open) => !open,
+      );
+      await openSettings();
+      assert.equal(
+        await js('return document.querySelector("#infoview-font-size").value;'),
+        '13',
+        'Cancel discarded invalid draft fontSize',
+      );
+      await js(`document.querySelector('#infoview-font-size').value = '19';
+        document.querySelector('#unicode-settings button[value=cancel]').click();`);
+      await eventually(
+        'Cancel closes Settings with edited draft',
+        settingsOpen,
+        (open) => !open,
+      );
+      await openSettings();
+      assert.equal(
+        await js('return document.querySelector("#infoview-font-size").value;'),
+        '13',
+        'Cancel discarded edited draft fontSize',
+      );
+
+      // Guarded disk-conflict write failure keeps Settings open and leaves live typography & disk untouched
+      await js(`document.querySelector('#infoview-auto-open').checked = false;
+        document.querySelector('#infoview-font-family').value = 'sans';
+        document.querySelector('#infoview-font-size').value = '16';
+        document.querySelector('#infoview-line-spacing').value = 'relaxed';`);
+      const oldRecord = await readFile(prefsFile, 'utf8');
+      await writeFile(prefsFile, `${oldRecord}\n`);
+      await js(
+        'document.querySelector("#unicode-settings button[value=apply]").click();',
+      );
+      await eventually(
+        'Disk conflict rejects Apply visibly',
+        () =>
+          js(
+            'return document.querySelector("#unicode-settings-error").textContent;',
+          ),
+        (message) => /preferences changed on disk/i.test(message),
+      );
+      assert.equal(await settingsOpen(), true);
+      assert.equal(
+        (await codeMetrics('#infoview .font-code')).fontSize,
+        '13px',
+      );
+      assert.equal(await readFile(prefsFile, 'utf8'), `${oldRecord}\n`);
+      await writeFile(prefsFile, oldRecord);
+
+      // Valid Apply: host-only changes emit zero redundant changedInfoviewConfig calls
+      const configChangesBefore = await js(
+        'return window.ironLeanTest.infoviewConfigChanges();',
+      );
+      await apply();
+      assert.equal(
+        await js('return window.ironLeanTest.infoviewConfigChanges();'),
+        configChangesBefore,
+        'Host-only Apply emits no redundant changedInfoviewConfig',
+      );
+      assert.equal(
+        hasNoHostKeys(await defaults()),
+        true,
+        'infoviewConfig contains none of the four host-only keys',
+      );
+      assert.equal(
+        await paneHidden(),
+        false,
+        '#proof-pane stays visible in the current session after setting autoOpen: false',
+      );
+      assert.equal(
+        await js('return window.ironLeanTest.serverSession();'),
+        sessionBefore,
+        'Lean session stays unchanged',
+      );
+      assert.equal(
+        await js(
+          'return getComputedStyle(document.querySelector("#editor .view-lines")).fontSize;',
+        ),
+        baselineMonacoSize,
+        'Monaco editor fontSize stays unchanged',
+      );
+      assert.equal(
+        await js(
+          'return getComputedStyle(document.querySelector("#unicode-translations")).fontFamily;',
+        ),
+        baselineTranslationsFont,
+        '#unicode-translations fontFamily stays unchanged',
+      );
+      await eventually(
+        'Unfinished abbreviation stays convertible after Apply',
+        canConvert,
+        Boolean,
+      );
+      await dispatch('lean-convert-abbreviation');
+      await eventually(
+        'Unfinished abbreviation converts to alpha',
+        () => js('return window.ironLeanTest.text();'),
+        (value) => value.includes(' -- α'),
+      );
+      await js(
+        'window.ironLeanTest.replace(arguments[0]); window.ironLeanTest.position(2, 14);',
+        source,
+      );
+      await eventually('Original goal returns', state, hasGoals);
+
+      const appliedCode = await codeMetrics('#infoview .font-code');
+      assert.equal(appliedCode.fontSize, '16px');
+      assert.equal(appliedCode.lineHeight, '29px');
+      assert.notEqual(appliedCode.fontFamily, baselineCode.fontFamily);
+      assert.match(
+        appliedCode.fontFamily,
+        /system-ui|sans-serif|-apple-system/i,
+      );
+
+      // Open a pinned .tooltip and verify newly opened tooltip inherits typography
+      await js(`const term = [...document.querySelectorAll('#infoview [data-is-goal] [data-has-tooltip-on-hover]')]
+        .find(node => node.textContent.includes('∧')) ?? document.querySelector('#infoview [data-is-goal] [data-has-tooltip-on-hover]');
+        term.click();`);
+      await eventually(
+        'Tooltip opens with .font-code',
+        () => codeMetrics('.tooltip .font-code'),
+        (metrics) =>
+          metrics?.fontSize === '16px' && metrics?.lineHeight === '29px',
+      );
+      const tooltipMetrics = await codeMetrics('.tooltip .font-code');
+      assert.equal(tooltipMetrics.fontFamily, appliedCode.fontFamily);
+
+      if (screenshotDirectory) {
+        for (const [dark, name] of [
+          [false, 'infoview-typography-light'],
+          [true, 'infoview-typography-dark'],
+        ]) {
+          await js('void window.ironLeanTest.appearance(arguments[0]);', dark);
+          await delay(80);
+          await js('window.ironLeanTest.renderEditor();');
+          await capture(name);
+        }
+      }
+
+      // Update the SAME open .tooltip live via keyboard-equivalent Apply (no outside pointerdown) and spot-check 24px
+      await js(
+        'window.ironLeanTest.openTooltip = document.querySelector(".tooltip");',
+      );
+      await openSettings();
+      await js(`document.querySelector('#infoview-font-family').value = 'serif';
+        document.querySelector('#infoview-font-size').value = '24';
+        document.querySelector('#infoview-line-spacing').value = 'compact';
+        const form = document.querySelector('#unicode-settings form');
+        form.requestSubmit(form.querySelector('button[value=apply]'));`);
+      await eventually(
+        'Keyboard Apply closes Settings',
+        settingsOpen,
+        (open) => !open,
+      );
+      await eventually(
+        'Open tooltip updates live to 24px / 32px / serif without remounting',
+        async () => ({
+          sameTooltip: await js(
+            'return document.querySelector(".tooltip") === window.ironLeanTest.openTooltip;',
+          ),
+          tip: await codeMetrics('.tooltip .font-code'),
+          pane: await codeMetrics('#infoview .font-code'),
+          statusVisible:
+            await js(`const rect = document.querySelector('#status-bar').getBoundingClientRect();
+            return rect.bottom <= window.innerHeight + 1 && rect.height > 0;`),
+        }),
+        ({ sameTooltip, tip, pane, statusVisible }) =>
+          sameTooltip &&
+          tip?.fontSize === '24px' &&
+          tip?.lineHeight === '32px' &&
+          /serif|Georgia/i.test(tip?.fontFamily ?? '') &&
+          pane?.fontSize === '24px' &&
+          pane?.lineHeight === '32px' &&
+          /serif|Georgia/i.test(pane?.fontFamily ?? '') &&
+          statusVisible,
+      );
+      if (screenshotDirectory) {
+        await js('window.ironLeanTest.renderEditor();');
+        await capture('infoview-typography-24px-dark');
+      }
+
+      // Restore 16px / relaxed / sans / autoOpen: false for the reload test
+      await openSettings();
+      await js(`document.querySelector('#infoview-auto-open').checked = false;
+        document.querySelector('#infoview-font-family').value = 'sans';
+        document.querySelector('#infoview-font-size').value = '16';
+        document.querySelector('#infoview-line-spacing').value = 'relaxed';`);
+      await apply();
+      console.log(
+        `Native InfoView auto-open and typography preferences passed (${infoviewTypographyMode}).`,
+      );
+    }
+  } else if (infoviewTraceContextOnly) {
+    const proof = [
+      'abbrev MyAlias := Nat',
+      'def helperVal : MyAlias := 1',
+      'example (a : MyAlias) : a + helperVal = helperVal + a := by',
+      '  omega',
+      'set_option trace.Meta.synthInstance true in',
+      '#check (1 : Nat) + 2',
+      'example : True := by sorry',
+      '',
+    ].join('\n');
+    await js(
+      'window.ironLeanTest.replace(arguments[0]); window.ironLeanTest.position(6, 10);',
+      proof,
+    );
+    await start();
+    await eventually(
+      'The live trace diagnostic renders in cursor-local Messages',
+      () =>
+        js(`const messages = [...document.querySelectorAll('#infoview details')]
+          .find(node => node.querySelector(':scope > summary')?.textContent.trim().startsWith('Messages '));
+        return Boolean(messages?.querySelector('[data-id="show-trace-search"]'));`),
+      Boolean,
+    );
+    const localMessages = () =>
+      `[...document.querySelectorAll('#infoview details')].find(node => node.querySelector(':scope > summary')?.textContent.trim().startsWith('Messages '))`;
+    const menuItems = () =>
+      js(`const popup = document.querySelector('#infoview-context-menu');
+      if (popup.hidden) return null;
+      return [...popup.querySelectorAll('button[role="menuitem"]')].map(item => ({ entry: item.dataset.entry, label: item.textContent }));`);
+    const rightClick = (targetExpr, useTextNode = false) =>
+      js(
+        `const raw = ${targetExpr};
+      raw.scrollIntoView?.({ block: 'nearest' });
+      const target = arguments[0] && raw.firstChild?.nodeType === Node.TEXT_NODE ? raw.firstChild : raw;
+      const rect = raw.getBoundingClientRect();
+      const init = {
+        bubbles: true, cancelable: true, composed: true, button: 2,
+        clientX: Math.floor(rect.left + rect.width / 2), clientY: Math.floor(rect.top + rect.height / 2),
+      };
+      target.dispatchEvent(new PointerEvent('pointerdown', init));
+      target.dispatchEvent(new MouseEvent('contextmenu', init));`,
+        useTextNode,
+      );
+    const sendKey = (value) =>
+      webdriver(`/session/${session}/actions`, {
+        actions: [
+          {
+            type: 'key',
+            id: 'keyboard',
+            actions: [
+              { type: 'keyDown', value },
+              { type: 'keyUp', value },
+            ],
+          },
+        ],
+      });
+
+    // 1. Lazy trace expansion
+    const collapsedBefore = await js(
+      `const root = ${localMessages()};
+      const line = [...root.querySelectorAll('.trace-line')].find(node => node.textContent.includes('▶'));
+      line?.click();
+      return Boolean(line);`,
+    );
+    assert.equal(collapsedBefore, true);
+    await eventually(
+      'Clicking a collapsed trace node lazily loads its children',
+      () =>
+        js(`const root = ${localMessages()};
+        return [...root.querySelectorAll('.trace-line')].some(node => node.textContent.includes('▼') && node.textContent.includes('HAdd'));`),
+      Boolean,
+    );
+
+    // 2. Show Search, Shadow DOM input exclusion, search highlight + warning/info contrast in both appearances
+    await js(
+      `${localMessages()}.querySelector('[data-id="show-trace-search"]').click();`,
+    );
+    await eventually(
+      'Trace search input opens',
+      () =>
+        js(
+          `return Boolean(${localMessages()}.querySelector('.trace-search'));`,
+        ),
+      Boolean,
+    );
+    await js(`const input = ${localMessages()}.querySelector('.trace-search').shadowRoot.querySelector('input');
+      input.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, composed: true, button: 2, clientX: 500, clientY: 200 }));`);
+    assert.equal(await menuItems(), null);
+
+    const runSearch = async (query) => {
+      await js(
+        `const field = ${localMessages()}.querySelector('.trace-search');
+        const input = field.shadowRoot.querySelector('input');
+        input.value = arguments[0];
+        input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));`,
+        query,
+      );
+      await eventually(
+        'Trace search field receives the typed query',
+        () =>
+          js(
+            `return ${localMessages()}.querySelector('.trace-search')?.value;`,
+          ),
+        (value) => value === query,
+      );
+      await js(
+        `${localMessages()}.querySelector('.trace-search .codicon-search').click();`,
+      );
+    };
+    await runSearch('instAddNat');
+    const matchInfo = () =>
+      js(`const root = ${localMessages()};
+      const spans = [...root.querySelectorAll('.highlighted-text')].filter(node => node.textContent.includes('instAddNat'));
+      const info = root.querySelector('.information');
+      const warn = document.querySelector('#infoview .warning');
+      return spans.length ? {
+        count: spans.length,
+        bg: getComputedStyle(spans[0]).backgroundColor,
+        info: info ? getComputedStyle(info).color : null,
+        warn: warn ? getComputedStyle(warn).color : null,
+      } : null;`);
+    await js(`const allMessages = [...document.querySelectorAll('#infoview details')]
+      .find(node => node.querySelector(':scope > summary')?.textContent.trim().startsWith('All Messages'));
+      if (allMessages && !allMessages.open) allMessages.querySelector(':scope > summary')?.click();`);
+    await eventually(
+      'Trace search expands and highlights embedded expression matches alongside diagnostic severities',
+      matchInfo,
+      (value) =>
+        value?.count >= 1 && Boolean(value.info) && Boolean(value.warn),
+    );
+    await js('void window.ironLeanTest.resize(840, 600);');
+    await eventually(
+      'Window is compact for trace search review',
+      () => js('return innerWidth <= 840 && innerHeight <= 601;'),
+      Boolean,
+    );
+    for (const [dark, expectedBg, expectedInfo, expectedWarn] of [
+      [false, 'rgb(246, 216, 142)', 'rgb(0, 100, 0)', 'rgb(137, 85, 3)'],
+      [true, 'rgb(97, 50, 20)', 'rgb(137, 209, 133)', 'rgb(204, 167, 0)'],
+    ]) {
+      await js('void window.ironLeanTest.appearance(arguments[0]);', dark);
+      await eventually(
+        'Trace match highlight, information, and warning use the active Modern colors',
+        matchInfo,
+        (value) =>
+          value?.bg === expectedBg &&
+          value?.info === expectedInfo &&
+          value?.warn === expectedWarn,
+      );
+      if (screenshotDirectory) {
+        await js(`window.ironLeanTest.renderEditor();
+          ${localMessages()}.querySelector('.trace-search')?.scrollIntoView({ block: 'start' });`);
+        await capture(dark ? 'infoview-trace-dark' : 'infoview-trace-light');
+      }
+    }
+
+    // 3. Context-menu hideTraceSearch hides field only; showTraceSearch reopens; toolbar buttons reset; Copy Message
+    await js(`const test = window.ironLeanTest;
+      test.copied = [];
+      test.clipboardWrite = (text) => {
+        if (test.failClipboard) return Promise.reject(new Error('Clipboard access denied'));
+        test.copied.push(text);
+        return Promise.resolve();
+      };`);
+    await rightClick(`${localMessages()}.querySelector('.trace-line')`);
+    await eventually(
+      'Trace context menu exposes Hide Search and Copy Message',
+      menuItems,
+      (items) =>
+        items?.some(({ entry }) => entry === 'hideTraceSearch') &&
+        items.some(({ entry }) => entry === 'copyMessage'),
+    );
+    await js(
+      'document.querySelector(\'#infoview-context-menu [data-entry="copyMessage"]\').click();',
+    );
+    await eventually(
+      'Copy Message writes the trace diagnostic text',
+      () => js('return window.ironLeanTest.copied.at(-1) ?? "";'),
+      (value) => value.includes('HAdd') && value.includes('instAddNat'),
+    );
+    await rightClick(`${localMessages()}.querySelector('.trace-line')`);
+    await eventually('Context menu reopens on trace', menuItems, Boolean);
+    await js(
+      'document.querySelector(\'#infoview-context-menu [data-entry="hideTraceSearch"]\').click();',
+    );
+    await eventually(
+      'Context-menu Hide Search hides only the search box and preserves highlights',
+      () =>
+        js(`const root = ${localMessages()};
+        return !root.querySelector('.trace-search') && root.querySelectorAll('.highlighted-text').length > 0;`),
+      Boolean,
+    );
+    await delay(100);
+    await rightClick(`${localMessages()}.querySelector('.trace-line')`);
+    await eventually(
+      'Trace context menu exposes Show Search',
+      menuItems,
+      (items) => items?.some(({ entry }) => entry === 'showTraceSearch'),
+    );
+    await js(
+      'document.querySelector(\'#infoview-context-menu [data-entry="showTraceSearch"]\').click();',
+    );
+    await eventually(
+      'Show Search restores the trace search input',
+      () =>
+        js(
+          `return Boolean(${localMessages()}.querySelector('.trace-search'));`,
+        ),
+      Boolean,
+    );
+    await js(
+      `${localMessages()}.querySelector('.trace-search .codicon-collapse-all').click();`,
+    );
+    await eventually(
+      'Collapse all clears highlights and query',
+      () =>
+        js(`const root = ${localMessages()};
+        return root.querySelector('.trace-search')?.value === '' && root.querySelectorAll('.highlighted-text').length === 0;`),
+      Boolean,
+    );
+    await runSearch('instAddNat');
+    await eventually(
+      'Highlights return before toolbar Hide search',
+      matchInfo,
+      Boolean,
+    );
+    await js(
+      `${localMessages()}.querySelector('[data-id="hide-trace-search"]').click();`,
+    );
+    await eventually(
+      'Toolbar Hide search closes the box and resets the trace',
+      () =>
+        js(`const root = ${localMessages()};
+        return !root.querySelector('.trace-search') && root.querySelectorAll('.highlighted-text').length === 0;`),
+      Boolean,
+    );
+
+    // 4. Stale highlightMatches reply across an edit is rejected and does not overwrite the new trace
+    await js(
+      `${localMessages()}.querySelector('[data-id="show-trace-search"]').click();`,
+    );
+    await eventually(
+      'Trace search opens for stale-reply test',
+      () =>
+        js(
+          `return Boolean(${localMessages()}.querySelector('.trace-search'));`,
+        ),
+      Boolean,
+    );
+    await js(`const test = window.ironLeanTest;
+      test.highlightMatchesReply = (reply) => new Promise(resolve => {
+        test.highlightMatchesReply = undefined;
+        test.releaseTraceSearch = () => resolve(reply);
+      });`);
+    await runSearch('instAddNat');
+    await eventually(
+      'A real Lean highlightMatches reply is held',
+      () => js('return !!window.ironLeanTest.releaseTraceSearch;'),
+      Boolean,
+    );
+    await js(
+      'window.ironLeanTest.replaceFirst("#check (1 : Nat) + 2", "#check (1 : Nat) + 3", true);',
+    );
+    await eventually(
+      'The edited trace re-elaborates and renders (1 + 3) in cursor-local Messages',
+      () =>
+        js(`const root = ${localMessages()};
+        return Boolean(root?.querySelector('[data-id="show-trace-search"]')) && (root?.textContent ?? '').includes('1 + 3');`),
+      Boolean,
+    );
+    await js('window.ironLeanTest.releaseTraceSearch();');
+    await delay(200);
+    assert.deepEqual(
+      await js(`const root = ${localMessages()};
+        return {
+          hasNewTrace: Boolean(root?.querySelector('[data-id="show-trace-search"]')) && (root?.textContent ?? '').includes('1 + 3'),
+          highlights: root?.querySelectorAll('.highlighted-text').length ?? -1,
+        };`),
+      { hasNewTrace: true, highlights: 0 },
+    );
+
+    // Track unhandled rejections across all selection, context-menu, and clipboard steps.
+    await js(`window.ironLeanTest.unhandledRejections = [];
+      window.addEventListener('unhandledrejection', (event) => {
+        window.ironLeanTest.unhandledRejections.push(String(event.reason));
+      });`);
+
+    // 5. Selection UI (Shift+Click select/unselect on hypothesis and subexpression + keyboard + unselect + unselectAll)
+    await js('window.ironLeanTest.position(4, 3);');
+    await eventually(
+      'Tactic state shows goal with helperVal and a',
+      state,
+      ({ panel }) =>
+        panel.includes('helperVal') && /a\s*:\s*MyAlias/.test(panel),
+    );
+    const hypSelector = '#infoview .goal-hyp > span';
+    const helperSpan = `([...document.querySelectorAll('#infoview [data-is-goal] span[data-vscode-context]')].filter(node => node.textContent.trim() === 'helperVal').at(-1))`;
+    const shiftClick = (targetExpr) =>
+      js(
+        `${targetExpr}.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true }));`,
+      );
+    const selectedInfo = () =>
+      js(`const nodes = [...document.querySelectorAll('#infoview .highlight-selected')];
+      return nodes.map(node => ({ text: node.textContent.trim(), bg: getComputedStyle(node).backgroundColor }));`);
+    await shiftClick(`document.querySelector(${JSON.stringify(hypSelector)})`);
+    for (const [dark, expectedBg] of [
+      [true, 'rgb(30, 77, 122)'],
+      [false, 'rgb(201, 226, 250)'],
+    ]) {
+      await js('void window.ironLeanTest.appearance(arguments[0]);', dark);
+      await eventually(
+        'Shift+Click selection uses the active Modern highlight color',
+        selectedInfo,
+        (items) =>
+          items.length === 1 &&
+          items[0].text === 'a' &&
+          items[0].bg === expectedBg,
+      );
+    }
+    // Shift+Click unselects hypothesis, and Shift+Click selects & unselects subexpression helperVal.
+    await shiftClick(`document.querySelector(${JSON.stringify(hypSelector)})`);
+    await eventually(
+      'Shift+Click unselects the selected hypothesis',
+      selectedInfo,
+      (items) => items.length === 0,
+    );
+    await shiftClick(helperSpan);
+    await eventually(
+      'Shift+Click selects the subexpression helperVal',
+      selectedInfo,
+      (items) => items.length === 1 && items[0].text === 'helperVal',
+    );
+    await shiftClick(helperSpan);
+    await eventually(
+      'Shift+Click unselects the subexpression helperVal',
+      selectedInfo,
+      (items) => items.length === 0,
+    );
+    // Select hypothesis `a` again for nested subexpression tests.
+    await shiftClick(`document.querySelector(${JSON.stringify(hypSelector)})`);
+    await eventually(
+      'Hypothesis a is selected',
+      selectedInfo,
+      (items) => items.length === 1 && items[0].text === 'a',
+    );
+
+    // Nested subexpression: verify menu contents, keyboard navigation (ArrowDown/End/Home/Escape + focus restore)
+    await js('window.ironLeanTest.focusEditor();');
+    await eventually(
+      'Editor holds focus before opening context menu',
+      () =>
+        js(
+          'return document.querySelector("#editor").contains(document.activeElement);',
+        ),
+      Boolean,
+    );
+    await rightClick(helperSpan);
+    await eventually(
+      'Context menu on unselected subexpression offers Select, Go to Definition, Copy State, Copy',
+      menuItems,
+      (items) =>
+        items?.some(({ entry }) => entry === 'copy') &&
+        items.some(({ entry }) => entry === 'goToDefinition') &&
+        items.some(({ entry }) => entry === 'select') &&
+        !items.some(({ entry }) => entry === 'unselect') &&
+        items.some(({ entry }) => entry === 'unselectAll') &&
+        items.some(({ entry }) => entry === 'copyState'),
+    );
+    if (screenshotDirectory) {
+      await js('window.ironLeanTest.renderEditor();');
+      await capture('infoview-context-menu-light');
+    }
+    await js(
+      `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));`,
+    );
+    assert.equal(
+      await js('return document.activeElement?.dataset.entry;'),
+      'goToDefinition',
+    );
+    const openItems = await menuItems();
+    await js(
+      `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));`,
+    );
+    assert.equal(
+      await js('return document.activeElement?.dataset.entry;'),
+      openItems.at(-1).entry,
+    );
+    await js(
+      `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));`,
+    );
+    assert.equal(
+      await js('return document.activeElement?.dataset.entry;'),
+      'copy',
+    );
+    await js(
+      `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));`,
+    );
+    assert.equal(await menuItems(), null);
+    assert.equal(
+      await js('return window.getSelection()?.toString() ?? "";'),
+      '',
+    );
+    assert.equal(
+      await js(
+        'return document.querySelector("#editor").contains(document.activeElement);',
+      ),
+      true,
+      'Escape restores focus to the editor',
+    );
+
+    // Select helperVal via keyboard ArrowDown + real Enter key
+    await rightClick(helperSpan);
+    await eventually('Context menu reopens on helperVal', menuItems, Boolean);
+    await js(`const menu = document.querySelector('#infoview-context-menu');
+      while (document.activeElement?.dataset.entry !== 'select') {
+        document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      }`);
+    assert.equal(
+      await js('return document.activeElement?.dataset.entry;'),
+      'select',
+    );
+    await sendKey('\uE007');
+    await eventually(
+      'Keyboard Enter on Select highlights helperVal alongside hypothesis a',
+      selectedInfo,
+      (items) =>
+        items.some(({ text }) => text === 'helperVal') && items.length === 2,
+    );
+
+    // Right-click selected nested helperVal -> inner unselectableLocationId clears outer selectableLocationId
+    if (screenshotDirectory) {
+      await js('window.ironLeanTest.renderEditor();');
+      await capture('infoview-selection-light');
+    }
+    if (screenshotDirectory) {
+      await js('void window.ironLeanTest.appearance(true);');
+      await eventually(
+        'Dark appearance active with selection highlights',
+        () =>
+          js(
+            'return document.documentElement.classList.contains("vscode-dark");',
+          ),
+        Boolean,
+      );
+      await delay(100);
+      await js('window.ironLeanTest.renderEditor();');
+      await capture('infoview-selection-dark');
+    }
+    await rightClick(helperSpan);
+    await eventually(
+      'Selected nested subexpression exposes Unselect and omits Select',
+      menuItems,
+      (items) =>
+        items?.some(({ entry }) => entry === 'unselect') &&
+        !items.some(({ entry }) => entry === 'select'),
+    );
+    if (screenshotDirectory) {
+      await js('window.ironLeanTest.renderEditor();');
+      await capture('infoview-context-menu-dark');
+    }
+    // Context-menu Unselect clears only helperVal while keeping hypothesis a selected
+    await js(
+      'document.querySelector(\'#infoview-context-menu [data-entry="unselect"]\').click();',
+    );
+    await eventually(
+      'Context menu Unselect clears only helperVal and leaves hypothesis a selected',
+      selectedInfo,
+      (items) => items.length === 1 && items[0].text === 'a',
+    );
+    // Re-select helperVal and test Unselect All
+    await rightClick(helperSpan);
+    await eventually('Context menu reopens on helperVal', menuItems, Boolean);
+    await js(
+      'document.querySelector(\'#infoview-context-menu [data-entry="select"]\').click();',
+    );
+    await eventually(
+      'Both a and helperVal are selected before Unselect All',
+      selectedInfo,
+      (items) => items.length === 2,
+    );
+    await rightClick(helperSpan);
+    await eventually('Context menu opens for Unselect All', menuItems, Boolean);
+    await js(
+      'document.querySelector(\'#infoview-context-menu [data-entry="unselectAll"]\').click();',
+    );
+    await eventually(
+      'Unselect All clears all selected locations',
+      selectedInfo,
+      (items) => items.length === 0,
+    );
+
+    // 6. Copy State, plain Copy (auto-selection & real user selection), outside selection ignored, clipboard failure
+    await rightClick(helperSpan);
+    await eventually('Context menu opens for Copy State', menuItems, Boolean);
+    await js(
+      'document.querySelector(\'#infoview-context-menu [data-entry="copyState"]\').click();',
+    );
+    await eventually(
+      'Copy State writes the formatted tactic state',
+      () => js('return window.ironLeanTest.copied.at(-1) ?? "";'),
+      (value) => value.includes('a : MyAlias') && value.includes('helperVal'),
+    );
+
+    // Plain Copy on auto-selected term copies the term and clears auto-selection
+    await rightClick(helperSpan);
+    await eventually(
+      'Plain Copy offered on auto-selected term',
+      menuItems,
+      (items) => items?.[0]?.entry === 'copy',
+    );
+    await js(
+      'document.querySelector(\'#infoview-context-menu [data-entry="copy"]\').click();',
+    );
+    await eventually(
+      'Plain Copy writes auto-selected term text',
+      () => js('return window.ironLeanTest.copied.at(-1) ?? "";'),
+      (value) => value.trim() === 'helperVal',
+    );
+    assert.equal(
+      await js('return window.getSelection()?.toString() ?? "";'),
+      '',
+      'Plain Copy clears _InteractiveCodeTagAutoSelection',
+    );
+
+    // Selection outside InfoView must not be offered as plain Copy
+    await js(`const range = document.createRange();
+      range.selectNodeContents(document.querySelector('#status'));
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);`);
+    await rightClick(`document.querySelector('#infoview .goal-goals')`);
+    await eventually(
+      'Selection outside InfoView is not offered as plain Copy',
+      menuItems,
+      (items) => Boolean(items) && !items.some(({ entry }) => entry === 'copy'),
+    );
+    await js(
+      `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));`,
+    );
+    assert.equal(await menuItems(), null);
+
+    // Real user selection survives menu dismiss; plain Copy copies it and reports failures visibly
+    await js(`const range = document.createRange();
+      const target = document.querySelector('#infoview .goal-goals');
+      range.selectNodeContents(target);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);`);
+    await rightClick(`document.querySelector('#infoview .goal-goals')`);
+    await eventually(
+      'Plain Copy is offered for user-selected text',
+      menuItems,
+      (items) => items?.[0]?.entry === 'copy',
+    );
+    await js(
+      `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));`,
+    );
+    assert.equal(await menuItems(), null);
+    assert.match(
+      await js('return window.getSelection()?.toString() ?? "";'),
+      /1 goal/,
+    );
+    await rightClick(`document.querySelector('#infoview .goal-goals')`);
+    await eventually('Context menu reopens for plain Copy', menuItems, Boolean);
+    await js(
+      'document.querySelector(\'#infoview-context-menu [data-entry="copy"]\').click();',
+    );
+    await eventually(
+      'Plain Copy copies the user-selected text',
+      () => js('return window.ironLeanTest.copied.at(-1) ?? "";'),
+      (value) => value.includes('1 goal'),
+    );
+    assert.match(
+      await js('return window.getSelection()?.toString() ?? "";'),
+      /1 goal/,
+      'Plain Copy preserves real user selection',
+    );
+
+    // Injected clipboard rejection on BOTH plain Copy and Copy State reports visibly with no unhandled rejection
+    await js('window.ironLeanTest.failClipboard = true;');
+    await rightClick(`document.querySelector('#infoview .goal-goals')`);
+    await eventually(
+      'Context menu opens for plain Copy clipboard failure test',
+      menuItems,
+      (items) => items?.[0]?.entry === 'copy',
+    );
+    await js(
+      'document.querySelector(\'#infoview-context-menu [data-entry="copy"]\').click();',
+    );
+    await eventually(
+      'Plain Copy clipboard failure reports through the operation notification',
+      operationError,
+      (value) => value.includes('Clipboard access denied'),
+    );
+    await js('document.querySelector("#dismiss-operation-error").click();');
+    await eventually(
+      'Operation notification dismisses before Copy State failure check',
+      () =>
+        js('return document.querySelector("#operation-notification").hidden;'),
+      Boolean,
+    );
+    await rightClick(helperSpan);
+    await eventually(
+      'Context menu opens for Copy State clipboard failure test',
+      menuItems,
+      Boolean,
+    );
+    await js(
+      'document.querySelector(\'#infoview-context-menu [data-entry="copyState"]\').click();',
+    );
+    await eventually(
+      'Copy State clipboard failure reports through the operation notification',
+      operationError,
+      (value) => value.includes('Clipboard access denied'),
+    );
+    await js(`window.ironLeanTest.failClipboard = false;
+      document.querySelector('#dismiss-operation-error').click();`);
+
+    // 7. Go to Definition inside a pinned .tooltip portal (Text-node pointerdown+contextmenu, WebDriver click)
+    await js(`window.getSelection()?.removeAllRanges();
+      const target = ${helperSpan};
+      target.scrollIntoView({ block: 'center' });
+      target.click();`);
+    await eventually(
+      'Pinned tooltip shows helperVal type and MyAlias interactive term',
+      () =>
+        js(`const content = document.querySelector('.tooltip .tooltip-code-content');
+        if (!content) return null;
+        return {
+          text: content.textContent,
+          terms: [...content.querySelectorAll('span[data-vscode-context]')].map(n => n.textContent.trim()),
+        };`),
+      (info) => Boolean(info?.terms.includes('MyAlias')),
+    );
+    await rightClick(
+      `[...document.querySelectorAll('.tooltip .tooltip-code-content span[data-vscode-context]')].find(node => node.textContent.trim() === 'MyAlias')`,
+      true,
+    );
+    await eventually(
+      'Right-click on a Text node inside a .tooltip portal term opens context menu with Go to Definition',
+      menuItems,
+      (items) => items?.some(({ entry }) => entry === 'goToDefinition'),
+    );
+    await pointerAt(
+      '#infoview-context-menu [data-entry="goToDefinition"]',
+      true,
+    );
+    await eventually(
+      'Go to Definition from a .tooltip portal jumps to line 1',
+      () => js('return window.ironLeanTest.cursor().lineNumber;'),
+      (line) => line === 1,
+    );
+
+    // 8. Dismissal on caret move, edit, transition block (with auto-selection cleanup), hide, and stop
+    await js('window.ironLeanTest.position(4, 3);');
+    await eventually('Return to tactic state', state, ({ panel }) =>
+      panel.includes('helperVal'),
+    );
+    await shiftClick(`document.querySelector(${JSON.stringify(hypSelector)})`);
+    await eventually(
+      'Selection active before caret move',
+      selectedInfo,
+      (items) => items.length === 1,
+    );
+    await rightClick(helperSpan);
+    await eventually(
+      'Context menu opens before caret move',
+      menuItems,
+      Boolean,
+    );
+    await js('window.ironLeanTest.position(3, 10);');
+    await eventually(
+      'Moving the caret dismisses the context menu and clears selection',
+      async () => ({
+        menu: await menuItems(),
+        selected: await selectedInfo(),
+      }),
+      ({ menu: currentMenu, selected: currentSelected }) =>
+        currentMenu === null && currentSelected.length === 0,
+    );
+
+    await js('window.ironLeanTest.position(4, 3);');
+    await eventually(
+      'Back at tactic state for edit and lifecycle dismissal',
+      state,
+      ({ panel }) => panel.includes('helperVal'),
+    );
+    await rightClick(helperSpan);
+    await eventually(
+      'Context menu opens before document edit',
+      menuItems,
+      Boolean,
+    );
+    await js('window.ironLeanTest.replaceFirst("  omega", "  omega ", true);');
+    await eventually(
+      'Editing the document dismisses the context menu',
+      menuItems,
+      (items) => items === null,
+    );
+    await eventually(
+      'Tactic state remains available after minor edit',
+      state,
+      ({ panel }) => panel.includes('helperVal'),
+    );
+
+    await dispatch('app-settings');
+    await eventually(
+      'Settings holds transition',
+      () => js('return document.querySelector("#unicode-settings").open;'),
+      Boolean,
+    );
+    await rightClick(helperSpan);
+    assert.equal(await menuItems(), null);
+    assert.equal(
+      await js('return window.getSelection()?.toString() ?? "";'),
+      '',
+      'Blocked contextmenu during transition leaves no leaked auto-selection',
+    );
+    await js(
+      'document.querySelector("#unicode-settings button[value=cancel]").click();',
+    );
+    await eventually(
+      'Settings closes',
+      () => js('return !document.querySelector("#unicode-settings").open;'),
+      Boolean,
+    );
+
+    await rightClick(helperSpan);
+    await eventually('Context menu opens before hide', menuItems, Boolean);
+    await dispatch('view-lean-infoview');
+    await eventually(
+      'Hiding InfoView dismisses the context menu',
+      menuItems,
+      (items) => items === null,
+    );
+    await dispatch('view-lean-infoview');
+    await eventually(
+      'InfoView returns',
+      () => js('return !document.querySelector("#proof-pane").hidden;'),
+      Boolean,
+    );
+
+    await rightClick(helperSpan);
+    await eventually('Context menu opens before stop', menuItems, Boolean);
+    await dispatch('lean-stop');
+    await eventually(
+      'Stopping Lean dismisses the context menu',
+      menuItems,
+      (items) => items === null,
+    );
+
+    assert.deepEqual(
+      await js('return window.ironLeanTest.unhandledRejections;'),
+      [],
+      'No unhandled rejections during selection, context menu, and clipboard actions',
+    );
+
+    console.log(
+      'Native InfoView trace search, selection UI, and context menu passed.',
+    );
+  } else if (infoviewColorsOnly) {
+    const proof =
+      'example : Nat → Nat → True ∧ True := by\n  intro readable _\n  constructor\n  · trivial\n  · trivial\n';
+    await js(
+      'window.ironLeanTest.replace(arguments[0]); window.ironLeanTest.position(3, 14);',
+      proof,
+    );
+    await start();
+    const colors = () =>
+      js(`const pane = document.querySelector('#infoview');
+      const read = selector => {
+        const node = pane.querySelector(selector);
+        return node ? getComputedStyle(node).color : null;
+      };
+      return ['.goal-goals', '.goal-vdash', '.goal-case', '.goal-hyp span:not(.goal-inaccessible)', '.goal-inaccessible', '[data-is-goal] > .font-code', 'summary:has(> .goal-case)'].map(read);`);
+    await eventually(
+      'The live tactic state renders all five roles and a target',
+      colors,
+      (values) => values.every(Boolean),
+    );
+    await dispatch('lean-toggle-pin');
+    await eventually(
+      'The pinned proof renders its named cases before switching appearance',
+      () =>
+        js(`return [...document.querySelectorAll('#infoview details')].some((node) =>
+        node.querySelector(':scope > summary')?.textContent.includes('(pinned)') && !!node.querySelector('.goal-case'));`),
+      Boolean,
+    );
+    await js('void window.ironLeanTest.resize(840, 600);');
+    await eventually(
+      'The window is compact for visual review',
+      () => js('return innerWidth <= 840 && innerHeight <= 601;'),
+      Boolean,
+    );
+    await js(`const pane = document.querySelector('#infoview');
+      pane.scrollTop = 32;
+      window.ironLeanTest.coloredProof = pane.querySelector('.goal-case');`);
+    const snapshot = () =>
+      js(`const pane = document.querySelector('#infoview');
+      return { sameProof: window.ironLeanTest.coloredProof === pane.querySelector('.goal-case'),
+        scroll: pane.scrollTop, caret: window.ironLeanTest.cursor(), session: window.ironLeanTest.serverSession(),
+        pin: [...pane.querySelectorAll('summary')].find((item) => item.textContent.includes('(pinned)'))?.firstChild?.textContent };`);
+    const rgb = (color) => color.match(/\d+/g).map(Number);
+    const luminance = (channels) =>
+      channels
+        .map((value) => {
+          const s = value / 255;
+          return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+        })
+        .reduce(
+          (sum, value, i) => sum + value * [0.2126, 0.7152, 0.0722][i],
+          0,
+        );
+    const term = '#infoview [data-is-goal] [data-has-tooltip-on-hover]';
+    for (const [dark, blue, amber, green, foreground, canvas, widget] of [
+      [
+        false,
+        '0, 95, 184',
+        '137, 85, 3',
+        '31, 122, 31',
+        '59, 59, 59',
+        '255, 255, 255',
+        '248, 248, 248',
+      ],
+      [
+        true,
+        '77, 170, 252',
+        '204, 167, 0',
+        '161, 223, 144',
+        '204, 204, 204',
+        '31, 31, 31',
+        '32, 32, 32',
+      ],
+    ]) {
+      await js('document.querySelector("#infoview").scrollTop = 32;');
+      const before = await snapshot();
+      assert.ok(before.scroll > 0);
+      assert.equal(before.sameProof, true);
+      assert.ok(before.pin && before.session);
+      const roleColors = [
+        blue,
+        blue,
+        green,
+        amber,
+        foreground,
+        foreground,
+        foreground,
+      ].map((channels) => `rgb(${channels})`);
+      await js('void window.ironLeanTest.appearance(arguments[0]);', dark);
+      await eventually(
+        'The existing proof renders the expected Modern colors',
+        colors,
+        (values) => JSON.stringify(values) === JSON.stringify(roleColors),
+      );
+      assert.deepEqual(await snapshot(), before);
+      const [paint, opacity] =
+        await js(`return [getComputedStyle(document.querySelector('#infoview')).backgroundColor,
+        Number(getComputedStyle(document.querySelector('#infoview .goal-inaccessible')).opacity)];`);
+      assert.equal(paint, `rgb(${canvas})`);
+      const background = rgb(paint);
+      const base = luminance(background);
+      for (const [index, color] of roleColors.slice(0, 5).entries()) {
+        const alpha = index === 4 ? opacity : 1;
+        const ink = luminance(
+          rgb(color).map(
+            (value, i) => value * alpha + background[i] * (1 - alpha),
+          ),
+        );
+        assert.ok(
+          (Math.max(ink, base) + 0.05) / (Math.min(ink, base) + 0.05) >= 4.5,
+        );
+      }
+      if (screenshotDirectory) await js('window.ironLeanTest.renderEditor();');
+      await capture(dark ? 'infoview-colors-dark' : 'infoview-colors-light');
+      await js(
+        `const node = document.querySelector(arguments[0]);
+        node.scrollIntoView({block: 'nearest'});
+        node.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));`,
+        term,
+      );
+      const hover = () =>
+        js(`const content = document.querySelector('.tooltip-code-content');
+        return content && [getComputedStyle(content).color, getComputedStyle(content.closest('.tooltip')).backgroundColor];`);
+      await eventually(
+        'Term hover uses the Modern widget palette',
+        hover,
+        (value) =>
+          value?.[0] === `rgb(${foreground})` && value[1] === `rgb(${widget})`,
+      );
+      await js(
+        `document.querySelector(arguments[0]).dispatchEvent(new PointerEvent('pointerout', { bubbles: true, pointerType: 'mouse' }));`,
+        term,
+      );
+      await eventually(
+        'The tooltip closes before the next appearance',
+        hover,
+        (value) => value === null,
+      );
+    }
+    console.log(
+      'Native InfoView proof colors, contrast, pinned continuity and term hovers passed.',
+    );
+  } else if (infoviewPinEditsOnly) {
     const goalAt = (line) =>
       eventually(
         `The pin keeps its proof at line ${line}`,

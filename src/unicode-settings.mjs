@@ -2,6 +2,7 @@ import { defaultInfoviewConfig } from '@leanprover/infoview';
 import { invoke } from '@tauri-apps/api/core';
 import {
   defaultEditorPreferences,
+  defaultInfoviewHostPreferences,
   infoviewGearPreferences,
   parseEditorPreferences,
   validateInfoviewPreferences,
@@ -48,8 +49,18 @@ export function bindEditorSettings(dialog, apply, report, applyInfoview) {
     unsupported = undefined;
   }
 
+  const infoviewDefaults = () => ({
+    ...defaultInfoviewConfig,
+    ...defaultInfoviewHostPreferences(),
+  });
+
   function readInfoview() {
+    const defaults = infoviewDefaults();
     const draft = {
+      autoOpen: infoviewField('auto-open').checked,
+      fontFamily: infoviewField('font-family').value,
+      fontSize: infoviewField('font-size').valueAsNumber,
+      lineSpacing: infoviewField('line-spacing').value,
       autoOpenShowsGoal: infoviewField('all-messages-collapsed').checked,
       showTooltipOnHover: infoviewField('hover-tooltips').checked,
       debounceTime: infoviewField('update-delay').valueAsNumber,
@@ -58,10 +69,7 @@ export function bindEditorSettings(dialog, apply, report, applyInfoview) {
     };
     const infoview = { ...current.infoview };
     for (const [key, value] of Object.entries(draft)) {
-      if (
-        Object.hasOwn(infoview, key) ||
-        value !== defaultInfoviewConfig[key]
-      ) {
+      if (Object.hasOwn(infoview, key) || value !== defaults[key]) {
         infoview[key] = value;
       }
     }
@@ -127,7 +135,7 @@ export function bindEditorSettings(dialog, apply, report, applyInfoview) {
         reset ||
         JSON.stringify(previous.infoview) !== JSON.stringify(next.infoview)
       ) {
-        applyInfoview(next.infoview);
+        applyInfoview(next.infoview, { reset });
       }
       dialog.close('applied');
     } catch (error) {
@@ -165,13 +173,14 @@ export function bindEditorSettings(dialog, apply, report, applyInfoview) {
         record = await invoke('load_preferences');
         current = parseEditorPreferences(record);
         apply(current);
-        applyInfoview(current.infoview);
+        applyInfoview(current.infoview, { startup: true });
       } catch (error) {
         const action =
           record === null
             ? 'The unreadable record has been left unchanged.'
             : 'Reset explicitly to replace the stored preferences.';
         unsupported = `${error instanceof Error ? error.message : String(error)} Iron Lean is using defaults. ${action}`;
+        applyInfoview(current.infoview, { startup: true });
         report(unsupported);
       }
     },
@@ -199,7 +208,11 @@ export function bindEditorSettings(dialog, apply, report, applyInfoview) {
         proof.unsolvedLightColor ?? '';
       dialog.querySelector('#unsolved-dark-color').value =
         proof.unsolvedDarkColor ?? '';
-      const infoview = { ...defaultInfoviewConfig, ...current.infoview };
+      const infoview = { ...infoviewDefaults(), ...current.infoview };
+      infoviewField('auto-open').checked = infoview.autoOpen;
+      infoviewField('font-family').value = infoview.fontFamily;
+      infoviewField('font-size').value = infoview.fontSize;
+      infoviewField('line-spacing').value = infoview.lineSpacing;
       infoviewField('all-messages-collapsed').checked =
         infoview.autoOpenShowsGoal;
       infoviewField('hover-tooltips').checked = infoview.showTooltipOnHover;

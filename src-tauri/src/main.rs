@@ -840,7 +840,7 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         app,
         "view-lean-infoview",
         "Lean InfoView",
-        true,
+        false,
         true,
         None::<&str>,
     )?;

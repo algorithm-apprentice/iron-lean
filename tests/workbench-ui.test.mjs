@@ -42,3 +42,22 @@ test('gives workspace trust a separate modal and safe default focus', () => {
     /<button id="defer-trust" value="cancel" autofocus>Not Now<\/button>/,
   );
 });
+
+test('exposes labeled InfoView auto-open and typography controls in Lean Settings', () => {
+  assert.match(
+    html,
+    /<label><input id="infoview-auto-open" type="checkbox"> Open InfoView automatically on launch<\/label>/,
+  );
+  assert.match(
+    html,
+    /<label>InfoView font family[\s\S]*?<select id="infoview-font-family">[\s\S]*?<option value="monospace">Monospace \(default\)<\/option>[\s\S]*?<option value="sans">Sans-serif<\/option>[\s\S]*?<option value="serif">Serif<\/option>/,
+  );
+  assert.match(
+    html,
+    /<label>InfoView font size \(px\) <input id="infoview-font-size" type="number" min="10" max="24" step="1" required><\/label>/,
+  );
+  assert.match(
+    html,
+    /<label>InfoView line spacing[\s\S]*?<select id="infoview-line-spacing">[\s\S]*?<option value="compact">Compact<\/option>[\s\S]*?<option value="default">Default<\/option>[\s\S]*?<option value="relaxed">Relaxed<\/option>/,
+  );
+});

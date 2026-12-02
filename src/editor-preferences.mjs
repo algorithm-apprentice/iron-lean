@@ -20,9 +20,42 @@ const infoviewGearFields = [
   'hideLetValues',
 ];
 
+const infoviewFontFamilies = {
+  monospace: '"SF Mono", Menlo, monospace',
+  sans: 'system-ui, sans-serif',
+  serif: 'ui-serif, Georgia, serif',
+};
+const infoviewLineSpacingFactors = {
+  compact: 1.35,
+  default: 1.55,
+  relaxed: 1.8,
+};
+const infoviewHostKeys = new Set([
+  'autoOpen',
+  'fontFamily',
+  'fontSize',
+  'lineSpacing',
+]);
+
 const isBoolean = (value) => typeof value === 'boolean';
 const infoviewValidators = new Map([
   ...infoviewGearFields.map((field) => [field, isBoolean]),
+  ['autoOpen', isBoolean],
+  [
+    'fontFamily',
+    (value) =>
+      typeof value === 'string' && Object.hasOwn(infoviewFontFamilies, value),
+  ],
+  [
+    'fontSize',
+    (value) => Number.isInteger(value) && value >= 10 && value <= 24,
+  ],
+  [
+    'lineSpacing',
+    (value) =>
+      typeof value === 'string' &&
+      Object.hasOwn(infoviewLineSpacingFactors, value),
+  ],
   ['autoOpenShowsGoal', isBoolean],
   ['showTooltipOnHover', isBoolean],
   [
@@ -42,6 +75,46 @@ const infoviewValidators = new Map([
       ),
   ],
 ]);
+
+export function defaultInfoviewHostPreferences() {
+  return {
+    autoOpen: true,
+    fontFamily: 'monospace',
+    fontSize: 13,
+    lineSpacing: 'default',
+  };
+}
+
+export function resolveInfoviewTypography(overrides = {}) {
+  const defaults = defaultInfoviewHostPreferences();
+  const fontFamilyKey = overrides?.fontFamily ?? defaults.fontFamily;
+  const fontSizeNum = overrides?.fontSize ?? defaults.fontSize;
+  const lineSpacingKey = overrides?.lineSpacing ?? defaults.lineSpacing;
+  const lineHeightPx = Math.round(
+    fontSizeNum * infoviewLineSpacingFactors[lineSpacingKey],
+  );
+  const defaultLineHeightPx = Math.round(
+    defaults.fontSize * infoviewLineSpacingFactors[defaults.lineSpacing],
+  );
+  return {
+    fontFamily: infoviewFontFamilies[fontFamilyKey],
+    fontSize: `${fontSizeNum}px`,
+    lineHeight: `${lineHeightPx}px`,
+    isDefault: {
+      fontFamily: fontFamilyKey === defaults.fontFamily,
+      fontSize: fontSizeNum === defaults.fontSize,
+      lineHeight: lineHeightPx === defaultLineHeightPx,
+    },
+  };
+}
+
+export function infoviewUpstreamConfig(overrides = {}, base = {}) {
+  const merged = { ...base };
+  for (const [key, value] of Object.entries(overrides ?? {})) {
+    if (!infoviewHostKeys.has(key)) merged[key] = value;
+  }
+  return merged;
+}
 
 export function validateInfoviewPreferences(value) {
   if (

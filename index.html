@@ -82,6 +82,22 @@
             <label>Unsolved goals dark color <input id="unsolved-dark-color" type="text" placeholder="Theme default" spellcheck="false"></label>
           </div>
           <h3 id="infoview-settings-heading">InfoView</h3>
+          <label><input id="infoview-auto-open" type="checkbox"> Open InfoView automatically on launch</label>
+          <label>InfoView font family
+            <select id="infoview-font-family">
+              <option value="monospace">Monospace (default)</option>
+              <option value="sans">Sans-serif</option>
+              <option value="serif">Serif</option>
+            </select>
+          </label>
+          <label>InfoView font size (px) <input id="infoview-font-size" type="number" min="10" max="24" step="1" required></label>
+          <label>InfoView line spacing
+            <select id="infoview-line-spacing">
+              <option value="compact">Compact</option>
+              <option value="default">Default</option>
+              <option value="relaxed">Relaxed</option>
+            </select>
+          </label>
           <label><input id="infoview-all-messages-collapsed" type="checkbox"> Start with All Messages collapsed</label>
           <label><input id="infoview-hover-tooltips" type="checkbox"> Show tooltips on hover</label>
           <label>InfoView update delay (ms) <input id="infoview-update-delay" type="number" min="0" max="10000" step="1" required></label>
@@ -153,6 +169,7 @@
       </div>
       <div id="operation-announcement" role="alert"></div>
     </footer>
+    <div id="infoview-context-menu" role="menu" aria-label="InfoView actions" hidden></div>
     <script type="module" src="/src/main.mjs"></script>
   </body>
 </html>

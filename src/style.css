@@ -5,25 +5,42 @@
   color: var(--text);
   background: var(--chrome);
   --vscode-editor-foreground: var(--text);
+  --vscode-foreground: var(--text);
   --vscode-disabledForeground: var(--line);
   --vscode-editor-background: var(--canvas);
+  --vscode-font-family: system-ui, sans-serif;
+  --vscode-font-size: 13px;
+  --vscode-font-weight: 400;
   --vscode-editor-font-family: "SF Mono", Menlo, monospace;
   --vscode-editor-font-size: 13px;
   --vscode-editor-line-height: 20px;
   --vscode-editorHoverWidget-background: var(--widget);
   --vscode-editorHoverWidget-border: var(--border);
   --vscode-editorHoverWidget-foreground: var(--text);
+  --vscode-widget-shadow: var(--shadow);
   --vscode-editorError-foreground: var(--error);
   --vscode-editorWarning-foreground: var(--warning);
   --vscode-editor-selectionBackground: var(--selection);
+  --vscode-editor-findMatchBackground: var(--findMatch);
+  --vscode-editorOverviewRuler-rangeHighlightForeground: var(--proofSelection);
   --vscode-textCodeBlock-background: var(--code);
   --vscode-textLink-foreground: var(--link);
   --vscode-dropdown-background: var(--input);
   --vscode-dropdown-border: var(--inputBorder);
   --vscode-dropdown-foreground: var(--text);
+  --vscode-settings-textInputBackground: var(--input);
+  --vscode-settings-textInputBorder: var(--inputBorder);
+  --vscode-settings-textInputForeground: var(--text);
+  --vscode-input-placeholderForeground: var(--placeholder);
   --vscode-button-background: var(--accent);
+  --vscode-button-hoverBackground: var(--accentHover);
   --vscode-button-foreground: #ffffff;
   --vscode-focusBorder: var(--accent);
+  --vscode-lean4-infoView\.goalCount: var(--link);
+  --vscode-lean4-infoView\.turnstile: var(--link);
+  --vscode-lean4-infoView\.caseLabel: var(--proofCase);
+  --vscode-lean4-infoView\.hypothesisName: var(--warning);
+  --vscode-lean4-infoView\.inaccessibleHypothesisName: var(--text);
 }
 
 body {
@@ -479,6 +496,18 @@ main:has(#proof-pane[hidden]) {
   border-right: 1px solid var(--border);
 }
 
+#infoview,
+.tooltip:has(> .tooltip-content) {
+  --vscode-editor-font-family: var(
+    --infoview-font-family,
+    "SF Mono",
+    Menlo,
+    monospace
+  );
+  --vscode-editor-font-size: var(--infoview-font-size, 13px);
+  --vscode-editor-line-height: var(--infoview-line-height, 20px);
+}
+
 #infoview {
   grid-row: 2;
   overflow: auto;
@@ -599,6 +628,54 @@ main:has(#proof-pane[hidden]) {
 }
 #infoview .error {
   color: var(--error);
+}
+#infoview .warning {
+  color: var(--warning);
+}
+#infoview-context-menu {
+  position: fixed;
+  z-index: 200;
+  min-width: 190px;
+  max-width: min(280px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--widget);
+  color: var(--text);
+  box-shadow: 0 4px 16px var(--shadow);
+  display: grid;
+  gap: 2px;
+}
+#infoview-context-menu[hidden] {
+  display: none;
+}
+#infoview-context-menu button[role="menuitem"] {
+  display: block;
+  width: 100%;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+#infoview-context-menu button[role="menuitem"]:focus {
+  background: var(--accent);
+  color: #ffffff;
+  outline: none;
+}
+#infoview-context-menu button[role="menuitem"]:hover:not(:focus) {
+  background: var(--hover);
+}
+#infoview-context-menu [role="separator"] {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--border);
 }
 
 #output {

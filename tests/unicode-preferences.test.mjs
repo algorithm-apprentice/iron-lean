@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  defaultInfoviewHostPreferences,
   infoviewGearPreferences,
+  infoviewUpstreamConfig,
   parseEditorPreferences,
+  resolveInfoviewTypography,
+  validateInfoviewPreferences,
 } from '../src/editor-preferences.mjs';
 import {
   defaultUnicodePreferences,
@@ -162,9 +166,192 @@ test('the InfoView gear cannot change rendering preferences submitted in a full 
       ...gear,
       debounceTime: 999,
       expectedTypeVisibility: 'Hidden',
+      autoOpen: false,
+      fontFamily: 'serif',
+      fontSize: 18,
+      lineSpacing: 'relaxed',
     }),
     gear,
   );
+});
+
+test('validates 2E.2 InfoView auto-open and typography preferences, legacy records, and boundaries', () => {
+  const unicode = defaultUnicodePreferences();
+  const parse = (infoview) =>
+    parseEditorPreferences(JSON.stringify({ version: 1, unicode, infoview }))
+      .infoview;
+
+  assert.deepEqual(defaultInfoviewHostPreferences(), {
+    autoOpen: true,
+    fontFamily: 'monospace',
+    fontSize: 13,
+    lineSpacing: 'default',
+  });
+
+  // Legacy records containing only 2B.2/2B.3 fields still parse without injecting 2E.2 keys.
+  assert.deepEqual(parse({ reverseTacticState: true, debounceTime: 100 }), {
+    reverseTacticState: true,
+    debounceTime: 100,
+  });
+
+  // Valid boundary values for all four 2E.2 fields.
+  for (const valid of [
+    {
+      autoOpen: false,
+      fontFamily: 'monospace',
+      fontSize: 10,
+      lineSpacing: 'compact',
+    },
+    {
+      autoOpen: true,
+      fontFamily: 'sans',
+      fontSize: 13,
+      lineSpacing: 'default',
+    },
+    {
+      autoOpen: false,
+      fontFamily: 'serif',
+      fontSize: 24,
+      lineSpacing: 'relaxed',
+    },
+  ]) {
+    assert.deepEqual(parse(valid), valid);
+  }
+
+  // Invalid persisted / programmatic values and unknown keys alongside valid 2E.2 fields.
+  for (const invalid of [
+    { autoOpen: 'false' },
+    { autoOpen: null },
+    { fontFamily: 'default' },
+    { fontFamily: 'comic-sans' },
+    { fontFamily: null },
+    { fontSize: 9 },
+    { fontSize: 25 },
+    { fontSize: 13.5 },
+    { fontSize: '16' },
+    { fontSize: '' },
+    { fontSize: true },
+    { fontSize: null },
+    { lineSpacing: 'loose' },
+    { lineSpacing: 1.55 },
+    { lineSpacing: null },
+    { autoOpen: false, fontSize: 16, unknownKey: true },
+  ]) {
+    assert.throws(() => parse(invalid), /InfoView/);
+  }
+  for (const nonJson of [
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ]) {
+    assert.throws(
+      () => validateInfoviewPreferences({ fontSize: nonJson }),
+      /InfoView/,
+    );
+  }
+});
+
+test('resolves InfoView typography tokens monotonically and strips host-only keys from upstream config', () => {
+  assert.deepEqual(resolveInfoviewTypography({}), {
+    fontFamily: '"SF Mono", Menlo, monospace',
+    fontSize: '13px',
+    lineHeight: '20px',
+    isDefault: { fontFamily: true, fontSize: true, lineHeight: true },
+  });
+  assert.deepEqual(
+    resolveInfoviewTypography({
+      fontFamily: 'sans',
+      fontSize: 16,
+      lineSpacing: 'relaxed',
+    }),
+    {
+      fontFamily: 'system-ui, sans-serif',
+      fontSize: '16px',
+      lineHeight: '29px',
+      isDefault: { fontFamily: false, fontSize: false, lineHeight: false },
+    },
+  );
+  assert.deepEqual(
+    resolveInfoviewTypography({
+      fontFamily: 'serif',
+      fontSize: 10,
+      lineSpacing: 'compact',
+    }),
+    {
+      fontFamily: 'ui-serif, Georgia, serif',
+      fontSize: '10px',
+      lineHeight: '14px',
+      isDefault: { fontFamily: false, fontSize: false, lineHeight: false },
+    },
+  );
+  assert.deepEqual(
+    resolveInfoviewTypography({
+      fontSize: 24,
+      lineSpacing: 'relaxed',
+    }),
+    {
+      fontFamily: '"SF Mono", Menlo, monospace',
+      fontSize: '24px',
+      lineHeight: '43px',
+      isDefault: { fontFamily: true, fontSize: false, lineHeight: false },
+    },
+  );
+  for (let size = 10; size <= 24; size++) {
+    const compact = Number.parseInt(
+      resolveInfoviewTypography({ fontSize: size, lineSpacing: 'compact' })
+        .lineHeight,
+      10,
+    );
+    const medium = Number.parseInt(
+      resolveInfoviewTypography({ fontSize: size, lineSpacing: 'default' })
+        .lineHeight,
+      10,
+    );
+    const relaxed = Number.parseInt(
+      resolveInfoviewTypography({ fontSize: size, lineSpacing: 'relaxed' })
+        .lineHeight,
+      10,
+    );
+    assert.ok(
+      compact < medium && medium < relaxed,
+      `monotonic lineHeight at ${size}px`,
+    );
+  }
+
+  const base = {
+    allErrorsOnLine: true,
+    autoOpenShowsGoal: true,
+    debounceTime: 50,
+    expectedTypeVisibility: 'Expanded by default',
+    showGoalNames: true,
+    emphasizeFirstGoal: false,
+    reverseTacticState: false,
+    hideTypeAssumptions: false,
+    hideInstanceAssumptions: false,
+    hideInaccessibleAssumptions: false,
+    hideLetValues: false,
+    showTooltipOnHover: true,
+    messageOrder: 'Sort by proximity to text cursor',
+  };
+  const upstream = infoviewUpstreamConfig(
+    {
+      autoOpen: false,
+      fontFamily: 'sans',
+      fontSize: 16,
+      lineSpacing: 'relaxed',
+      debounceTime: 125,
+      showGoalNames: false,
+    },
+    base,
+  );
+  assert.deepEqual(upstream, {
+    ...base,
+    debounceTime: 125,
+    showGoalNames: false,
+  });
+  for (const hostKey of ['autoOpen', 'fontFamily', 'fontSize', 'lineSpacing']) {
+    assert.equal(Object.hasOwn(upstream, hostKey), false);
+  }
 });
 
 test('uses the pinned language defaults and round-trips a versioned preferences record', () => {

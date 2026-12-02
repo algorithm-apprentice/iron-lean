@@ -9,13 +9,19 @@ const palettes = {
     input: '#313131',
     inputBorder: '#3C3C3C',
     accent: '#0078D4',
+    accentHover: '#026EC1',
     hover: '#2B2B2B',
     selection: '#264F78',
     line: '#6E7681',
+    placeholder: '#9D9D9D',
     activeLine: '#CCCCCC',
     error: '#F85149',
     warning: '#CCA700',
     link: '#4DAAFC',
+    proofCase: '#A1DF90',
+    findMatch: '#613214',
+    proofSelection: '#1E4D7A',
+    shadow: 'rgba(0, 0, 0, 0.36)',
     code: '#2B2B2B',
   },
   light: {
@@ -27,13 +33,19 @@ const palettes = {
     input: '#FFFFFF',
     inputBorder: '#CECECE',
     accent: '#005FB8',
+    accentHover: '#004E9A',
     hover: '#F2F2F2',
     selection: '#ADD6FF',
     line: '#6E7681',
+    placeholder: '#6E7681',
     activeLine: '#171184',
     error: '#C72E0F',
     warning: '#895503',
     link: '#005FB8',
+    proofCase: '#1F7A1F',
+    findMatch: '#F6D88E',
+    proofSelection: '#C9E2FA',
+    shadow: 'rgba(0, 0, 0, 0.16)',
     code: '#F8F8F8',
   },
 };
@@ -82,6 +94,8 @@ export function bindAppearance(editor, root, media) {
   const update = ({ matches }) => {
     const mode = matches ? 'dark' : 'light';
     root.style.colorScheme = mode;
+    root.classList?.toggle('vscode-dark', matches);
+    root.classList?.toggle('vscode-light', !matches);
     for (const [role, color] of Object.entries(palettes[mode]))
       root.style.setProperty(`--${role}`, color);
     applyEditorAppearance(editor, matches);

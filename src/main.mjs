@@ -21,7 +21,12 @@ import {
   request,
 } from './connection.mjs';
 import { Documents } from './documents.mjs';
-import { defaultProofPreferences } from './editor-preferences.mjs';
+import {
+  defaultInfoviewHostPreferences,
+  defaultProofPreferences,
+  infoviewUpstreamConfig,
+  resolveInfoviewTypography,
+} from './editor-preferences.mjs';
 import {
   editorRange,
   editorRangeInModel,
@@ -33,6 +38,7 @@ import {
   createEditorApi,
   resetPanelDocument,
 } from './infoview-adapter.mjs';
+import { bindInfoviewContextMenu } from './infoview-context-menu.mjs';
 import {
   bindLanguageSupport,
   hasCodeActionProvider,
@@ -220,6 +226,7 @@ if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
     },
     serverSession: () => active?.session,
     infoviewConfig: () => infoviewConfig,
+    infoviewConfigChanges: () => infoviewConfigChanges,
     transitionEpoch: () => transitionEpoch,
     dispatchCommand: (id) => runAction(commands[id]),
     restartPanelFile: (uri) => panel.api.restartFile(uri),
@@ -524,6 +531,7 @@ const unicodeInput = bindLeanUnicodeInput(
 );
 let proofPreferences = defaultProofPreferences();
 let infoviewConfig = defaultInfoviewConfig;
+let infoviewConfigChanges = 0;
 const editorSettings = bindEditorSettings(
   element('unicode-settings'),
   ({ unicode, proof }) => {
@@ -541,12 +549,48 @@ const editorSettings = bindEditorSettings(
     updateProofGlyphs();
   },
   writeOutput,
-  (overrides) => {
-    infoviewConfig = { ...defaultInfoviewConfig, ...overrides };
-    void infoview.changedInfoviewConfig(infoviewConfig);
+  (overrides, { startup = false, reset = false } = {}) => {
+    if (startup) {
+      const autoOpen =
+        overrides.autoOpen ?? defaultInfoviewHostPreferences().autoOpen;
+      element('proof-pane').hidden = !autoOpen;
+    }
+    const typography = resolveInfoviewTypography(overrides);
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty(
+      '--infoview-font-family',
+      typography.isDefault.fontFamily ? '' : typography.fontFamily,
+    );
+    rootStyle.setProperty(
+      '--infoview-font-size',
+      typography.isDefault.fontSize ? '' : typography.fontSize,
+    );
+    rootStyle.setProperty(
+      '--infoview-line-height',
+      typography.isDefault.lineHeight ? '' : typography.lineHeight,
+    );
+    const nextUpstream = infoviewUpstreamConfig(
+      overrides,
+      defaultInfoviewConfig,
+    );
+    const upstreamChanged =
+      JSON.stringify(nextUpstream) !== JSON.stringify(infoviewConfig);
+    infoviewConfig = nextUpstream;
+    if (startup || reset || upstreamChanged) {
+      infoviewConfigChanges++;
+      void infoview.changedInfoviewConfig(infoviewConfig);
+    }
   },
 );
-const copyToClipboard = (text) => navigator.clipboard.writeText(text);
+const copyToClipboard = (text) => {
+  if (
+    import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+    window.ironLeanTest.clipboardWrite
+  ) {
+    return window.ironLeanTest.clipboardWrite(text);
+  }
+  return navigator.clipboard.writeText(text);
+};
 const symbolPicker = bindUnicodeSymbolPicker(element('symbol-picker'), editor, {
   abbreviations: unicodeInput.abbreviations,
   capture: captureSymbolTarget,
@@ -702,11 +746,25 @@ const panel = createEditorApi(context, {
     ) {
       return sending.then(window.ironLeanTest.rpcConnectReply);
     }
+    if (
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      method === '$/lean/rpc/call' &&
+      params?.method === 'Lean.Widget.highlightMatches' &&
+      window.ironLeanTest.highlightMatchesReply
+    ) {
+      return sending.then(window.ironLeanTest.highlightMatchesReply);
+    }
     return sending;
   },
   notify: (method, params) =>
     active.connection.sendNotification(method, params),
-  copy: copyToClipboard,
+  async copy(text) {
+    try {
+      await copyToClipboard(text);
+    } catch (error) {
+      displayOperationError(error);
+    }
+  },
   insertProofComment: applyProofComment,
   async saveConfig(config) {
     try {
@@ -729,6 +787,54 @@ const panel = createEditorApi(context, {
   },
 });
 const infoview = renderInfoview(panel.api, element('infoview'));
+const infoviewContextMenu = bindInfoviewContextMenu(
+  element('infoview-context-menu'),
+  {
+    container: element('infoview'),
+    captureLease() {
+      const run = active;
+      const tab = selected;
+      const proofSelection = context.current();
+      if (
+        transition ||
+        toolsBusy() ||
+        element('proof-pane').hidden ||
+        element('infoview').hidden ||
+        project?.trust !== 'trusted' ||
+        !run?.ready ||
+        run.broken ||
+        run.projectId !== project.id ||
+        !isEditableLeanSource(tab) ||
+        !proofSelection
+      )
+        return undefined;
+      const version = tab.wireVersion;
+      return {
+        current: () =>
+          !transition &&
+          !toolsBusy() &&
+          !element('proof-pane').hidden &&
+          !element('infoview').hidden &&
+          project?.trust === 'trusted' &&
+          active === run &&
+          run.ready &&
+          !run.broken &&
+          run.projectId === project.id &&
+          selected === tab &&
+          isEditableLeanSource(tab) &&
+          tab.wireVersion === version &&
+          context.isCurrent(proofSelection),
+      };
+    },
+    copy: copyToClipboard,
+    dispatch: (action) => infoview.clickedContextMenu(action),
+    reportError: displayOperationError,
+    focusFallback() {
+      if (model) editor.focus();
+      else element(project ? 'problems-button' : 'welcome-open').focus();
+    },
+  },
+);
 
 let proofCommentRequest;
 
@@ -982,6 +1088,7 @@ async function revealDefinition(lease, uri, range) {
 
 function sendCursor(force = false) {
   if (applyingWorkspaceEdit) return;
+  infoviewContextMenu.dismiss();
   const caret = selected ? editor.getPosition() : undefined;
   const locationLabel = element('cursor-position');
   locationLabel.hidden = !caret;
@@ -1198,6 +1305,7 @@ function updateProofGlyphs() {
 
 function fail(run, reason) {
   if (active !== run) return;
+  infoviewContextMenu.dismiss();
   run.broken = true;
   if (project?.id === run.projectId) project.leanFailure = reason;
   setLanguageCapabilities();
@@ -1243,6 +1351,7 @@ function stop() {
 
 async function stopRun(run) {
   try {
+    infoviewContextMenu.dismiss();
     displayConfiguration();
     setLanguageCapabilities();
     semantics.configure();
@@ -1425,6 +1534,7 @@ function renderTabs() {
 
 function selectTab(tab) {
   if (selected === tab) return;
+  infoviewContextMenu.dismiss();
   unicodeInput.detach();
   if (selected) selected.viewState = editor.saveViewState();
   selected = tab;
@@ -1896,6 +2006,7 @@ async function saveAll(tabs = documents.all()) {
 
 async function projectTransition(operation) {
   if (transition) return;
+  infoviewContextMenu.dismiss();
   transition = Symbol('project transition');
   transitionEpoch++;
   updateControls();
@@ -2191,8 +2302,10 @@ function infoviewEditFrames() {
 }
 
 editor.onDidChangeCursorPosition(() => sendCursor());
+editor.onDidChangeCursorSelection(() => infoviewContextMenu.dismiss());
 function changeDocument(tab, event) {
   if (applyingWorkspaceEdit) return;
+  infoviewContextMenu.dismiss();
   documents.edit(tab, tab.model.getValue());
   renderTabs();
   const run = active;
@@ -2275,6 +2388,7 @@ function changeDocument(tab, event) {
 
 function toggleBottomPanel(view) {
   if (!project || transition) return;
+  infoviewContextMenu.dismiss();
   bottomView = bottomView === view ? undefined : view;
   for (const [panel, control] of [
     ['problems', 'problems-button'],
@@ -2300,6 +2414,7 @@ function toggleLeanInfoView() {
 function setLeanInfoViewVisible(visible) {
   const pane = element('proof-pane');
   if (pane.hidden === !visible) return;
+  if (!visible) infoviewContextMenu.dismiss();
   const focused = pane.contains(document.activeElement);
   pane.hidden = !visible;
   if (pane.hidden && focused) {
@@ -2324,6 +2439,7 @@ function canUseInfoViewDisplay(kind) {
 
 function infoViewDisplay(kind) {
   if (!canUseInfoViewDisplay(kind)) return;
+  infoviewContextMenu.dismiss();
   if (
     kind === 'showGoal' ||
     kind === 'toggleAllMessages' ||
@@ -2424,6 +2540,7 @@ function toolsBusy() {
 async function withTools(operation, installs = false) {
   const owner = project;
   if (toolsBusy() || transition || !owner) return;
+  infoviewContextMenu.dismiss();
   toolOwner = owner;
   if (installs) installing = true;
   updateControls();
@@ -2649,6 +2766,7 @@ function renderLeanContext() {
 
 function editorAction(id) {
   if (!selected || transition) return;
+  infoviewContextMenu.dismiss();
   editor.focus();
   return editor.getAction(id)?.run();
 }
@@ -2693,7 +2811,8 @@ const commands = {
 
 void Promise.all([
   listen('file-command', ({ payload }) => {
-    if (Object.hasOwn(commands, payload)) void runAction(commands[payload]);
+    if (menuReady && Object.hasOwn(commands, payload))
+      void runAction(commands[payload]);
   }),
   editorSettings.load(),
 ])
