@@ -20,7 +20,15 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultUnicodePreferences } from '../../src/unicode-preferences.mjs';
+import {
+  createIndexedNavigationFixture,
+  verifyIndexedNavigation,
+  verifyModuleNavigation,
+} from './indexed-navigation.mjs';
 import { verifyDetachedInfoview } from './infoview-window.mjs';
+import { jumpSource, verifySourceJumps } from './navigation.mjs';
+import { verifyProjectNavigation } from './project-navigation.mjs';
+import { symbolSource, verifySymbolNavigation } from './symbol-navigation.mjs';
 
 const binary = fileURLToPath(
   new URL('../../src-tauri/target/debug/iron-lean', import.meta.url),
@@ -31,6 +39,11 @@ const sandbox = await mkdtemp(join(tmpdir(), 'iron-lean-proof-'));
 const mathlib = process.env.IRON_LEAN_MATHLIB_FIXTURE;
 const workspaceEditsOnly = process.argv.includes('--workspace-edits');
 const renameOnly = process.argv.includes('--rename');
+const sourceJumpsOnly = process.argv.includes('--source-jumps');
+const indexedNavigationOnly = process.argv.includes('--indexed-navigation');
+const moduleNavigationOnly = process.argv.includes('--module-navigation');
+const symbolNavigationOnly = process.argv.includes('--symbol-navigation');
+const projectNavigationOnly = process.argv.includes('--project-navigation');
 const liveAnnotations = process.argv.includes('--annotations-live');
 const annotationsOnly =
   liveAnnotations || process.argv.includes('--annotations');
@@ -79,9 +92,18 @@ const diagnosticDecorationsOnly = process.argv.includes(
 );
 const markdownSource =
   '# Guide\n\n```lean\ntheorem fenceDemo : True := by\n  trivial\n```\n';
-if (mathlib && (workspaceEditsOnly || renameOnly))
+if (
+  mathlib &&
+  (workspaceEditsOnly ||
+    renameOnly ||
+    sourceJumpsOnly ||
+    indexedNavigationOnly ||
+    moduleNavigationOnly ||
+    symbolNavigationOnly ||
+    projectNavigationOnly)
+)
   throw new Error(
-    'Workspace edit and rename tests require the disposable proof fixture.',
+    'Workspace edit, rename, and navigation tests require the disposable proof fixture.',
   );
 const organizeSource = '#check fixtureBlueNumber\n#check fixtureRedNumber\n';
 const dependencyFailure = process.argv.includes('--dependency-failure');
@@ -95,6 +117,28 @@ if (!mathlib) {
   await mkdir(project);
   for (const file of ['lean-toolchain', 'lakefile.toml', 'Proof.lean']) {
     await copyFile(join(fixture, file), join(project, file));
+  }
+  if (sourceJumpsOnly) {
+    await writeFile(join(project, 'Proof.lean'), jumpSource);
+    await writeFile(
+      join(project, 'JumpTarget.lean'),
+      '-- 😀\n\ndef second := 2\n',
+    );
+    await writeFile(join(project, 'Other.lean'), 'def other := 3\n');
+    await writeFile(join(project, 'Guide.md'), markdownSource);
+  }
+  if (indexedNavigationOnly || moduleNavigationOnly || symbolNavigationOnly)
+    await createIndexedNavigationFixture(project, moduleNavigationOnly);
+  if (symbolNavigationOnly)
+    await writeFile(join(project, 'Proof.lean'), symbolSource);
+  if (projectNavigationOnly) {
+    await writeFile(
+      join(project, 'Proof.lean'),
+      '-- 😀 Needle\nexample : True := trivial\n',
+    );
+    await writeFile(join(project, 'Guide.md'), '# Guide\n');
+    await writeFile(join(project, 'SearchNotes.md'), '# Needle notes\n');
+    await writeFile(join(project, 'Stale.lean'), 'def movedFile := 1\n');
   }
   if (infoviewPinsOnly) {
     await writeFile(
@@ -254,6 +298,13 @@ const override = approvedInstall
   ? 'leanprover/lean4:v4.36.0'
   : 'leanprover/lean4:v4.35.0';
 const localElan = process.env.ELAN_HOME || join(homedir(), '.elan');
+if (indexedNavigationOnly || moduleNavigationOnly || symbolNavigationOnly) {
+  execFileSync(
+    join(localElan, 'toolchains', 'leanprover--lean4---v4.36.0', 'bin', 'lake'),
+    ['build'],
+    { cwd: project, timeout: 15_000 },
+  );
+}
 if (
   workspaceEditsOnly ||
   renameOnly ||
@@ -440,6 +491,7 @@ await new Promise((resolve) => listener.close(resolve));
 const app = spawn(binary, {
   env: {
     ...process.env,
+    ...(moduleNavigationOnly ? { LC_ALL: 'en_US.ISO8859-1' } : {}),
     TAURI_WEBDRIVER_PORT: String(port),
     IRON_LEAN_DELAY_STARTUP_LOG: '1',
     IRON_LEAN_PREFS_HOME: prefsHome,
@@ -1070,7 +1122,51 @@ try {
     for (const character of value)
       await js('window.ironLeanTest.type(arguments[0]);', character);
   };
-  if (process.argv.includes('--detached-infoview')) {
+  if (sourceJumpsOnly) {
+    await verifySourceJumps({
+      js,
+      start,
+      dispatch,
+      menu,
+      clickFile,
+      eventually,
+      appPid: app.pid,
+      wd: (path, data) => webdriver(`/session/${session}${path}`, data),
+    });
+  } else if (indexedNavigationOnly) {
+    await verifyIndexedNavigation({
+      js,
+      start,
+      dispatch,
+      menu,
+      eventually,
+      clickFile,
+      capture,
+      appPid: app.pid,
+    });
+  } else if (moduleNavigationOnly) {
+    await verifyModuleNavigation({
+      js,
+      start,
+      dispatch,
+      menu,
+      eventually,
+      clickFile,
+    });
+  } else if (symbolNavigationOnly) {
+    await verifySymbolNavigation({ js, start, dispatch, menu, eventually });
+  } else if (projectNavigationOnly) {
+    await verifyProjectNavigation({
+      js,
+      dispatch,
+      menu,
+      eventually,
+      project,
+      clickFile,
+      prefsFile,
+      appPid: app.pid,
+    });
+  } else if (process.argv.includes('--detached-infoview')) {
     await verifyDetachedInfoview({
       js,
       start,

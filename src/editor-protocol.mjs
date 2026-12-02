@@ -59,13 +59,19 @@ export function editorRange(range) {
 
 export function editorRangeInModel(range, model) {
   const editor = editorRange(range);
-  if (!editor || editor.endLineNumber > model.getLineCount()) return undefined;
-  for (const { line, character } of [range.start, range.end]) {
-    const text = model.getLineContent(line + 1);
-    if (character > text.length || splitsSurrogate(text, character))
-      return undefined;
-  }
-  return editor;
+  return editor && editorRangeFits(editor, model) ? editor : undefined;
+}
+
+export function editorRangeFits(range, model) {
+  if (range.endLineNumber > model.getLineCount()) return false;
+  const first = model.getLineContent(range.startLineNumber);
+  const last = model.getLineContent(range.endLineNumber);
+  return (
+    range.startColumn <= first.length + 1 &&
+    range.endColumn <= last.length + 1 &&
+    !splitsSurrogate(first, range.startColumn - 1) &&
+    !splitsSurrogate(last, range.endColumn - 1)
+  );
 }
 
 export function leanContentChanges(sync, text, event, previousEol) {
@@ -160,26 +166,27 @@ export function completionList(response, fallback, kinds, snippetRule) {
   };
 }
 
+export function localLeanPath(uri) {
+  if (typeof uri !== 'string' || /[?#]/.test(uri)) return undefined;
+  try {
+    const parsed = new URL(uri);
+    const path = decodeURIComponent(parsed.pathname);
+    if (
+      parsed.protocol === 'file:' &&
+      !parsed.hostname &&
+      path.endsWith('.lean')
+    )
+      return path;
+  } catch {
+    return undefined;
+  }
+}
+
 export function definitionTargets(response) {
   const items = Array.isArray(response) ? response : response ? [response] : [];
   return items.flatMap((item) => {
     const uri = item?.targetUri ?? item?.uri;
-    let parsed;
-    let path;
-    try {
-      parsed = new URL(uri);
-      path = decodeURIComponent(parsed.pathname);
-    } catch {
-      return [];
-    }
-    if (
-      parsed.protocol !== 'file:' ||
-      parsed.hostname ||
-      parsed.search ||
-      parsed.hash ||
-      !path.endsWith('.lean')
-    )
-      return [];
+    if (!localLeanPath(uri)) return [];
     const range = editorRange(item.targetRange ?? item.range);
     const selectionRange = editorRange(item.targetSelectionRange ?? item.range);
     if (!range || !selectionRange) return [];

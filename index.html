@@ -12,11 +12,19 @@
     </div>
     <main>
       <aside id="explorer" aria-label="Explorer">
-        <h2 id="project">Explorer</h2>
+        <div id="project-header">
+          <h2 id="project">Explorer</h2>
+          <button type="button" id="explorer-actions-button" aria-label="Explorer Actions" title="Explorer Actions" disabled>…</button>
+        </div>
         <nav id="files" aria-label="Project files"></nav>
+        <details id="outline" hidden>
+          <summary>Outline</summary>
+          <div id="outline-symbols" aria-label="Document symbols"></div>
+        </details>
       </aside>
       <section id="editing">
         <div id="tabs" aria-label="Open files"></div>
+        <nav id="breadcrumbs" aria-label="Symbol breadcrumbs" hidden></nav>
         <div id="editor-area">
           <div id="editor" aria-label="Source editor"></div>
           <div id="welcome"><button id="welcome-open" disabled>Open Project…</button></div>
@@ -57,7 +65,8 @@
     <dialog id="unicode-settings" aria-labelledby="unicode-settings-heading">
       <form method="dialog">
         <h2 id="unicode-settings-heading">Lean Settings</h2>
-        <div class="settings-fields">
+        <div><button type="button" id="show-shortcuts" aria-controls="shortcut-settings" aria-expanded="false">Keyboard Shortcuts…</button></div>
+        <div class="settings-fields" id="lean-settings-fields">
           <h3>Unicode Input</h3>
           <label><input id="unicode-enabled" type="checkbox"> Enable Lean abbreviations</label>
           <label>Leader character <input id="unicode-leader" type="text" spellcheck="false"></label>
@@ -128,6 +137,21 @@
           <label>Extra server arguments (one per line) <textarea id="server-args" rows="3" spellcheck="false" placeholder="One argument per line (e.g. -DwarningAsError=true)"></textarea></label>
           <label>Additional PATH directories (one per line) <textarea id="server-env-path" rows="3" spellcheck="false" placeholder="One directory per line"></textarea></label>
         </div>
+        <div class="settings-fields" id="shortcut-settings" hidden>
+          <h3>Keyboard Shortcuts</h3>
+          <label>Command <select id="shortcut-command"></select></label>
+          <p>Default: <strong id="shortcut-default"></strong></p>
+          <label>Custom binding <input id="shortcut-keys" type="text" readonly></label>
+          <label>Binding type
+            <select id="shortcut-length"><option value="1">Shortcut (one key)</option><option value="2">Chord (two keys)</option></select>
+          </label>
+          <div class="settings-actions">
+            <button type="button" id="record-shortcut">Record</button>
+            <button type="button" id="clear-shortcut">Clear</button>
+            <button type="button" id="reset-shortcuts">Reset Custom Bindings</button>
+          </div>
+          <p id="shortcut-message" role="status"></p>
+        </div>
         <p id="unicode-settings-error" role="alert" hidden></p>
         <div class="settings-actions">
           <button value="apply">Apply</button>
@@ -148,6 +172,53 @@
           <button value="alternate">Insert</button>
           <button value="cancel">Cancel</button>
         </div>
+      </form>
+    </dialog>
+    <dialog id="workbench-picker" aria-labelledby="workbench-picker-title">
+      <form method="dialog">
+        <h2 id="workbench-picker-title"></h2>
+        <input type="search" aria-label="Filter results" spellcheck="false" autofocus>
+        <select id="workbench-picker-results" size="9" aria-label="Results"></select>
+        <p role="status"></p>
+        <div class="settings-actions">
+          <button type="button" value="select" disabled>Open</button>
+          <button value="cancel">Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="explorer-actions" aria-labelledby="explorer-actions-title">
+      <form method="dialog">
+        <h2 id="explorer-actions-title">Explorer Actions</h2>
+        <p id="explorer-actions-path"></p>
+        <div class="explorer-action-list">
+          <button value="createFile">New File…</button>
+          <button value="createFolder">New Folder…</button>
+          <button value="move">Rename or Move…</button>
+          <button value="trash">Move to Trash…</button>
+          <button value="mark">Select for Compare</button>
+          <button value="compare">Compare with Selected…</button>
+        </div>
+        <div class="settings-actions"><button value="cancel" autofocus>Cancel</button></div>
+      </form>
+    </dialog>
+    <dialog id="file-operation" aria-labelledby="file-operation-title">
+      <form method="dialog">
+        <h2 id="file-operation-title"></h2>
+        <p id="file-operation-source"></p>
+        <label id="file-operation-field">Project-relative path <input id="file-operation-path" type="text" spellcheck="false" maxlength="1024" required></label>
+        <div class="settings-actions">
+          <button value="apply">Apply</button>
+          <button value="cancel" formnovalidate autofocus>Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="file-comparison" aria-labelledby="file-comparison-title">
+      <form method="dialog">
+        <h2 id="file-comparison-title">Compare Files</h2>
+        <div id="comparison-paths" hidden></div>
+        <p id="comparison-message" role="status">Reading files…</p>
+        <div id="comparison-editor" hidden></div>
+        <div class="settings-actions"><button value="cancel" autofocus>Close</button></div>
       </form>
     </dialog>
     <dialog id="workspace-edit-preview" aria-labelledby="workspace-edit-heading">
@@ -171,9 +242,39 @@
         <ul id="problem-rows"></ul>
       </section>
       <section id="lean-output" aria-label="Lean output" hidden><pre id="output"></pre></section>
+      <section id="project-search" aria-labelledby="project-search-heading" hidden>
+        <div class="navigation-toolbar">
+          <h2 id="project-search-heading">Find in Files</h2>
+          <button type="button" id="close-project-search" aria-label="Close Find in Files">Close</button>
+        </div>
+        <div class="project-search-controls">
+          <input type="search" id="project-search-query" aria-label="Find in project" placeholder="Find in project" maxlength="512">
+          <label><input type="checkbox" id="project-search-case" checked> Match Case</label>
+          <input type="text" id="project-search-include" aria-label="Include path patterns" placeholder="Include (e.g. **/*.lean)" maxlength="256">
+          <input type="text" id="project-search-exclude" aria-label="Exclude path patterns" placeholder="Exclude path patterns" maxlength="256">
+          <input type="text" id="project-replacement" aria-label="Replacement text" placeholder="Replacement text" maxlength="4096">
+          <button type="button" id="project-replace-button" disabled>Replace Reviewed Matches…</button>
+        </div>
+        <p id="project-search-status" role="status">Enter text to search.</p>
+        <ul id="project-search-results"></ul>
+      </section>
+      <section id="navigation-results" aria-labelledby="navigation-heading" hidden>
+        <div class="navigation-toolbar">
+          <h2 id="navigation-heading" tabindex="-1">Navigation Results</h2>
+          <div id="navigation-directions" role="group" aria-label="Hierarchy direction" hidden></div>
+          <button type="button" id="refresh-navigation" hidden>Refresh</button>
+          <button type="button" id="close-navigation" aria-label="Close navigation results">Close</button>
+        </div>
+        <div class="navigation-body">
+          <p id="navigation-message" role="status" hidden></p>
+          <p id="navigation-limit" role="status" hidden>Some results were omitted at the 500-result limit.</p>
+          <ul id="navigation-rows"></ul>
+        </div>
+      </section>
     </div>
     <footer id="status-bar" aria-label="Workbench status">
       <span id="status" role="status">Choose File → Open Project… to open a Lake project.</span>
+      <span id="pending-shortcut" role="status" hidden></span>
       <span id="cursor-position" hidden></span>
       <div id="operation-notification" role="group" aria-label="Operation error" hidden>
         <span class="codicon codicon-error notification-icon" aria-hidden="true"></span>

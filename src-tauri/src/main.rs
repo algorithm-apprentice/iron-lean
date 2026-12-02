@@ -1,4 +1,5 @@
 mod infoview_window;
+mod module_name;
 
 use infoview_window::{
     close_focused_infoview, close_infoview_window, destroy_infoview, focus_infoview_window,
@@ -12,7 +13,10 @@ use iron_lean::{
     probe_lean_short_version,
     startup_log::read_startup_log,
     validate_server_options,
-    workspace::{Configuration, ReadOnlyRoot, Snapshot, Workspace, CONFIGURATION_FILES},
+    workspace::{
+        Configuration, FileChange, FileOutcome, ReadOnlyRoot, Snapshot, Workspace,
+        CONFIGURATION_FILES,
+    },
     LeanInput, ServerLifecycle, Toolchain,
 };
 use lsp_server::Message;
@@ -37,6 +41,7 @@ use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     AppHandle, Emitter, EventTarget, Manager, State, Url, WebviewWindow,
 };
+use tokio::io::AsyncWriteExt;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -47,6 +52,7 @@ struct Project {
     path: PathBuf,
     root_uri: String,
     files: Vec<String>,
+    folders: Vec<String>,
 }
 
 fn preferences_store(app: &AppHandle) -> Result<Preferences> {
@@ -132,6 +138,7 @@ async fn prepare_workspace(
         let path = root.to_path_buf();
         workspace.declared().map_err(|error| error.to_string())?;
         let files = workspace.files().map_err(|error| error.to_string())?;
+        let folders = workspace.folders().map_err(|error| error.to_string())?;
         let mut state = workspaces.lock().map_err(|error| error.to_string())?;
         state.next_id += 1;
         let id = state.next_id;
@@ -141,6 +148,7 @@ async fn prepare_workspace(
             path,
             root_uri: root_uri.into(),
             files,
+            folders,
         }))
     })
     .await
@@ -169,6 +177,39 @@ fn commit_workspace(
         .map_err(|error| error.to_string())?;
     state.active = state.candidate.take();
     Ok(())
+}
+
+#[derive(Serialize)]
+struct FileMutation {
+    outcome: FileOutcome,
+    files: Vec<String>,
+    folders: Vec<String>,
+}
+
+#[tauri::command]
+async fn change_workspace_file(
+    window: WebviewWindow,
+    id: u32,
+    change: FileChange,
+    reserved_paths: Vec<String>,
+    workspaces: State<'_, Workspaces>,
+) -> Result<FileMutation> {
+    require_main_window(window.label())?;
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = workspaces.lock().map_err(|error| error.to_string())?;
+        let workspace = state.active(id)?;
+        let outcome = workspace
+            .apply_file_change(change, &reserved_paths)
+            .map_err(|error| error.to_string())?;
+        Ok(FileMutation {
+            outcome,
+            files: workspace.files().map_err(|error| error.to_string())?,
+            folders: workspace.folders().map_err(|error| error.to_string())?,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -700,6 +741,57 @@ async fn read_definition_file(
 }
 
 #[tauri::command]
+async fn copy_module_name(
+    window: WebviewWindow,
+    id: u32,
+    session: u32,
+    name: String,
+    slot: State<'_, ServerSlot>,
+    workspaces: State<'_, Workspaces>,
+) -> Result<()> {
+    require_main_window(window.label())?;
+    if !module_name::valid_lean_module_name(&name) {
+        return Err("Lean did not return a module name.".into());
+    }
+    let mut child = {
+        let running = slot.0.lock().map_err(|error| error.to_string())?;
+        running
+            .running(session)
+            .filter(|server| server.project_id == id)
+            .ok_or("The Lean session is no longer active for this project.")?;
+        let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+        state
+            .active(id)?
+            .verify_root()
+            .map_err(|error| error.to_string())?;
+        tokio::process::Command::new("/usr/bin/pbcopy")
+            .env("LC_ALL", "en_US.UTF-8")
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| error.to_string())?
+    };
+    let copied = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or("Clipboard input is unavailable.")?;
+        input
+            .write_all(name.as_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+        drop(input);
+        child.wait().await.map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "Copy Module Name timed out.")??;
+    if !copied.success() {
+        return Err("Could not copy the Lean module name.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn send_lean(
     window: WebviewWindow,
     session: u32,
@@ -786,7 +878,37 @@ struct FileMenu(Mutex<Option<FileItems>>);
 struct FileItems {
     commands: BTreeMap<&'static str, MenuItem<tauri::Wry>>,
     checks: BTreeMap<&'static str, CheckMenuItem<tauri::Wry>>,
+    descriptions: BTreeMap<&'static str, CommandDescription>,
     revision: u32,
+}
+
+#[derive(Clone, Serialize)]
+struct CommandDescription {
+    title: &'static str,
+    shortcut: Option<&'static str>,
+}
+
+#[tauri::command]
+fn workbench_commands(
+    window: WebviewWindow,
+    menu: State<FileMenu>,
+) -> Result<BTreeMap<&'static str, CommandDescription>> {
+    require_main_window(window.label())?;
+    let menu = menu.0.lock().map_err(|error| error.to_string())?;
+    let items = menu.as_ref().ok_or("The workbench menu is unavailable.")?;
+    Ok(items.descriptions.clone())
+}
+
+#[tauri::command]
+fn request_workbench_close(window: WebviewWindow, app: AppHandle, action: String) -> Result<()> {
+    require_main_window(window.label())?;
+    if !matches!(
+        action.as_str(),
+        "file-close-editor" | "file-close-window" | "quit-iron-lean"
+    ) {
+        return Err("The requested close action is unavailable.".into());
+    }
+    dispatch_file_menu(&app, &action).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -829,11 +951,23 @@ fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
         | "edit-find"
         | "edit-find-next"
         | "edit-find-previous"
+        | "edit-find-files"
         | "view-lean-output"
         | "view-problems"
         | "view-lean-infoview"
         | "view-detach-infoview"
+        | "view-command-palette"
         | "go-definition"
+        | "go-declaration"
+        | "go-type-definition"
+        | "go-references"
+        | "go-call-hierarchy"
+        | "go-module-imports"
+        | "go-importing-modules"
+        | "go-copy-module-name"
+        | "go-document-symbol"
+        | "go-workspace-symbol"
+        | "go-file"
         | "lean-start"
         | "lean-restart"
         | "lean-stop"
@@ -909,15 +1043,23 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             .ok_or_else(|| tauri::Error::AssetNotFound(format!("macOS {name} menu")))
     };
     let mut commands = BTreeMap::new();
+    let mut descriptions = BTreeMap::new();
     let mut append = |submenu: &Submenu<tauri::Wry>,
                       id: &'static str,
-                      label: &str,
-                      shortcut: Option<&str>,
+                      label: &'static str,
+                      shortcut: Option<&'static str>,
                       enabled|
      -> tauri::Result<()> {
         let item = MenuItem::with_id(app, id, label, enabled, shortcut)?;
         submenu.append(&item)?;
         commands.insert(id, item);
+        descriptions.insert(
+            id,
+            CommandDescription {
+                title: label,
+                shortcut,
+            },
+        );
         Ok(())
     };
     // Tauri's default macOS app submenu ends with the native Quit item.
@@ -964,6 +1106,13 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let edit = submenu("Edit")?;
     edit.append(&PredefinedMenuItem::separator(app)?)?;
     append(edit, "edit-find", "Find…", Some("Cmd+F"), false)?;
+    append(
+        edit,
+        "edit-find-files",
+        "Find in Files…",
+        Some("Shift+Cmd+F"),
+        false,
+    )?;
     append(edit, "edit-find-next", "Find Next", Some("Cmd+G"), false)?;
     append(
         edit,
@@ -1010,8 +1159,58 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     view.insert(&problems, 2)?;
     view.insert(&output, 3)?;
     view.insert(&PredefinedMenuItem::separator(app)?, 4)?;
+    append(
+        view,
+        "view-command-palette",
+        "Command Palette…",
+        Some("Shift+Cmd+P"),
+        false,
+    )?;
     let go = Submenu::new(app, "Go", true)?;
+    append(&go, "go-file", "Go to File…", Some("Cmd+P"), false)?;
+    go.append(&PredefinedMenuItem::separator(app)?)?;
     append(&go, "go-definition", "Go to Definition", Some("F12"), false)?;
+    append(&go, "go-declaration", "Go to Declaration", None, false)?;
+    append(
+        &go,
+        "go-type-definition",
+        "Go to Type Definition",
+        None,
+        false,
+    )?;
+    append(
+        &go,
+        "go-references",
+        "Find All References",
+        Some("Shift+F12"),
+        false,
+    )?;
+    append(&go, "go-call-hierarchy", "Show Call Hierarchy", None, false)?;
+    go.append(&PredefinedMenuItem::separator(app)?)?;
+    append(&go, "go-module-imports", "Show Module Imports", None, false)?;
+    append(
+        &go,
+        "go-importing-modules",
+        "Show Importing Modules",
+        None,
+        false,
+    )?;
+    append(&go, "go-copy-module-name", "Copy Module Name", None, false)?;
+    go.append(&PredefinedMenuItem::separator(app)?)?;
+    append(
+        &go,
+        "go-document-symbol",
+        "Go to Symbol in File…",
+        None,
+        false,
+    )?;
+    append(
+        &go,
+        "go-workspace-symbol",
+        "Go to Workspace Symbol…",
+        None,
+        false,
+    )?;
     let lean = Submenu::new(app, "Lean", true)?;
     append(&lean, "lean-start", "Start Lean", None, false)?;
     append(&lean, "lean-restart", "Restart Lean", None, false)?;
@@ -1104,8 +1303,18 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         menu.remove(help)?;
     }
     commands.insert("app-settings", settings);
+    for (id, title, shortcut) in [
+        ("app-settings", "Settings…", Some("Cmd+,")),
+        ("view-lean-output", "Lean Output", Some("Shift+Cmd+U")),
+        ("view-problems", "Problems", Some("Shift+Cmd+M")),
+        ("view-lean-infoview", "Lean InfoView", None),
+        ("view-detach-infoview", "Detach InfoView", None),
+    ] {
+        descriptions.insert(id, CommandDescription { title, shortcut });
+    }
     *app.state::<FileMenu>().0.lock().unwrap() = Some(FileItems {
         commands,
+        descriptions,
         checks: BTreeMap::from([
             ("view-lean-output", output),
             ("view-problems", problems),
@@ -1144,15 +1353,19 @@ fn main() {
             load_preferences,
             save_preferences,
             commit_workspace,
+            change_workspace_file,
             read_workspace_file,
             save_workspace_file,
             read_definition_file,
+            copy_module_name,
             inspect_configuration,
             install_toolchain,
             start_lean,
             send_lean,
             stop_lean,
             request_quit,
+            request_workbench_close,
+            workbench_commands,
             set_file_menu,
             open_infoview_window,
             close_infoview_window,

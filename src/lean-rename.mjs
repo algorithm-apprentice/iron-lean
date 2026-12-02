@@ -2,8 +2,8 @@ import { IBulkEditService } from 'monaco-editor/editor/browser/services/bulkEdit
 import * as monaco from 'monaco-editor/editor/editor.api.js';
 import 'monaco-editor/editor/contrib/rename/browser/rename.js';
 import { StandaloneServices } from 'monaco-editor/editor/standalone/browser/standaloneServices.js';
-import { awaitWithCancellation } from './connection.mjs';
 import { editorRangeInModel } from './editor-protocol.mjs';
+import { waitForLeanIndex } from './lean-index.mjs';
 import { toLspPosition } from './proof-state.mjs';
 
 const stale = 'The Lean source changed. Start Rename Symbol again.';
@@ -24,34 +24,6 @@ function cancellationScope(token, timeout) {
       abort();
     },
   };
-}
-
-async function waitForIndex(lease, request, signal) {
-  await awaitWithCancellation(
-    Promise.all(lease.indexDocuments.map(({ pending }) => pending)),
-    signal,
-  );
-  if (!lease.current() || !lease.synchronized()) throw new Error(stale);
-  await Promise.all(
-    lease.indexDocuments.map(async ({ uri, version }) => {
-      for (;;) {
-        signal.throwIfAborted();
-        if (!lease.current()) throw new Error(stale);
-        const attempt = AbortSignal.timeout(1_000);
-        try {
-          await request(
-            lease,
-            '$/lean/waitForILeans',
-            { uri, version },
-            AbortSignal.any([signal, attempt]),
-          );
-          return;
-        } catch (error) {
-          if (error !== attempt.reason || signal.aborted) throw error;
-        }
-      }
-    }),
-  );
 }
 
 export function verifyClosedRename(
@@ -114,7 +86,7 @@ export function bindLeanRename(editor, host) {
         const scope = cancellationScope(token, 12_000);
         try {
           try {
-            await waitForIndex(lease, host.request, scope.signal);
+            await waitForLeanIndex(lease, host.request, scope.signal, stale);
           } catch (error) {
             if (!current() || token.isCancellationRequested) return declined();
             throw new Error(

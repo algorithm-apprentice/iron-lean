@@ -31,6 +31,7 @@ import {
   hoverContents,
 } from './editor-protocol.mjs';
 import { bindLeanRename } from './lean-rename.mjs';
+import { documentSymbols } from './lean-symbols.mjs';
 import { toLspPosition } from './proof-state.mjs';
 import { diagnosticsInRange } from './workspace-edit.mjs';
 
@@ -63,10 +64,12 @@ export function hasCodeActionProvider(model) {
 export function bindLanguageSupport(editor, host) {
   let providers = [];
   let navigation;
+  let navigationSequence = 0;
   let refreshHints;
   let foldingCompleted;
   let highlighting = false;
   let folding = false;
+  let symbols = false;
   const configureRename = bindLeanRename(editor, host);
   const inlayController = InlayHintsController.get(editor);
   // Monaco's fast-restore cache keys only by URI and model version.
@@ -123,6 +126,20 @@ export function bindLanguageSupport(editor, host) {
     }
   }
 
+  async function loadDocumentSymbols(model, token) {
+    const lease = host.captureForDocument(model);
+    const reply = await ask(lease, 'textDocument/documentSymbol', {}, token, {
+      onTimeout() {},
+    });
+    if (
+      reply === undefined ||
+      !lease?.current() ||
+      token.isCancellationRequested
+    )
+      return undefined;
+    return documentSymbols(reply, model);
+  }
+
   const applyAction = 'ironLean.applyCodeAction';
   monaco.editor.registerCommand(applyAction, (_services, lease, action) =>
     host.run(async () => {
@@ -153,11 +170,72 @@ export function bindLanguageSupport(editor, host) {
     }),
   );
 
+  function retireNavigation() {
+    const previous = navigation;
+    navigation = undefined;
+    // Monaco 0.57's stock actions use mutable tokens. An obsolete empty
+    // reply with a live token would show a message and reveal its old caret.
+    previous?.token?.cancel?.();
+  }
+
+  function beginNavigation(token, exact) {
+    retireNavigation();
+    const attempt = { id: ++navigationSequence, targets: [], token, exact };
+    navigation = attempt;
+    return attempt;
+  }
+
+  function locationProvider(kind, exact = false) {
+    return async (model, position, token) => {
+      const source = host.captureNavigation(model);
+      if (!source || (exact && !editor.getPosition()?.equals(position)))
+        return [];
+      const attempt = beginNavigation(token, exact);
+      const lease = {
+        ...source,
+        current: () =>
+          navigation === attempt &&
+          !token.isCancellationRequested &&
+          source.current(),
+      };
+      attempt.lease = lease;
+      const reply = await ask(
+        lease,
+        `textDocument/${kind}`,
+        { position: toLspPosition(position) },
+        token,
+      );
+      if (!lease.current()) {
+        token.cancel?.();
+        return [];
+      }
+      const targets = definitionTargets(reply);
+      // One result takes Monaco's direct-open path without arming F12 cycling.
+      if (exact) targets.splice(1);
+      attempt.targets = targets.map((target) => ({
+        ...target,
+        resource: exact
+          ? monaco.Uri.from({
+              scheme: 'iron-lean-jump',
+              path: `/${attempt.id}`,
+            })
+          : monaco.Uri.parse(target.uri),
+      }));
+      return attempt.targets.map(
+        ({ resource: uri, range, selectionRange, originSelectionRange }) => ({
+          uri,
+          range,
+          targetSelectionRange: selectionRange,
+          originSelectionRange,
+        }),
+      );
+    };
+  }
+
   monaco.editor.registerEditorOpener({
     async openCodeEditor(source, resource, selection) {
-      if (source !== editor || !navigation?.lease.current()) return false;
-      const attempt = navigation;
-      const { lease, targets } = attempt;
+      if (source !== editor || !navigation?.lease?.current()) return false;
+      const { lease, targets, exact } = navigation;
       const start =
         selection &&
         ('startLineNumber' in selection
@@ -166,16 +244,13 @@ export function bindLanguageSupport(editor, host) {
       const target = targets.find(
         ({ resource: candidate, selectionRange }) =>
           candidate.toString() === resource.toString() &&
-          (!start ||
-            (selectionRange.startLineNumber === start[0] &&
-              selectionRange.startColumn === start[1])),
+          (start
+            ? selectionRange.startLineNumber === start[0] &&
+              selectionRange.startColumn === start[1]
+            : !exact),
       );
       if (!target) return false;
-      return host.reveal(
-        { ...lease, current: () => navigation === attempt && lease.current() },
-        target.uri,
-        target.selectionRange,
-      );
+      return host.reveal(lease, target.uri, target.selectionRange, { exact });
     },
   });
 
@@ -193,6 +268,9 @@ export function bindLanguageSupport(editor, host) {
 
   function setCapabilities(capabilities = {}) {
     const retiringFolding = folding && !capabilities.foldingRangeProvider;
+    const refreshOutline =
+      symbols || Boolean(capabilities.documentSymbolProvider);
+    symbols = Boolean(capabilities.documentSymbolProvider);
     folding = Boolean(capabilities.foldingRangeProvider);
     const highlighter =
       WordHighlighterContribution.get(editor)?.wordHighlighter;
@@ -200,7 +278,7 @@ export function bindLanguageSupport(editor, host) {
       highlighter?.stop();
     for (const provider of providers) provider.dispose();
     providers = [];
-    navigation = undefined;
+    retireNavigation();
     refreshHints = undefined;
     foldingCompleted = undefined;
     if (retiringFolding) refreshStickyScroll();
@@ -483,41 +561,40 @@ export function bindLanguageSupport(editor, host) {
     if (capabilities.definitionProvider) {
       providers.push(
         monaco.languages.registerDefinitionProvider('lean4', {
-          async provideDefinition(model, position, token) {
-            const lease = host.capture(model);
-            const attempt = { lease, targets: [] };
-            navigation = attempt;
-            const reply = await ask(
-              lease,
-              'textDocument/definition',
-              { position: toLspPosition(position) },
-              token,
-            );
-            if (navigation !== attempt || !lease?.current()) return [];
-            attempt.targets = definitionTargets(reply).map((target) => ({
-              ...target,
-              resource: monaco.Uri.parse(target.uri),
-            }));
-            return attempt.targets.map(
-              ({
-                resource: uri,
-                range,
-                selectionRange,
-                originSelectionRange,
-              }) => ({
-                uri,
-                range,
-                targetSelectionRange: selectionRange,
-                originSelectionRange,
-              }),
-            );
-          },
+          provideDefinition: locationProvider('definition'),
         }),
       );
     }
+    if (capabilities.declarationProvider) {
+      providers.push(
+        monaco.languages.registerDeclarationProvider('lean4', {
+          provideDeclaration: locationProvider('declaration', true),
+        }),
+      );
+    }
+    if (capabilities.typeDefinitionProvider) {
+      providers.push(
+        monaco.languages.registerTypeDefinitionProvider('lean4', {
+          provideTypeDefinition: locationProvider('typeDefinition', true),
+        }),
+      );
+    }
+    if (symbols) {
+      providers.push(
+        monaco.languages.registerDocumentSymbolProvider('lean4', {
+          provideDocumentSymbols: loadDocumentSymbols,
+        }),
+      );
+    }
+    if (refreshOutline) refreshStickyScroll();
   }
   return {
     setCapabilities,
+    loadDocumentSymbols,
+    reserveNavigation() {
+      const intent = beginNavigation();
+      return () => navigation === intent;
+    },
     refreshStickyScroll,
     refreshInlayHints: () => refreshHints?.(),
     resetFileAnnotations() {

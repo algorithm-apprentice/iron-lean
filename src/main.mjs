@@ -6,9 +6,12 @@ import {
 } from '@leanprover/infoview';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { createTextBuffer } from 'monaco-editor/editor/common/model/textModel.js';
 import { FindController } from 'monaco-editor/editor/contrib/find/browser/findController.js';
 import * as monaco from 'monaco-editor/editor/editor.api.js';
 import EditorWorker from 'monaco-editor/editor/editor.worker.js?worker';
+import { ICommandService } from 'monaco-editor/platform/commands/common/commands.js';
+import { IContextKeyService } from 'monaco-editor/platform/contextkey/common/contextkey.js';
 import { UndoRedoGroup } from 'monaco-editor/platform/undoRedo/common/undoRedo.js';
 import { flushSync } from 'react-dom';
 import '../node_modules/@leanprover/infoview/dist/index.css';
@@ -19,6 +22,7 @@ import {
   leanConnection,
   request,
 } from './connection.mjs';
+import { bindDocumentOutline, outlinePicks } from './document-outline.mjs';
 import { Documents } from './documents.mjs';
 import {
   composeConfigurationNotice,
@@ -31,10 +35,15 @@ import {
 } from './editor-preferences.mjs';
 import {
   editorRange,
+  editorRangeFits,
   editorRangeInModel,
   hoverContents,
   leanContentChanges,
 } from './editor-protocol.mjs';
+import {
+  comparisonDiffFactory,
+  showFileComparison,
+} from './file-comparison.mjs';
 import {
   clearPanelDocument,
   createEditorApi,
@@ -49,6 +58,10 @@ import {
   suspendInfoview,
 } from './infoview-host.mjs';
 import {
+  bindShortcutMatcher,
+  bindShortcutSettings,
+} from './keyboard-shortcuts.mjs';
+import {
   bindLanguageSupport,
   hasCodeActionProvider,
   leanCodeActionCapabilities,
@@ -62,17 +75,29 @@ import {
   proofGlyphs,
 } from './lean-diagnostics.mjs';
 import { installLeanHighlighting } from './lean-highlighting.mjs';
+import { waitForLeanIndex } from './lean-index.mjs';
 import {
   bindLeanLanguage,
   leanEditorDefaults,
   leanModelDefaults,
 } from './lean-language-configuration.mjs';
 import 'monaco-editor/editor/contrib/comment/browser/comment.js';
+import {
+  callHierarchy,
+  hasModuleHierarchy,
+  moduleHierarchy,
+  prepareModule,
+  referenceSearch,
+} from './lean-navigation.mjs';
 import { verifyClosedRename } from './lean-rename.mjs';
 import { leanSavePlan } from './lean-save.mjs';
 import { bindLeanSemanticProvider } from './lean-semantic-provider.mjs';
+import { workspaceSymbols } from './lean-symbols.mjs';
 import { bindLeanUnicodeInput } from './lean-unicode-input.mjs';
+import { bindNavigationResults } from './navigation-results.mjs';
 import { bindProblemsPanel } from './problems-panel.mjs';
+import { filePicks } from './project-paths.mjs';
+import { bindProjectSearch } from './project-search.mjs';
 import {
   canInsertProofComment,
   proofCommentInsertion,
@@ -82,6 +107,7 @@ import { leanSemanticCapabilities } from './semantic-highlighting.mjs';
 import { bindEditorSettings } from './unicode-settings.mjs';
 import { bindUnicodeSymbolPicker } from './unicode-symbol-picker.mjs';
 import { symbolHover } from './unicode-symbols.mjs';
+import { bindWorkbenchPicker } from './workbench-picker.mjs';
 import {
   closedEditSource,
   currentDocumentEdits,
@@ -89,6 +115,7 @@ import {
   workspaceEditTargets,
 } from './workspace-edit.mjs';
 import {
+  clearUndoHistory,
   editWorkspaceBuffers,
   hasEditHistory,
   recordGroupedEOLChange,
@@ -105,6 +132,23 @@ monaco.languages.register({
 const isLeanPath = (path) => path.endsWith('.lean');
 const isLeanSource = (tab) => !!tab && isLeanPath(tab.relative);
 const isEditableLeanSource = (tab) => isLeanSource(tab) && !tab.readOnly;
+const sourceJumps = {
+  'go-definition': ['definitionProvider', 'editor.action.revealDefinition'],
+  'go-declaration': ['declarationProvider', 'editor.action.revealDeclaration'],
+  'go-type-definition': [
+    'typeDefinitionProvider',
+    'editor.action.goToTypeDefinition',
+  ],
+};
+const indexedNavigation = {
+  'go-references': referenceSearch,
+  'go-call-hierarchy': callHierarchy,
+  'go-module-imports': { ...moduleHierarchy, initialDirection: 'imports' },
+  'go-importing-modules': {
+    ...moduleHierarchy,
+    initialDirection: 'importedBy',
+  },
+};
 const ordinaryEditorOptions = Object.fromEntries(
   ['wordSeparators', 'quickSuggestionsDelay', 'unicodeHighlight'].map((key) => [
     key,
@@ -115,18 +159,22 @@ const ordinaryEditorOptions = Object.fromEntries(
 const element = (id) => document.getElementById(id);
 const appearance = window.matchMedia('(prefers-color-scheme: dark)');
 bindAppearance(monaco.editor, document.documentElement, appearance);
-const editor = monaco.editor.create(element('editor'), {
-  ...leanEditorDefaults,
-  automaticLayout: true,
-  minimap: { enabled: false },
-  fontSize: 14,
-  glyphMargin: true,
-  model: null,
-  fixedOverflowWidgets: true,
-  wordBasedSuggestions: 'off',
-  'semanticHighlighting.enabled': true,
-  gotoLocation: { multipleDefinitions: 'goto' },
-});
+const editor = monaco.editor.create(
+  element('editor'),
+  {
+    ...leanEditorDefaults,
+    automaticLayout: true,
+    minimap: { enabled: false },
+    fontSize: 14,
+    glyphMargin: true,
+    model: null,
+    fixedOverflowWidgets: true,
+    wordBasedSuggestions: 'off',
+    'semanticHighlighting.enabled': true,
+    gotoLocation: { multipleDefinitions: 'goto' },
+  },
+  { diffProviderFactoryService: comparisonDiffFactory },
+);
 const leanLanguage = bindLeanLanguage(editor, monaco.languages);
 if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
   const compositionEvents = { started: 0, ended: 0 };
@@ -148,6 +196,16 @@ if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
       editor.trigger('keyboard', id);
     },
     editorCommand: (id) => editor.trigger('keyboard', id),
+    stockAction: (id) => {
+      editor.focus();
+      return invokeEditorCommand(id);
+    },
+    hasSymbolCycle: () =>
+      Boolean(
+        editor.invokeWithinContext((accessor) =>
+          accessor.get(IContextKeyService).getContextKeyValue('hasSymbols'),
+        ),
+      ),
     hasCodeActionProvider: () => hasCodeActionProvider(editor.getModel()),
     type: (text) => {
       editor.focus();
@@ -207,6 +265,19 @@ if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
       editor.pushUndoStop();
     },
     cursor: () => editor.getPosition(),
+    comparison: () => {
+      const diff = monaco.editor.getDiffEditors()[0];
+      const pair = diff?.getModel();
+      return {
+        left: pair?.original.getValue(),
+        right: pair?.modified.getValue(),
+        changed: diff?.getLineChanges()?.length,
+        editable: diff && !diff.getModifiedEditor().getRawOptions().readOnly,
+        scratch: monaco.editor
+          .getModels()
+          .filter(({ uri }) => uri.scheme === 'iron-lean-compare').length,
+      };
+    },
     leanEditorOptions: () => ({
       language: model.getLanguageId(),
       autoClosingOvertype: editor.getRawOptions().autoClosingOvertype,
@@ -230,6 +301,14 @@ if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
         },
         AbortSignal.timeout(5_000),
       ),
+    definitionResources: async () => {
+      const results = await invokeEditorCommand(
+        '_executeDefinitionProvider',
+        model.uri,
+        editor.getPosition(),
+      );
+      return results.map(({ uri }) => uri.toString());
+    },
     tryDefinition: (uri) => {
       const lease = captureEditor(model);
       return lease ? revealDefinition(lease, uri) : false;
@@ -241,7 +320,7 @@ if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
     serverPreferences: () => serverPreferences,
     didOpenModes: [],
     transitionEpoch: () => transitionEpoch,
-    dispatchCommand: (id) => runAction(commands[id]),
+    dispatchCommand: (id) => runAction(commands[id]?.run),
     restartPanelFile: (uri) => panel.api.restartFile(uri),
     connectPanel: (uri) => panel.api.createRpcSession(uri),
     probeProofComment: async (text, kind = 'above', position) => {
@@ -384,7 +463,7 @@ const problems = bindProblemsPanel(
   element('problems-button'),
   (tab, marker) => {
     if (transition) return;
-    fileActivation++;
+    advanceFileActivation();
     selectTab(tab);
     editor.setSelection(marker);
     editor.revealRangeInCenter(marker);
@@ -401,6 +480,9 @@ let installing = false;
 let leanContextKey;
 let menuReady = false;
 let bottomView;
+let bottomIntent = 0;
+let moduleCopy;
+let comparePath;
 let applyingWorkspaceEdit = false;
 let fileActivation = 0;
 let pendingFileRead;
@@ -411,14 +493,73 @@ let infoviewRevision = 0;
 let lastDetachedPresentation;
 let fileMenuRevision = 0;
 let fileMenuState;
+let commandCatalog = {};
+let customShortcuts = {};
+const shortcutMatcher = bindShortcutMatcher({
+  available: () => menuReady && !transition,
+  enabled: (id) => commandEnabled(id),
+  run: (id) => void dispatchWorkbenchCommand(id),
+  status(text) {
+    const pending = element('pending-shortcut');
+    pending.textContent = text;
+    pending.hidden = !text;
+  },
+});
+const shortcutSettings = bindShortcutSettings(
+  element('unicode-settings'),
+  () => commandCatalog,
+  (value) => {
+    customShortcuts = value;
+    shortcutMatcher.install(value);
+  },
+);
+const workbenchPicker = bindWorkbenchPicker(
+  element('workbench-picker'),
+  dialogDecision,
+);
+const documentOutline = bindDocumentOutline(
+  element('outline'),
+  element('outline-symbols'),
+  element('breadcrumbs'),
+  editor,
+  captureOutline,
+  (range) => {
+    if (!transition) selectOutlineRange(range);
+  },
+  (source, token) => loadDocumentSymbols(source, token),
+  () => refreshStickyScroll(),
+);
+const navigationResults = bindNavigationResults(element('navigation-results'), {
+  show() {
+    setBottomView('navigation');
+    updateControls();
+  },
+  hide: hideNavigationResults,
+  open(lease, { uri, range }, current) {
+    return revealDefinition({ ...lease, current }, uri, range, {
+      exact: true,
+      onActivate: () => hideNavigationResults(false),
+    });
+  },
+});
+const projectSearch = bindProjectSearch(element('project-search'), {
+  hide: hideProjectSearch,
+  capture: captureSearchFiles,
+  open: (hit, current) => void runAction(() => openSearchHit(hit, current)),
+  replace: (hits, replacement, current) =>
+    runAction(() => replaceSearchHits(hits, replacement, current)),
+});
 const {
   setCapabilities: setLanguageCapabilities,
+  loadDocumentSymbols,
+  reserveNavigation,
   refreshStickyScroll,
   refreshInlayHints,
   resetFileAnnotations,
   foldingProgressCompleted,
 } = bindLanguageSupport(editor, {
   capture: captureEditor,
+  captureNavigation: captureNavigationOrigin,
   captureForPosition(source) {
     return withPendingWrite(captureEditor(source, false), selected);
   },
@@ -438,6 +579,17 @@ const {
     }
     if (
       import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      /^textDocument\/(?:definition|declaration|typeDefinition)$/.test(
+        method,
+      ) &&
+      window.ironLeanTest.navigationRequest
+    ) {
+      return window.ironLeanTest.navigationRequest(method, params, signal, () =>
+        request(lease.run.connection, method, params, signal),
+      );
+    }
+    if (
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
       (method === 'textDocument/signatureHelp' ||
         method === 'textDocument/inlayHint' ||
         method === 'textDocument/documentHighlight' ||
@@ -448,6 +600,8 @@ const {
         request(lease.run.connection, method, params, signal),
       );
     }
+    if (method === 'textDocument/documentSymbol')
+      return requestIndexed(lease, method, params, signal);
     if (
       import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
       (method === '$/lean/waitForILeans' ||
@@ -605,6 +759,7 @@ const editorSettings = bindEditorSettings(
     }
     return {};
   },
+  shortcutSettings,
 );
 const copyToClipboard = (text) => {
   if (
@@ -1064,6 +1219,11 @@ function detachedEditorHandlers({ server, client }, isActive) {
 }
 
 function focusMainWindow(force = false) {
+  if (
+    import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+    window.ironLeanTest.focusMainWindow
+  )
+    return window.ironLeanTest.focusMainWindow();
   if (force || infoview.detached || infoview.pending)
     return invoke('focus_main_window');
 }
@@ -1220,6 +1380,26 @@ function captureEditor(source, requireSynchronization = true) {
   };
 }
 
+function captureNavigationOrigin(
+  source,
+  requireSynchronization = true,
+  owner = false,
+) {
+  const lease = captureEditor(source, requireSynchronization);
+  if (!lease?.current(owner) || project.trust !== 'trusted') return undefined;
+  const activation = fileActivation;
+  const epoch = transitionEpoch;
+  return {
+    ...lease,
+    current: () =>
+      fileActivation === activation &&
+      transitionEpoch === epoch &&
+      lease.current(owner) &&
+      (!requireSynchronization ||
+        synchronizedLeanDocument(lease.run, selected)),
+  };
+}
+
 function captureEditOrigin(source) {
   const lease = captureEditor(source);
   if (!lease?.current()) return undefined;
@@ -1249,33 +1429,42 @@ function withPendingWrite(lease, tab) {
   };
 }
 
-function captureRenameOrigin(source) {
-  const lease = captureEditor(source, false);
-  if (!lease?.current()) return undefined;
+function captureWorkspaceIndex(run) {
+  const owner = project;
   const tabs = documents.all().filter(isEditableLeanSource);
   const indexDocuments = tabs.map((tab) => ({
     uri: tab.uri,
     tab,
     version: tab.wireVersion,
-    pending: lease.run.open.get(tab)?.pending,
+    pending: run.open.get(tab)?.pending,
   }));
-  const current = (owner) =>
-    lease.current(owner) &&
-    documents.all().filter(isEditableLeanSource).length === tabs.length &&
-    indexDocuments.every(
-      ({ uri, tab, version }) => documents.match(uri, version) === tab,
-    );
-  const synchronized = () =>
-    indexDocuments.every(
-      ({ tab, version }) => lease.run.open.get(tab)?.version === version,
-    );
+  return {
+    indexDocuments,
+    current: () =>
+      project === owner &&
+      active === run &&
+      !run.broken &&
+      documents.all().filter(isEditableLeanSource).length === tabs.length &&
+      indexDocuments.every(
+        ({ uri, tab, version }) => documents.match(uri, version) === tab,
+      ),
+    synchronized: () =>
+      indexDocuments.every(
+        ({ tab, version }) => run.open.get(tab)?.version === version,
+      ),
+  };
+}
+
+function captureRenameOrigin(source) {
+  const lease = captureEditor(source, false);
+  if (!lease?.current()) return undefined;
+  const index = captureWorkspaceIndex(lease.run);
   return {
     ...lease,
-    indexDocuments,
-    current,
-    synchronized,
+    ...index,
+    current: (owner) => lease.current(owner) && index.current(),
     opened: new Map(
-      indexDocuments.map(({ uri, tab, version }) => [
+      index.indexDocuments.map(({ uri, tab, version }) => [
         uri,
         { tab, version, synchronized: version },
       ]),
@@ -1306,6 +1495,19 @@ function captureSemanticDocument(source, requireSynchronization = true) {
   };
 }
 
+function captureOutline(source) {
+  const lease = captureSemanticDocument(source);
+  if (!lease?.run.capabilities?.documentSymbolProvider) return undefined;
+  return { ...lease, current: () => source === model && lease.current() };
+}
+
+function selectOutlineRange(range) {
+  advanceFileActivation();
+  editor.setSelection(range);
+  editor.revealRangeInCenter(range);
+  editor.focus();
+}
+
 function captureSymbolTarget() {
   const tab = selected;
   if (!isEditableLeanSource(tab) || !model) return undefined;
@@ -1332,13 +1534,14 @@ function openSymbolPicker(mode) {
   return projectTransition(() => symbolPicker(mode, dialogDecision));
 }
 
-async function revealDefinition(lease, uri, range) {
+async function revealDefinition(lease, uri, range, { exact, onActivate } = {}) {
   if (!lease.current()) return false;
   let tab = documents.get(uri);
   if (tab && !isLeanSource(tab)) return false;
   try {
+    let snapshot;
     if (!tab) {
-      const snapshot = await invoke('read_definition_file', {
+      snapshot = await invoke('read_definition_file', {
         id: lease.id,
         session: lease.run.session,
         uri,
@@ -1346,9 +1549,23 @@ async function revealDefinition(lease, uri, range) {
       if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
         await window.ironLeanTest.beforeDefinitionOpen?.();
       if (!lease.current()) return false;
-      tab = admitTab(snapshot);
+      tab = documents.get(snapshot.uri);
     }
-    fileActivation++;
+    if (exact) {
+      // Use Monaco's own BOM and line-ending handling for an unopened file.
+      const buffer = tab ? undefined : createTextBuffer(snapshot.text, 1);
+      try {
+        if (!editorRangeFits(range, tab?.model ?? buffer.textBuffer)) {
+          setStatus('Lean returned an invalid source selection.');
+          return false;
+        }
+      } finally {
+        buffer?.disposable.dispose();
+      }
+    }
+    tab ??= admitTab(snapshot);
+    onActivate?.();
+    const activation = advanceFileActivation();
     const alreadySynchronized = synchronizedLeanDocument(lease.run, tab);
     selectTab(tab);
     if (range) {
@@ -1359,7 +1576,7 @@ async function revealDefinition(lease, uri, range) {
     await openLeanDocument(lease.run, tab);
     if (!alreadySynchronized && active === lease.run && selected === tab)
       sendCursor(true);
-    return true;
+    return !exact || (activation === fileActivation && selected === tab);
   } catch (error) {
     if (lease.current()) setStatus(String(error));
     return false;
@@ -1377,6 +1594,7 @@ function sendCursor(force = false) {
     : '';
   if (!isEditableLeanSource(selected)) {
     context.clear();
+    navigationResults.retireStale();
     void infoview.sink.cursor(undefined);
     if (selected && !isLeanSource(selected)) setStatus('Editing Markdown');
     else if (selected?.readOnly) setStatus('Read-only Lean source');
@@ -1387,11 +1605,13 @@ function sendCursor(force = false) {
   const position = toLspPosition(caret);
   const previous = context.current();
   const current = context.select(selected.uri, selected.wireVersion, position);
+  navigationResults.retireStale();
+  documentOutline.followCaret();
   if (!force && previous === current) return;
   if (active?.ready) {
     const hadGoals = active.goals?.length;
     active.goals = undefined;
-    if (hadGoals) updateControls();
+    if (hadGoals || previous?.version !== current.version) updateControls();
     showProofStatus(active);
     if (!synchronizedLeanDocument(active, selected)) return;
   }
@@ -1467,6 +1687,7 @@ function receiveNotification(run, method, params) {
       document.progress.length === 0
     ) {
       foldingProgressCompleted(document.model);
+      documentOutline.complete(document.model);
     }
     if (document === selected) {
       showProofStatus(run);
@@ -1616,6 +1837,9 @@ function stop() {
   const run = active;
   if (!run) return Promise.resolve();
   active = undefined;
+  navigationResults.retireStale();
+  workbenchPicker.retireStale();
+  documentOutline.refresh();
   const pending = stopRun(run);
   stopping = pending;
   const clear = () => {
@@ -1742,40 +1966,43 @@ function updateExplorerSelection() {
 
 function renderTree() {
   const root = element('files');
+  const expanded = new Set(
+    Array.from(
+      root.querySelectorAll('details[open]'),
+      (directory) => directory.dataset.folder,
+    ),
+  );
   root.replaceChildren();
   const directories = new Map([['', root]]);
-  for (const relative of project.files) {
-    const parts = relative.split('/');
-    let prefix = '';
-    let parent = root;
-    for (const name of parts.slice(0, -1)) {
-      prefix += `${name}/`;
-      if (!directories.has(prefix)) {
-        const directory = document.createElement('details');
-        const label = document.createElement('summary');
-        const title = document.createElement('span');
-        title.className = 'file-label';
-        title.textContent = name;
-        label.title = prefix.slice(0, -1);
-        label.append(
-          codicon('chevron-right', 'tree-disclosure'),
-          codicon('folder', 'tree-closed-folder'),
-          codicon('folder-opened', 'tree-open-folder'),
-          title,
-        );
-        directory.append(label);
-        parent.append(directory);
-        directories.set(prefix, directory);
-      }
-      parent = directories.get(prefix);
-    }
-    const leaf = button(parts.at(-1), `Open ${relative}`, () =>
-      openFile(relative),
+  const parentOf = (path) =>
+    directories.get(path.slice(0, Math.max(0, path.lastIndexOf('/'))));
+  for (const path of project.folders) {
+    const directory = document.createElement('details');
+    const label = document.createElement('summary');
+    const title = document.createElement('span');
+    title.className = 'file-label';
+    title.textContent = path.split('/').at(-1);
+    label.title = path;
+    label.dataset.folder = path;
+    directory.dataset.folder = path;
+    directory.open = expanded.has(path);
+    label.append(
+      codicon('chevron-right', 'tree-disclosure'),
+      codicon('folder', 'tree-closed-folder'),
+      codicon('folder-opened', 'tree-open-folder'),
+      title,
     );
+    directory.append(label);
+    parentOf(path).append(directory);
+    directories.set(path, directory);
+  }
+  for (const relative of project.files) {
+    const name = relative.split('/').at(-1);
+    const leaf = button(name, `Open ${relative}`, () => openFile(relative));
     leaf.dataset.file = relative;
     leaf.title = relative;
-    fileLabel(leaf, parts.at(-1));
-    parent.append(leaf);
+    fileLabel(leaf, name);
+    parentOf(relative).append(leaf);
   }
   updateExplorerSelection();
 }
@@ -1795,14 +2022,14 @@ function renderTabs() {
         `${tab.relative}${tab.readOnly ? ', Read-only' : ''}`,
         () => {
           if (!transition) {
-            fileActivation++;
+            advanceFileActivation();
             selectTab(tab);
             editor.focus();
           }
         },
       );
       focus.setAttribute('aria-current', String(tab === selected));
-      focus.title = tab.relative;
+      focus.title = tab.recoveryPath ?? tab.relative;
       fileLabel(focus, `${name}${suffix}`);
       item.append(
         focus,
@@ -1837,16 +2064,48 @@ function selectTab(tab) {
   maybeOfferTrust();
 }
 
-async function openFile(relative) {
-  if (transition || !project) return;
+function advanceFileActivation() {
   const activation = ++fileActivation;
-  const existing = documents.all().find((tab) => tab.relative === relative);
-  if (existing) {
-    selectTab(existing);
-    editor.focus();
-    return;
-  }
+  navigationResults.retireStale();
+  return activation;
+}
+
+function workspaceTab(relative) {
+  return documents
+    .all()
+    .find((tab) => !tab.readOnly && tab.relative === relative);
+}
+
+async function openFile(relative, selection) {
   const owner = project;
+  const listing = owner?.files;
+  if (
+    !listing?.includes(relative) ||
+    !(selection ? selection.current() : !transition)
+  )
+    return false;
+  const activation = advanceFileActivation();
+  const current = () =>
+    project === owner &&
+    owner.files === listing &&
+    (selection
+      ? activation === fileActivation && selection.current()
+      : !transition);
+  const activate = (tab) => {
+    selection?.onActivate?.();
+    selectTab(tab);
+    if (selection?.range) {
+      editor.setSelection(selection.range);
+      editor.revealRangeInCenter(selection.range);
+    }
+    editor.focus();
+  };
+  const existing = workspaceTab(relative);
+  if (existing) {
+    if (selection?.validate && !selection.validate(existing)) return false;
+    activate(existing);
+    return true;
+  }
   pendingFileRead = activation;
   try {
     const snapshot = await invoke('read_workspace_file', {
@@ -1856,14 +2115,17 @@ async function openFile(relative) {
     if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
       await window.ironLeanTest.beforeFileActivation?.(relative);
     }
-    if (project !== owner || transition) return;
-    const tab = admitTab(snapshot);
+    if (!current() || snapshot.relative !== relative) return false;
+    const live = documents.get(snapshot.uri);
+    if (selection?.validate && !selection.validate(live, snapshot))
+      return false;
+    const tab = live ?? admitTab(snapshot);
     if (activation === fileActivation) {
-      selectTab(tab);
-      editor.focus();
+      activate(tab);
     } else renderTabs();
     if (active?.ready && !active.broken) await openLeanDocument(active, tab);
     if (selected === tab) sendCursor(true);
+    return true;
   } finally {
     if (pendingFileRead === activation) pendingFileRead = undefined;
     if (project === owner) maybeOfferTrust();
@@ -1876,19 +2138,25 @@ function createLeanModel(text, resource) {
   return source;
 }
 
+function languageForPath(relative) {
+  if (isLeanPath(relative)) return 'lean4';
+  return relative.endsWith('.lean4markdown') ? 'lean4markdown' : 'markdown';
+}
+
+function createSourceModel(text, resource, relative) {
+  const language = languageForPath(relative);
+  if (language === 'lean4') return createLeanModel(text, resource);
+  const source = monaco.editor.createModel(text, language, resource);
+  source.detectIndentation(true, 4);
+  return source;
+}
+
 function admitTab(snapshot, stagedModel) {
   const tab = documents.open(snapshot);
   if (!tab.model) {
     const resource = monaco.Uri.parse(tab.uri);
-    if (isLeanSource(tab))
-      tab.model = stagedModel ?? createLeanModel(tab.text, resource);
-    else {
-      const language = tab.relative.endsWith('.lean4markdown')
-        ? 'lean4markdown'
-        : 'markdown';
-      tab.model = monaco.editor.createModel(tab.text, language, resource);
-      tab.model.detectIndentation(true, 4);
-    }
+    tab.model =
+      stagedModel ?? createSourceModel(tab.text, resource, tab.relative);
     if (stagedModel && stagedModel.getValue() !== tab.text) {
       documents.edit(tab, stagedModel.getValue());
     }
@@ -1987,9 +2255,10 @@ async function saveTab(tab) {
   }
 }
 
-async function dialogDecision(dialog, onShow) {
+async function dialogDecision(dialog, onShow, current = () => true) {
   const focusing = focusMainWindow();
   if (focusing) await focusing;
+  if (!current()) return 'cancel';
   const previous = document.activeElement;
   return new Promise((resolve) => {
     dialog.returnValue = 'cancel';
@@ -2089,17 +2358,28 @@ async function workspaceEditTarget(lease, { uri, version, edits }, rename) {
   const snapshot = await read();
   if (snapshot.uri !== uri || !isLeanPath(snapshot.relative))
     throw new Error(`The Lean edit target is not canonical: ${relative}.`);
+  const plan = planClosedWorkspaceEdit(snapshot, edits, read);
+  if (rename) verifyClosedRename(plan.source, edits, rename.spelling, snapshot);
+  return plan;
+}
+
+function planClosedWorkspaceEdit(
+  snapshot,
+  edits,
+  read,
+  operation = 'this Lean action',
+) {
+  const { uri, relative } = snapshot;
   const source = closedEditSource(snapshot.text, relative);
   const resource = monaco.Uri.parse(uri);
   const current = () => {
     if (hasEditHistory(resource))
       throw new Error(
-        `Open ${relative} before retrying this Lean action; the file has retained undo history.`,
+        `Open ${relative} before retrying ${operation}; the file has retained undo history.`,
       );
     return !documents.get(uri) && !monaco.editor.getModel(resource);
   };
   const normalized = normalizeTextEdits(edits, source);
-  if (rename) verifyClosedRename(source, edits, rename.spelling, snapshot);
   if (normalized.length && !current())
     throw new Error(`The Lean edit target has changed: ${relative}.`);
   return {
@@ -2114,17 +2394,23 @@ async function workspaceEditTarget(lease, { uri, version, edits }, rename) {
   };
 }
 
-function renderWorkspaceEditPreview(targets) {
+function renderWorkspaceEditPreview(targets, replacement = false) {
+  element('workspace-edit-heading').textContent = replacement
+    ? 'Review Project Replacements'
+    : 'Review Lean changes';
   element('workspace-edit-files').replaceChildren(
     ...targets.map((target) => {
       const section = document.createElement('section');
       const title = document.createElement('h3');
-      title.textContent = target.relative;
+      title.textContent = replacement
+        ? `${target.relative} (${target.edits.length})`
+        : target.relative;
       section.append(title);
       if (target.snapshot) {
         const basis = document.createElement('p');
-        basis.textContent =
-          'Lean did not supply a base version. Applying uses the disk snapshot shown here.';
+        basis.textContent = replacement
+          ? 'Applying uses the captured disk snapshot.'
+          : 'Lean did not supply a base version. Applying uses the disk snapshot shown here.';
         section.append(basis);
       }
       for (const { range, text } of target.edits) {
@@ -2145,7 +2431,7 @@ function updateWorkspaceEditOverflow() {
   hint.hidden = files.scrollHeight <= files.clientHeight;
 }
 
-function commitWorkspaceEdit(lease, targets) {
+function commitWorkspaceEdit(run, targets, label) {
   const staged = [];
   unicodeInput.withoutTracking(() => {
     applyingWorkspaceEdit = true;
@@ -2154,7 +2440,11 @@ function commitWorkspaceEdit(lease, targets) {
         if (target.tab) return { model: target.tab.model, edits: target.edits };
         if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
           window.ironLeanTest.beforeWorkspaceModel?.(staged.length);
-        const source = createLeanModel(target.snapshot.text, target.resource);
+        const source = createSourceModel(
+          target.snapshot.text,
+          target.resource,
+          target.relative,
+        );
         staged.push({ target, source });
         if (source.getValue() !== target.snapshot.text) {
           throw new Error(
@@ -2169,12 +2459,13 @@ function commitWorkspaceEdit(lease, targets) {
         import.meta.env.VITE_IRON_LEAN_E2E === '1'
           ? window.ironLeanTest.beforeWorkspaceEdit
           : undefined,
+        label,
       );
     } catch (error) {
       for (const { source } of staged) source.dispose();
       for (const { tab } of targets) {
         if (!tab) continue;
-        const opened = lease.run.open.get(tab);
+        const opened = run?.open.get(tab);
         // Undo restores Monaco’s alternative version but advances its event version.
         if (
           opened?.alternativeVersion === tab.model.getAlternativeVersionId() &&
@@ -2203,7 +2494,26 @@ function commitWorkspaceEdit(lease, targets) {
     admitTab(target.snapshot, source),
   );
   renderTabs();
-  return Promise.all(opened.map((tab) => openLeanDocument(lease.run, tab)));
+  if (run?.ready && !run.broken)
+    return Promise.all(opened.map((tab) => openLeanDocument(run, tab)));
+}
+
+async function recheckWorkspaceEditDisk(targets) {
+  await Promise.all(
+    targets
+      .filter((target) => target.read)
+      .map(async (target) => {
+        const expected = target.snapshot ?? target.baseline;
+        const current = await target.read();
+        if (
+          current.uri !== target.uri ||
+          current.revision !== expected.revision ||
+          (expected.text !== undefined && current.text !== expected.text)
+        ) {
+          throw new Error(`The file changed on disk: ${target.relative}.`);
+        }
+      }),
+  );
 }
 
 function applyWorkspaceEdit(lease, reply, rename) {
@@ -2235,22 +2545,9 @@ function applyWorkspaceEdit(lease, reply, rename) {
         );
         if (decision !== 'apply') return;
       }
-      await Promise.all(
-        targets
-          .filter(({ snapshot }) => snapshot)
-          .map(async (target) => {
-            const current = await target.read();
-            if (
-              current.uri !== target.uri ||
-              current.revision !== target.snapshot.revision ||
-              current.text !== target.snapshot.text
-            ) {
-              throw new Error(`The file changed on disk: ${target.relative}.`);
-            }
-          }),
-      );
+      await recheckWorkspaceEditDisk(targets);
       verify(targets);
-      await commitWorkspaceEdit(lease, targets);
+      await commitWorkspaceEdit(lease.run, targets);
       return true;
     } finally {
       element('workspace-edit-files').replaceChildren();
@@ -2295,6 +2592,7 @@ async function projectTransition(operation) {
   if (transition) return;
   transition = Symbol('project transition');
   transitionEpoch++;
+  shortcutMatcher.cancel();
   infoview.abortDetach();
   dismissInfoviewMenu();
   updateControls();
@@ -2329,6 +2627,7 @@ async function openProject(path) {
       tab.model.dispose();
     }
     project = candidate;
+    comparePath = undefined;
     renderTabs();
     renderTree();
     element('project').textContent = project.path.split('/').at(-1);
@@ -2342,38 +2641,220 @@ async function openProject(path) {
 async function closeTab(tab) {
   return projectTransition(async () => {
     if (!(await resolveUnsaved([tab]))) return;
-    editor.updateOptions({ readOnly: true });
-    documents.close(tab);
-    // Let InfoView unmount the retired cursor before switching to the next tab.
-    const reset =
-      selected === tab
-        ? flushSync(() => clearDocument(tab))
-        : clearDocument(tab);
-    if (selected === tab) {
-      const recent = documents
-        .all()
-        .reduce(
-          (previous, candidate) =>
-            (candidate.lastFocused ?? 0) >= (previous?.lastFocused ?? 0)
-              ? candidate
-              : previous,
-          undefined,
-        );
-      selectTab(recent);
-    }
-    const run = active;
-    const close = run?.open.delete(tab)
-      ? notify(
-          run,
-          'textDocument/didClose',
-          { textDocument: { uri: tab.uri } },
-          { forwardToPanel: false },
-        )
-      : undefined;
+    return discardTab(tab);
+  });
+}
+
+function closeLeanDocument(tab) {
+  const run = active;
+  if (run?.open.delete(tab))
+    return notify(
+      run,
+      'textDocument/didClose',
+      { textDocument: { uri: tab.uri } },
+      { forwardToPanel: false },
+    );
+}
+
+async function discardTab(tab) {
+  editor.updateOptions({ readOnly: true });
+  documents.close(tab);
+  // Let InfoView unmount the retired cursor before switching to the next tab.
+  const reset =
+    selected === tab ? flushSync(() => clearDocument(tab)) : clearDocument(tab);
+  if (selected === tab) {
+    const recent = documents
+      .all()
+      .reduce(
+        (previous, candidate) =>
+          (candidate.lastFocused ?? 0) >= (previous?.lastFocused ?? 0)
+            ? candidate
+            : previous,
+        undefined,
+      );
+    selectTab(recent);
+  }
+  const close = closeLeanDocument(tab);
+  try {
     await reset;
+  } finally {
     tab.model.dispose();
     renderTabs();
-    await close;
+  }
+  await close;
+}
+
+function openQuickFile() {
+  if (!project || transition) return;
+  const workspace = project;
+  const listing = workspace.files;
+  return projectTransition((owner) =>
+    workbenchPicker.open({
+      title: 'Go to File',
+      placeholder: 'Type a filename or path',
+      empty: 'No matching project files.',
+      current: () =>
+        project === workspace &&
+        workspace.files === listing &&
+        transition === owner,
+      lookup: (query) => filePicks(listing, query),
+      accept: (item, current, onActivate) =>
+        openFile(item.path, { current, onActivate }),
+    }),
+  );
+}
+
+const explorerTitles = {
+  createFile: 'New File',
+  createFolder: 'New Folder',
+  move: 'Rename or Move',
+  trash: 'Move to Trash',
+};
+
+async function explorerFileDecision(kind, source, folder) {
+  const dialog = element('file-operation');
+  const path = element('file-operation-path');
+  element('file-operation-title').textContent = explorerTitles[kind];
+  element('file-operation-source').textContent = source ?? '';
+  element('file-operation-source').hidden = !source;
+  element('file-operation-field').hidden = kind === 'trash';
+  path.disabled = kind === 'trash';
+  path.value = source ?? (folder ? `${folder}/` : '');
+  dialog.querySelector('button[value=apply]').textContent =
+    explorerTitles[kind];
+  const onShow =
+    kind === 'trash'
+      ? undefined
+      : () => {
+          path.focus();
+          path.setSelectionRange(path.value.length, path.value.length);
+        };
+  if ((await dialogDecision(dialog, onShow)) !== 'apply') return undefined;
+  return kind === 'trash' ? source : path.value;
+}
+
+async function reviseExplorer(kind, source, folder, current) {
+  const tab = source && workspaceTab(source);
+  editor.updateOptions({ readOnly: true });
+  if (tab && !(await resolveUnsaved([tab]))) return;
+  if (!current()) return;
+  const workspace = project;
+  const version = tab?.wireVersion;
+  const snapshot =
+    source &&
+    (await invoke('read_workspace_file', {
+      id: workspace.id,
+      relative: source,
+    }));
+  const path = await explorerFileDecision(kind, source, folder);
+  if (!path || !current() || tab?.wireVersion !== version) return;
+  const reservedPaths = documents
+    .all()
+    .filter((open) => !open.readOnly || open.recoveryPath)
+    .map((open) => open.relative);
+  const change =
+    kind === 'move'
+      ? { kind, source, destination: path, expected: snapshot.revision }
+      : kind === 'trash'
+        ? { kind, source, expected: snapshot.revision }
+        : { kind, path };
+  const { files, folders, outcome } = await invoke('change_workspace_file', {
+    id: workspace.id,
+    change,
+    reservedPaths,
+  });
+  if (!current()) return;
+  workspace.files = files;
+  workspace.folders = folders;
+  renderTree();
+  if (outcome.kind === 'restored') {
+    if (tab?.revision === snapshot.revision) tab.revision = outcome.revision;
+    throw new Error(
+      `Move to Trash failed and the original file was restored: ${outcome.error}`,
+    );
+  }
+  if (comparePath === source) comparePath = undefined;
+  if (outcome.kind === 'unverified') {
+    if (tab) {
+      tab.readOnly = true;
+      tab.recoveryPath = outcome.path;
+      if (selected === tab) {
+        unicodeInput.detach();
+        sendCursor(true);
+      }
+      await Promise.all([clearDocument(tab), closeLeanDocument(tab)]);
+      renderTabs();
+    }
+    throw new Error(`${outcome.error} Verify the file at ${outcome.path}.`);
+  }
+  const reopen = selected === tab && tab && outcome.kind === 'moved';
+  const caret = reopen ? editor.getPosition() : undefined;
+  try {
+    if (tab) await discardTab(tab);
+  } finally {
+    if (outcome.kind === 'moved' || outcome.kind === 'trashed')
+      clearUndoHistory(monaco.Uri.parse(snapshot.uri));
+  }
+  if ((outcome.kind === 'created' && !outcome.directory) || reopen) {
+    const range = caret && monaco.Range.fromPositions(caret);
+    await openFile(outcome.path, { current, range });
+  }
+}
+
+function explorerActions(target) {
+  if (!project || transition) return;
+  const workspace = project;
+  const source =
+    target?.dataset.file ??
+    (!target && !selected?.readOnly ? selected?.relative : undefined);
+  const file = source && workspace.files.includes(source) ? source : undefined;
+  const folder =
+    target?.dataset.folder ??
+    file?.slice(0, Math.max(0, file.lastIndexOf('/'))) ??
+    '';
+  return projectTransition(async (owner) => {
+    const current = () => project === workspace && transition === owner;
+    const actions = element('explorer-actions');
+    element('explorer-actions-path').textContent =
+      file ?? (folder || workspace.path.split('/').at(-1));
+    for (const kind of ['move', 'trash', 'mark', 'compare']) {
+      const control = actions.querySelector(`button[value=${kind}]`);
+      const compare = kind === 'mark' || kind === 'compare';
+      control.hidden =
+        !file ||
+        (!compare && file.toLowerCase() === 'lakefile.lean') ||
+        (kind === 'compare' && (!comparePath || comparePath === file));
+      control.disabled = control.hidden;
+    }
+    const action = await dialogDecision(actions, undefined, current);
+    if (!current() || action === 'cancel') return;
+    if (action === 'mark' && file) {
+      comparePath = file;
+      setStatus(`Selected ${file} for comparison`);
+    } else if (action === 'compare' && file && comparePath) {
+      const load = (relative) => {
+        const tab = workspaceTab(relative);
+        const text = tab?.model.getValue();
+        return Promise.resolve(
+          text === undefined
+            ? invoke('read_workspace_file', { id: workspace.id, relative })
+            : { relative, text },
+        ).then((snapshot) => ({
+          ...snapshot,
+          language: languageForPath(relative),
+        }));
+      };
+      await showFileComparison(
+        element('file-comparison'),
+        dialogDecision,
+        () => Promise.all([load(comparePath), load(file)]),
+        current,
+      );
+    } else if (Object.hasOwn(explorerTitles, action)) {
+      const source = action === 'move' || action === 'trash' ? file : undefined;
+      if (!source && (action === 'move' || action === 'trash')) return;
+      await reviseExplorer(action, source, folder, current);
+    }
   });
 }
 
@@ -2492,6 +2973,9 @@ async function startLean() {
               },
             },
             definition: { linkSupport: true },
+            declaration: { linkSupport: true },
+            typeDefinition: { linkSupport: true },
+            documentSymbol: { hierarchicalDocumentSymbolSupport: true },
             foldingRange: { lineFoldingOnly: true },
             codeAction: leanCodeActionCapabilities,
             signatureHelp: leanSignatureCapabilities,
@@ -2507,8 +2991,11 @@ async function startLean() {
           : 20_000,
       ),
     );
-    if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
+    if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
       run.handshakeCompleted = true;
+      for (const name of window.ironLeanTest.omitCapabilities ?? [])
+        delete initialized.capabilities[name];
+    }
     if (active !== run || run.broken) return;
     if (
       initialized.capabilities.positionEncoding &&
@@ -2608,7 +3095,11 @@ async function openLeanDocument(run, tab, dependencyBuildMode) {
     if (synchronizedLeanDocument(run, tab))
       semantics.complete(tab, opened.version);
     updateControls();
-    if (selected === tab && run.capabilities?.foldingRangeProvider)
+    if (
+      selected === tab &&
+      (run.capabilities?.foldingRangeProvider ||
+        run.capabilities?.documentSymbolProvider)
+    )
       refreshStickyScroll();
   });
   await opened.pending;
@@ -2720,11 +3211,33 @@ function changeDocument(tab, event) {
 
 async function toggleBottomPanel(view) {
   if (!project || transition) return;
+  const intent = ++bottomIntent;
+  navigationResults.retireStale();
+  const owner = project;
+  const epoch = transitionEpoch;
   const focusing = focusMainWindow();
   if (focusing) await focusing;
-  if (!project || transition) return;
+  if (
+    intent !== bottomIntent ||
+    project !== owner ||
+    epoch !== transitionEpoch ||
+    transition
+  )
+    return;
   dismissInfoviewMenu();
-  bottomView = bottomView === view ? undefined : view;
+  setBottomView(bottomView === view ? undefined : view);
+  updateControls();
+  if (bottomView === 'problems') problems.focusFirst();
+  else if (bottomView === 'output') element('output-button').focus();
+  else if (model) editor.focus();
+}
+
+function setBottomView(view) {
+  if (view !== 'navigation') navigationResults.clear();
+  if (view !== 'search') projectSearch.clear();
+  bottomView = view;
+  element('navigation-results').hidden = view !== 'navigation';
+  element('project-search').hidden = view !== 'search';
   for (const [panel, control] of [
     ['problems', 'problems-button'],
     ['output', 'output-button'],
@@ -2735,10 +3248,394 @@ async function toggleBottomPanel(view) {
       String(bottomView === panel),
     );
   }
+}
+
+function hideNavigationResults(restoreFocus = true) {
+  if (bottomView !== 'navigation') return;
+  const focused = element('navigation-results').contains(
+    document.activeElement,
+  );
+  setBottomView(undefined);
+  if (restoreFocus && focused && !transition && model) editor.focus();
+}
+
+function hideProjectSearch() {
+  if (bottomView !== 'search') return;
+  const focused = element('project-search').contains(document.activeElement);
+  setBottomView(undefined);
+  if (focused && !transition && model) editor.focus();
+}
+
+async function showProjectSearch() {
+  const workspace = project;
+  if (!workspace || transition) return;
+  const intent = ++bottomIntent;
+  const paths = workspace.files;
+  const epoch = transitionEpoch;
+  const current = () =>
+    project === workspace &&
+    workspace.files === paths &&
+    bottomIntent === intent;
+  const focusing = focusMainWindow();
+  if (focusing) await focusing;
+  if (!current() || transition || epoch !== transitionEpoch) return;
+  dismissInfoviewMenu();
+  setBottomView('search');
+  projectSearch.show({ paths, id: workspace.id, current });
   updateControls();
-  if (bottomView === 'problems') problems.focusFirst();
-  else if (bottomView === 'output') element('output-button').focus();
-  else if (model) editor.focus();
+}
+
+function captureSearchFiles({ paths, id }) {
+  const open = new Map(
+    documents
+      .all()
+      .filter((tab) => !tab.readOnly)
+      .map((tab) => [
+        tab.relative,
+        {
+          tab,
+          relative: tab.relative,
+          uri: tab.uri,
+          text: tab.model.getValue(),
+          wire: tab.wireVersion,
+          version: tab.model.getVersionId(),
+          revision: tab.revision,
+        },
+      ]),
+  );
+  return {
+    paths,
+    async read(relative) {
+      if (open.has(relative)) return open.get(relative);
+      const read = () => invoke('read_workspace_file', { id, relative });
+      const snapshot = await read();
+      if (snapshot.relative !== relative)
+        throw new Error('The project path has changed.');
+      return {
+        relative,
+        text: snapshot.text,
+        uri: snapshot.uri,
+        snapshot,
+        read,
+      };
+    },
+  };
+}
+
+function matchesSearchBuffer(source, live) {
+  if (!live || live.readOnly || live.uri !== source.uri) return false;
+  if (source.tab)
+    return (
+      live === source.tab &&
+      live.wireVersion === source.wire &&
+      live.model.getVersionId() === source.version &&
+      live.revision === source.revision
+    );
+  return (
+    !documents.dirty(live) &&
+    live.revision === source.snapshot.revision &&
+    live.savedText === source.text
+  );
+}
+
+async function openSearchHit({ source, range }, current) {
+  if (!current() || transition) return;
+  const epoch = transitionEpoch;
+  const opened = await openFile(source.relative, {
+    current: () => current() && !transition && transitionEpoch === epoch,
+    range: editorRange(range),
+    validate(live, snapshot) {
+      if (live)
+        return (
+          matchesSearchBuffer(source, live) &&
+          Boolean(editorRangeInModel(range, live.model))
+        );
+      return (
+        !source.tab &&
+        snapshot?.uri === source.uri &&
+        snapshot.revision === source.snapshot.revision &&
+        snapshot.text === source.text
+      );
+    },
+  });
+  if (!opened && current() && epoch === transitionEpoch)
+    throw new Error('This search match is stale. Search again to refresh it.');
+}
+
+function replaceSearchHits(hits, replacement, current) {
+  if (!current() || !hits.length) return;
+  const batches = new Map();
+  for (const { source, range } of hits) {
+    if (!batches.has(source)) batches.set(source, []);
+    batches.get(source).push({ range, newText: replacement });
+  }
+  const id = project.id;
+  return projectTransition(async (owner) => {
+    await Promise.all(
+      [...batches.keys()].map(
+        (source) => workspaceTab(source.relative)?.saving,
+      ),
+    );
+    if (!current()) return;
+    const targets = [];
+    const verify = () => {
+      if (
+        transition !== owner ||
+        !current() ||
+        !targets.every((target) => target.current())
+      )
+        throw new Error('The replacement targets have changed. Search again.');
+    };
+    for (const [source, edits] of batches) {
+      const tab = workspaceTab(source.relative);
+      if (tab && matchesSearchBuffer(source, tab)) {
+        const version = tab.model.getVersionId();
+        const { uri, relative, revision, model } = tab;
+        targets.push({
+          uri,
+          relative,
+          tab,
+          source: model,
+          baseline: { revision },
+          read: () => invoke('read_workspace_file', { id, relative }),
+          edits: normalizeTextEdits(edits, model),
+          current: () =>
+            workspaceTab(relative) === tab &&
+            tab.model.getVersionId() === version &&
+            tab.revision === revision,
+        });
+      } else if (!tab && !source.tab) {
+        targets.push(
+          planClosedWorkspaceEdit(
+            source.snapshot,
+            edits,
+            source.read,
+            'this replacement',
+          ),
+        );
+      } else
+        throw new Error(
+          `The replacement target has changed: ${source.relative}.`,
+        );
+    }
+    const changed = targets.filter((target) => target.edits.length);
+    if (!changed.length) return;
+    try {
+      verify();
+      renderWorkspaceEditPreview(changed, true);
+      if (
+        (await dialogDecision(
+          element('workspace-edit-preview'),
+          updateWorkspaceEditOverflow,
+        )) !== 'apply'
+      )
+        return;
+      await recheckWorkspaceEditDisk(changed);
+      verify();
+      await commitWorkspaceEdit(active, changed, 'Project replacement');
+    } finally {
+      element('workspace-edit-files').replaceChildren();
+      if (model) editor.focus();
+    }
+  });
+}
+
+function requestIndexed(lease, method, params, signal) {
+  signal.throwIfAborted();
+  const send = () => request(lease.run.connection, method, params, signal);
+  if (
+    import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+    window.ironLeanTest.indexedRequest
+  )
+    return window.ironLeanTest.indexedRequest(method, params, signal, send);
+  return send();
+}
+
+function openDocumentSymbols() {
+  const source = model;
+  const lease = captureEditor(source);
+  if (!lease?.current() || !lease.run.capabilities?.documentSymbolProvider)
+    return;
+  return projectTransition((owner) =>
+    workbenchPicker.open({
+      title: 'Go to Symbol in File',
+      placeholder: 'Filter document symbols',
+      empty: 'No matching document symbols.',
+      current: () => transition === owner && lease.current(owner),
+      async lookup(query, signal) {
+        const symbols = await documentOutline.load(source, signal);
+        return outlinePicks(symbols, query.toLowerCase());
+      },
+      accept(item, current, commit) {
+        if (!current()) return false;
+        commit();
+        selectOutlineRange(item.range);
+        return true;
+      },
+    }),
+  );
+}
+
+function canOpenWorkspaceSymbols(owner = false) {
+  return (
+    permitsWorkbench(owner) &&
+    project?.trust === 'trusted' &&
+    active?.ready &&
+    !active.broken &&
+    active.capabilities?.workspaceSymbolProvider
+  );
+}
+
+function sourcePathLabel(path, root) {
+  return path.startsWith(root)
+    ? path.slice(root.length)
+    : path.split('/').at(-1);
+}
+
+function openWorkspaceSymbols() {
+  if (!canOpenWorkspaceSymbols()) return;
+  const run = active;
+  const { id, path } = project;
+  const root = `${path}/`;
+  const index = captureWorkspaceIndex(run);
+  return projectTransition((owner) => {
+    const lease = {
+      ...index,
+      id,
+      run,
+      current: () => transition === owner && index.current(),
+    };
+    return workbenchPicker.open({
+      title: 'Go to Workspace Symbol',
+      placeholder: 'Search Lean symbols',
+      prompt: 'Enter a Lean symbol name.',
+      empty: 'No matching workspace symbols.',
+      debounce: 160,
+      current: lease.current,
+      async lookup(query, canceled, current) {
+        const signal = AbortSignal.any([canceled, AbortSignal.timeout(12_000)]);
+        await waitForLeanIndex(
+          lease,
+          requestIndexed,
+          signal,
+          'The Lean source changed.',
+          true,
+        );
+        if (!current()) return [];
+        const reply = await requestIndexed(
+          lease,
+          'workspace/symbol',
+          { query },
+          signal,
+        );
+        return workspaceSymbols(reply, (path) => sourcePathLabel(path, root));
+      },
+      accept(item, current, commit) {
+        return revealDefinition({ ...lease, current }, item.uri, item.range, {
+          exact: true,
+          onActivate: commit,
+        });
+      },
+    });
+  });
+}
+
+function supportsNavigation(run, kind) {
+  const capabilities = run.capabilities;
+  return kind.supported
+    ? kind.supported(capabilities)
+    : Boolean(capabilities?.[kind.capability]);
+}
+
+async function startIndexedNavigation(kind, direction = kind.initialDirection) {
+  const source = captureNavigationOrigin(model, false);
+  if (!source || !supportsNavigation(source.run, kind)) return;
+  const index = captureWorkspaceIndex(source.run);
+  const intent = ++bottomIntent;
+  navigationResults.retireStale();
+  const root = `${project.path}/`;
+  const params = {
+    textDocument: { uri: source.uri },
+    position: toLspPosition(editor.getPosition()),
+  };
+  const lease = {
+    ...source,
+    ...index,
+    current: () =>
+      intent === bottomIntent && source.current() && index.current(),
+  };
+  const focusing = focusMainWindow();
+  if (focusing) await focusing;
+  if (!lease.current()) return;
+  dismissInfoviewMenu();
+  const send = (method, params, signal) =>
+    requestIndexed(lease, method, params, signal);
+  return navigationResults.start({
+    lease,
+    title: kind.title,
+    empty: kind.empty,
+    leaf: kind.leaf,
+    initialDirection: direction,
+    refresh:
+      kind.initialDirection &&
+      ((currentDirection) =>
+        void runAction(() => startIndexedNavigation(kind, currentDirection))),
+    directions: kind.directions,
+    labelPath: (path) => sourcePathLabel(path, root),
+    async load(signal) {
+      await waitForLeanIndex(
+        lease,
+        requestIndexed,
+        signal,
+        'The Lean source changed.',
+      );
+      if (!lease.current()) return [];
+      return kind.load(send, params, signal);
+    },
+    expand: kind.expand?.bind(null, send),
+  });
+}
+
+async function copyModuleName() {
+  const source = captureNavigationOrigin(model, false);
+  if (!source || !hasModuleHierarchy(source.run.capabilities)) return;
+  const index = captureWorkspaceIndex(source.run);
+  moduleCopy?.abort();
+  const copy = new AbortController();
+  moduleCopy = copy;
+  const signal = AbortSignal.any([copy.signal, AbortSignal.timeout(12_000)]);
+  const lease = {
+    ...source,
+    ...index,
+    current: () => moduleCopy === copy && source.current() && index.current(),
+  };
+  try {
+    await waitForLeanIndex(
+      lease,
+      requestIndexed,
+      signal,
+      'The Lean source changed.',
+    );
+    if (!lease.current()) return;
+    const module = await prepareModule(
+      (method, params, signal) => requestIndexed(lease, method, params, signal),
+      lease.uri,
+      signal,
+    );
+    if (!lease.current()) return;
+    if (!module)
+      throw new Error('No Lean module name is available for this file.');
+    await invoke('copy_module_name', {
+      id: lease.id,
+      session: lease.run.session,
+      name: module.item.name,
+    });
+    if (lease.current()) setStatus(`Copied module name ${module.item.name}`);
+  } catch (error) {
+    if (lease.current()) throw error;
+  } finally {
+    if (moduleCopy === copy) moduleCopy = undefined;
+  }
 }
 
 function toggleLeanInfoView() {
@@ -2765,9 +3662,9 @@ function setDockedPaneVisible(visible) {
   }
 }
 
-function canUseInfoViewDisplay(kind) {
+function canUseInfoViewDisplay(kind, owner = false) {
   return (
-    !transition &&
+    permitsWorkbench(owner) &&
     !infoview.pending &&
     !toolsBusy() &&
     project?.trust === 'trusted' &&
@@ -2801,6 +3698,10 @@ async function infoViewDisplay(kind) {
 }
 
 function updateControls() {
+  navigationResults.retireStale();
+  projectSearch.retireStale();
+  workbenchPicker.retireStale();
+  documentOutline.refresh();
   if (!menuReady) {
     element('welcome-open').disabled = true;
     return;
@@ -2810,54 +3711,10 @@ function updateControls() {
   if (infoview.detached) checked.push('view-detach-infoview');
   if (bottomView === 'output') checked.push('view-lean-output');
   if (bottomView === 'problems') checked.push('view-problems');
-  const find = FindController.get(editor)?.getState();
-  const enabled = [];
-  if (!transition && !installing)
-    enabled.push('file-open-project', 'file-close-window', 'quit-iron-lean');
-  if (!transition && !installing && !toolsBusy()) enabled.push('app-settings');
-  if (!transition) {
-    if (!infoview.pending)
-      enabled.push('view-lean-infoview', 'view-detach-infoview');
-    enabled.push('lean-find-symbol', 'lean-copy-symbol');
-    if (isEditableLeanSource(selected)) enabled.push('lean-insert-symbol');
-  }
-  if (!transition && selected) {
-    enabled.push('file-close-editor', 'edit-find');
-    if (!selected.readOnly && documents.canSave(selected))
-      enabled.push('file-save');
-    if (find?.isRevealed && find.searchString)
-      enabled.push('edit-find-next', 'edit-find-previous');
-    if (active?.capabilities?.definitionProvider && captureEditor(model))
-      enabled.push('go-definition');
-    if (unicodeInput.canConvert()) enabled.push('lean-convert-abbreviation');
-    if (!infoview.pending && active?.goals?.length && captureEditor(model))
-      enabled.push('lean-copy-proof-comment');
-    if (canUseInfoViewDisplay()) {
-      enabled.push(
-        'lean-show-goal',
-        'lean-toggle-all-messages',
-        'lean-toggle-live-updates',
-        'lean-toggle-pin',
-      );
-      if (canUseInfoViewDisplay('toggleExpectedType'))
-        enabled.push('lean-toggle-expected-type');
-    }
-  }
-  if (
-    !transition &&
-    documents.all().some((tab) => !tab.readOnly && documents.dirty(tab))
-  )
-    enabled.push('file-save-all');
-  if (!transition && project) {
-    enabled.push('view-lean-output', 'view-problems');
-    if (!toolsBusy() && canRequestLean())
-      enabled.push(
-        active?.ready && !active.broken ? 'lean-restart' : 'lean-start',
-      );
-    if (canStopLean()) enabled.push('lean-stop');
-    if (canRestartLeanFile(selected?.uri)) enabled.push('lean-restart-file');
-    if (canShowSetupError()) enabled.push('lean-show-setup-error');
-  }
+  const context = commandContext();
+  const enabled = Object.keys(commands).filter((id) =>
+    commandEnabled(id, context),
+  );
   const projection = JSON.stringify([enabled, checked]);
   if (projection !== fileMenuState) {
     fileMenuState = projection;
@@ -2867,9 +3724,10 @@ function updateControls() {
       checked,
     }).catch(displayOperationError);
   }
-  element('welcome-open').disabled = transition || installing;
-  element('problems-button').disabled = transition || !project;
-  element('output-button').disabled = transition || !project;
+  element('welcome-open').disabled = !enabled.includes('file-open-project');
+  element('problems-button').disabled = !enabled.includes('view-problems');
+  element('output-button').disabled = !enabled.includes('view-lean-output');
+  element('explorer-actions-button').disabled = transition || !project;
   renderLeanContext();
 }
 
@@ -2914,9 +3772,9 @@ function canRequestLean() {
   );
 }
 
-function canStopLean() {
+function canStopLean(owner = false) {
   return (
-    !transition &&
+    permitsWorkbench(owner) &&
     !toolsBusy() &&
     active?.ready &&
     !active.broken &&
@@ -2935,9 +3793,9 @@ function stopLean() {
   });
 }
 
-function canShowSetupError() {
+function canShowSetupError(owner = false) {
   return Boolean(
-    !transition &&
+    permitsWorkbench(owner) &&
       !infoview.pending &&
       !toolsBusy() &&
       !stopFailure &&
@@ -2960,9 +3818,9 @@ async function showSetupError() {
   }
 }
 
-function canRestartLeanFile(uri) {
+function canRestartLeanFile(uri, owner = false) {
   return (
-    !transition &&
+    permitsWorkbench(owner) &&
     !toolsBusy() &&
     project?.trust === 'trusted' &&
     active?.projectId === project.id &&
@@ -2984,6 +3842,7 @@ function restartLeanFile(uri) {
     run.open.delete(tab);
     context.clear();
     documents.advanceVersion(tab);
+    documentOutline.invalidate(tab.model);
     tab.model.tokenization.setSemanticTokens(null, false);
     resetFileAnnotations();
     try {
@@ -3156,60 +4015,263 @@ function renderLeanContext() {
   syncDetachedPresentation(proof, card);
 }
 
-async function editorAction(id) {
+function invokeEditorCommand(id, ...args) {
+  return editor.invokeWithinContext((accessor) =>
+    accessor.get(ICommandService).executeCommand(id, ...args),
+  );
+}
+
+async function editorAction(id, current = () => true) {
   if (!selected || transition) return;
   const focusing = focusMainWindow();
   if (focusing) await focusing;
-  if (!selected || transition) return;
+  if (!selected || transition || !current()) return;
   dismissInfoviewMenu();
   editor.focus();
-  return editor.getAction(id)?.run();
+  const action = editor.getAction(id);
+  return action ? action.run() : invokeEditorCommand(id);
 }
 
+async function sourceJump(capability, action) {
+  const lease = captureNavigationOrigin(model);
+  if (!lease?.run.capabilities?.[capability]) return;
+  const ownsIntent = reserveNavigation();
+  const current = () => ownsIntent() && lease.current();
+  return editorAction(action, current);
+}
+
+function permitsWorkbench(owner = false) {
+  return !transition || transition === owner;
+}
+const workbenchCommand = (run, when = () => true) => ({ run, when });
+const hasProject = () => Boolean(project);
+const hasTab = () => Boolean(selected);
+const hasFindQuery = ({ find }) =>
+  selected && find?.isRevealed && find.searchString;
+const canStart = () => project && !toolsBusy() && canRequestLean();
+const serverReady = () => active?.ready && !active.broken;
+const nativeClose = new Set([
+  'file-close-editor',
+  'file-close-window',
+  'quit-iron-lean',
+]);
 const commands = {
-  'app-settings': () =>
-    !transition &&
-    !installing &&
-    !toolsBusy() &&
-    editorSettings.open((dialog) =>
-      projectTransition(() => dialogDecision(dialog)),
-    ),
-  'file-open-project': () => openProject(),
-  'file-save': () => selected && !transition && saveTab(selected),
-  'file-save-all': () => !transition && saveAll(),
-  'file-close-editor': () => selected && closeTab(selected),
-  'edit-find': () => editorAction('actions.find'),
-  'edit-find-next': () => editorAction('editor.action.nextMatchFindAction'),
-  'edit-find-previous': () =>
-    editorAction('editor.action.previousMatchFindAction'),
-  'go-definition': () =>
-    captureEditor(model) && editorAction('editor.action.revealDefinition'),
-  'view-lean-output': () => toggleBottomPanel('output'),
-  'view-problems': () => toggleBottomPanel('problems'),
-  'view-lean-infoview': toggleLeanInfoView,
-  'view-detach-infoview': toggleDetachedInfoView,
-  'lean-start': requestLean,
-  'lean-restart': requestLean,
-  'lean-stop': stopLean,
-  'lean-restart-file': () => restartLeanFile(selected?.uri),
-  'lean-show-setup-error': showSetupError,
-  'lean-show-goal': () => infoViewDisplay('showGoal'),
-  'lean-toggle-all-messages': () => infoViewDisplay('toggleAllMessages'),
-  'lean-toggle-expected-type': () => infoViewDisplay('toggleExpectedType'),
-  'lean-toggle-live-updates': () => infoViewDisplay('togglePaused'),
-  'lean-toggle-pin': () => infoViewDisplay('togglePin'),
-  'lean-copy-proof-comment': copyProofComment,
-  'lean-convert-abbreviation': () =>
-    !transition && unicodeInput.canConvert() && unicodeInput.convert(),
-  'lean-find-symbol': () => openSymbolPicker('find'),
-  'lean-insert-symbol': () => openSymbolPicker('insert'),
-  'lean-copy-symbol': () => openSymbolPicker('copy'),
+  'app-settings': workbenchCommand(
+    () =>
+      editorSettings.open((dialog) =>
+        projectTransition(() => dialogDecision(dialog)),
+      ),
+    () => !installing && !toolsBusy(),
+  ),
+  'file-open-project': workbenchCommand(
+    () => openProject(),
+    () => !installing,
+  ),
+  'file-save': workbenchCommand(
+    () => saveTab(selected),
+    () => selected && !selected.readOnly && documents.canSave(selected),
+  ),
+  'file-save-all': workbenchCommand(
+    () => saveAll(),
+    () => documents.all().some((tab) => !tab.readOnly && documents.dirty(tab)),
+  ),
+  'file-close-editor': workbenchCommand(() => closeTab(selected), hasTab),
+  'file-close-window': workbenchCommand(undefined, () => !installing),
+  'quit-iron-lean': workbenchCommand(undefined, () => !installing),
+  'edit-find': workbenchCommand(() => editorAction('actions.find'), hasTab),
+  'edit-find-files': workbenchCommand(showProjectSearch, hasProject),
+  'edit-find-next': workbenchCommand(
+    () => editorAction('editor.action.nextMatchFindAction'),
+    hasFindQuery,
+  ),
+  'edit-find-previous': workbenchCommand(
+    () => editorAction('editor.action.previousMatchFindAction'),
+    hasFindQuery,
+  ),
+  ...Object.fromEntries(
+    Object.entries(sourceJumps).map(([id, [capability, action]]) => [
+      id,
+      workbenchCommand(
+        () => sourceJump(capability, action),
+        ({ synchronized }) => synchronized && active.capabilities?.[capability],
+      ),
+    ]),
+  ),
+  ...Object.fromEntries(
+    Object.entries(indexedNavigation).map(([id, kind]) => [
+      id,
+      workbenchCommand(
+        () => startIndexedNavigation(kind),
+        ({ source }) => source && supportsNavigation(active, kind),
+      ),
+    ]),
+  ),
+  'go-copy-module-name': workbenchCommand(
+    copyModuleName,
+    ({ source }) => source && hasModuleHierarchy(active.capabilities),
+  ),
+  'go-document-symbol': workbenchCommand(
+    openDocumentSymbols,
+    ({ synchronized }) =>
+      synchronized && active.capabilities?.documentSymbolProvider,
+  ),
+  'go-workspace-symbol': workbenchCommand(openWorkspaceSymbols, ({ owner }) =>
+    canOpenWorkspaceSymbols(owner),
+  ),
+  'go-file': workbenchCommand(openQuickFile, hasProject),
+  'view-lean-output': workbenchCommand(
+    () => toggleBottomPanel('output'),
+    hasProject,
+  ),
+  'view-problems': workbenchCommand(
+    () => toggleBottomPanel('problems'),
+    hasProject,
+  ),
+  'view-lean-infoview': workbenchCommand(
+    toggleLeanInfoView,
+    () => !infoview.pending,
+  ),
+  'view-detach-infoview': workbenchCommand(
+    toggleDetachedInfoView,
+    () => !infoview.pending,
+  ),
+  'view-command-palette': workbenchCommand(openCommandPalette),
+  'lean-start': workbenchCommand(
+    requestLean,
+    () => canStart() && !serverReady(),
+  ),
+  'lean-restart': workbenchCommand(
+    requestLean,
+    () => canStart() && serverReady(),
+  ),
+  'lean-stop': workbenchCommand(stopLean, ({ owner }) => canStopLean(owner)),
+  'lean-restart-file': workbenchCommand(
+    () => restartLeanFile(selected?.uri),
+    ({ owner }) => canRestartLeanFile(selected?.uri, owner),
+  ),
+  'lean-show-setup-error': workbenchCommand(showSetupError, ({ owner }) =>
+    canShowSetupError(owner),
+  ),
+  ...Object.fromEntries(
+    [
+      ['lean-show-goal', 'showGoal'],
+      ['lean-toggle-all-messages', 'toggleAllMessages'],
+      ['lean-toggle-expected-type', 'toggleExpectedType'],
+      ['lean-toggle-live-updates', 'togglePaused'],
+      ['lean-toggle-pin', 'togglePin'],
+    ].map(([id, kind]) => [
+      id,
+      workbenchCommand(
+        () => infoViewDisplay(kind),
+        ({ owner }) => canUseInfoViewDisplay(kind, owner),
+      ),
+    ]),
+  ),
+  'lean-copy-proof-comment': workbenchCommand(
+    copyProofComment,
+    ({ synchronized }) =>
+      synchronized && !infoview.pending && active.goals?.length,
+  ),
+  'lean-convert-abbreviation': workbenchCommand(
+    () => unicodeInput.convert(),
+    () => selected && unicodeInput.canConvert(),
+  ),
+  'lean-find-symbol': workbenchCommand(() => openSymbolPicker('find')),
+  'lean-insert-symbol': workbenchCommand(
+    () => openSymbolPicker('insert'),
+    () => isEditableLeanSource(selected),
+  ),
+  'lean-copy-symbol': workbenchCommand(() => openSymbolPicker('copy')),
+  'editor-rename': workbenchCommand(
+    () => editorAction('editor.action.rename'),
+    ({ source }) =>
+      source && active.capabilities?.renameProvider?.prepareProvider,
+  ),
 };
+
+function commandContext(owner = false) {
+  const allowed = permitsWorkbench(owner);
+  const source = allowed && captureNavigationOrigin(model, false, owner);
+  return {
+    owner,
+    allowed,
+    source,
+    synchronized: source && synchronizedLeanDocument(source.run, selected),
+    find: FindController.get(editor)?.getState(),
+  };
+}
+
+function commandEnabled(id, context = commandContext()) {
+  return (
+    context.allowed &&
+    Object.hasOwn(commands, id) &&
+    Boolean(commands[id].when(context))
+  );
+}
+
+function dispatchWorkbenchCommand(id, viaNative = false) {
+  if (!menuReady || !commandEnabled(id)) return;
+  const command = commands[id];
+  if (!viaNative && nativeClose.has(id))
+    return runAction(() => invoke('request_workbench_close', { action: id }));
+  if (command.run) return runAction(command.run);
+}
+
+async function openCommandPalette() {
+  let chosen;
+  await projectTransition((owner) =>
+    workbenchPicker.open({
+      title: 'Command Palette',
+      placeholder: 'Type a command',
+      empty: 'No matching commands.',
+      acceptLabel: 'Run',
+      current: () => transition === owner,
+      lookup(query) {
+        const context = commandContext(owner);
+        const needle = query.toLowerCase();
+        return Object.entries(commandCatalog)
+          .filter(
+            ([id, { title }]) =>
+              id !== 'view-command-palette' &&
+              (title.toLowerCase().includes(needle) || id.includes(needle)),
+          )
+          .sort((a, b) => a[1].title.localeCompare(b[1].title))
+          .map(([id, { title, shortcut }]) => {
+            const enabled = commandEnabled(id, context);
+            const detail = [
+              shortcut,
+              customShortcuts[id]?.join(' '),
+              !enabled && 'Unavailable',
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            return { id, label: title, detail, enabled };
+          });
+      },
+      accept(item, current, commit) {
+        if (!current() || !commandEnabled(item.id, commandContext(owner)))
+          return false;
+        chosen = item.id;
+        commit();
+        return true;
+      },
+    }),
+  );
+  if (chosen) return dispatchWorkbenchCommand(chosen);
+}
+
+async function loadCommandCatalog() {
+  commandCatalog = await invoke('workbench_commands');
+  commandCatalog['editor-rename'] = { title: 'Rename Symbol…', shortcut: 'F2' };
+  commandCatalog['lean-convert-abbreviation'].shortcut = 'Tab';
+  for (const id of ['lean-insert-symbol', 'lean-copy-symbol'])
+    commandCatalog[id].shortcut = 'Alt+Cmd+\\';
+  await editorSettings.load();
+}
 
 void Promise.all([
   appWindow.listen('file-command', ({ payload }) => {
-    if (menuReady && Object.hasOwn(commands, payload))
-      void runAction(commands[payload]);
+    void dispatchWorkbenchCommand(payload, true);
   }),
   appWindow.listen(
     'infoview-from-detached',
@@ -3226,14 +4288,32 @@ void Promise.all([
   appWindow.listen('infoview-window-closed', ({ payload }) =>
     infoview.closed(payload),
   ),
-  editorSettings.load(),
+  loadCommandCatalog(),
 ])
   .then(() => {
     menuReady = true;
     updateControls();
   })
   .catch(displayOperationError);
-action('welcome-open', commands['file-open-project']);
+element('welcome-open').addEventListener(
+  'click',
+  () => void dispatchWorkbenchCommand('file-open-project'),
+);
+action('explorer-actions-button', () => explorerActions());
+for (const event of ['contextmenu', 'keydown']) {
+  element('files').addEventListener(event, (event) => {
+    if (
+      event.type === 'keydown' &&
+      (event.key !== 'F10' || !event.shiftKey || event.isComposing)
+    )
+      return;
+    if (transition || !project) return;
+    const target = event.target.closest('[data-file], summary[data-folder]');
+    event.preventDefault();
+    target?.focus();
+    void runAction(() => explorerActions(target));
+  });
+}
 element('dismiss-operation-error').addEventListener(
   'click',
   dismissOperationError,
@@ -3255,18 +4335,22 @@ window.addEventListener(
     )
       return;
     event.preventDefault();
-    void runAction(() =>
-      openSymbolPicker(
-        editor.hasTextFocus() && isEditableLeanSource(selected)
-          ? 'insert'
-          : 'copy',
-      ),
+    void dispatchWorkbenchCommand(
+      editor.hasTextFocus() && isEditableLeanSource(selected)
+        ? 'lean-insert-symbol'
+        : 'lean-copy-symbol',
     );
   },
   { capture: true },
 );
-action('problems-button', commands['view-problems']);
-action('output-button', commands['view-lean-output']);
+element('problems-button').addEventListener(
+  'click',
+  () => void dispatchWorkbenchCommand('view-problems'),
+);
+element('output-button').addEventListener(
+  'click',
+  () => void dispatchWorkbenchCommand('view-lean-output'),
+);
 FindController.get(editor)?.getState().onFindReplaceStateChange(updateControls);
 
 appearance.addEventListener('change', () => syncDetachedPresentation());

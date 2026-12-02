@@ -8,6 +8,10 @@ export function hasEditHistory(resource) {
   return past.length > 0 || future.length > 0;
 }
 
+export function clearUndoHistory(resource) {
+  StandaloneServices.get(IUndoRedoService).removeElements(resource);
+}
+
 function pushUndoEntry(history, model, entry, group) {
   if (model.getInitialUndoRedoSnapshot() === null) {
     model._overwriteInitialUndoRedoSnapshot(history.createSnapshot(model.uri));
@@ -28,7 +32,12 @@ export function recordGroupedEOLChange(model, eol, selection, group) {
   pushUndoEntry(StandaloneServices.get(IUndoRedoService), model, undo, group);
 }
 
-export function editWorkspaceBuffers(targets, editor, beforeEdit) {
+export function editWorkspaceBuffers(
+  targets,
+  editor,
+  beforeEdit,
+  label = 'Lean workspace edit',
+) {
   const history = StandaloneServices.get(IUndoRedoService);
   const view = editor.saveViewState();
   const applied = [];
@@ -37,7 +46,7 @@ export function editWorkspaceBuffers(targets, editor, beforeEdit) {
       beforeEdit?.(index);
       const active = model === editor.getModel();
       const undo = new SingleModelEditStackElement(
-        'Lean workspace edit',
+        label,
         'undoredo.textBufferEdit',
         model,
         active ? editor.getSelections() : null,

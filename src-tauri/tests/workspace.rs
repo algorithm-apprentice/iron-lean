@@ -1,4 +1,4 @@
-use iron_lean::workspace::Workspace;
+use iron_lean::workspace::{FileChange, Workspace};
 use std::{fs, os::unix::fs::symlink};
 
 fn fixture() -> (tempfile::TempDir, Workspace) {
@@ -31,6 +31,101 @@ fn opens_and_saves_a_single_admitted_snapshot() {
     assert!(workspace
         .save(&first.relative, &first.revision, "-- stale\n")
         .is_err());
+}
+
+#[test]
+fn admits_created_folders_and_moves_only_the_reviewed_file() {
+    let (_dir, workspace) = fixture();
+    workspace
+        .apply_file_change(
+            FileChange::CreateFolder {
+                path: "Notes".into(),
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(Workspace::open(workspace.root())
+        .unwrap()
+        .folders()
+        .unwrap()
+        .contains(&"Notes".into()));
+    workspace
+        .apply_file_change(
+            FileChange::CreateFile {
+                path: "Notes/Guide.md".into(),
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(workspace.read("Notes/Guide.md").unwrap().text, "");
+    let source = workspace.read("Sources é/Main.lean").unwrap();
+    let change = |destination: &str, expected: &str| FileChange::Move {
+        source: source.relative.clone(),
+        destination: destination.into(),
+        expected: expected.into(),
+    };
+    assert!(workspace
+        .apply_file_change(change("Notes/Guide.md", &source.revision), &[])
+        .is_err());
+    assert!(workspace
+        .apply_file_change(change("Notes/Copy.lean", "stale"), &[])
+        .is_err());
+    assert!(workspace
+        .apply_file_change(change("lakefile.lean", &source.revision), &[])
+        .is_err());
+    workspace
+        .apply_file_change(change("Notes/Copy.lean", &source.revision), &[])
+        .unwrap();
+    assert!(workspace.read(&source.relative).is_err());
+    assert_eq!(workspace.read("Notes/Copy.lean").unwrap().text, source.text);
+}
+
+#[test]
+fn a_missing_indexed_file_still_claims_aliases_of_its_path() {
+    let (_directory, first) = fixture();
+    let root = first.root();
+    fs::write(root.join("Claimed.lean"), "def claimed := 1").unwrap();
+    let alias = root.join("claimed.lean");
+    if !alias.exists() {
+        return;
+    }
+    let workspace = Workspace::open(root).unwrap();
+    fs::remove_file(root.join("Claimed.lean")).unwrap();
+    let source = workspace.read("Sources é/Main.lean").unwrap();
+    assert!(workspace
+        .apply_file_change(
+            FileChange::Move {
+                source: source.relative.clone(),
+                destination: "claimed.lean".into(),
+                expected: source.revision,
+            },
+            &[]
+        )
+        .is_err());
+    assert_eq!(workspace.read(&source.relative).unwrap().text, source.text);
+    assert!(!alias.exists());
+}
+
+#[test]
+fn a_nonindexed_open_recovery_path_claims_its_unicode_aliases() {
+    let (_directory, workspace) = fixture();
+    let original = workspace.root().join("Sources é/ς.lean");
+    let destination = workspace.root().join("Sources é/σ.lean");
+    fs::write(&original, "old path").unwrap();
+    let aliases = destination.exists();
+    fs::remove_file(original).unwrap();
+    if !aliases {
+        return;
+    }
+    let reserve = ["Sources é/ς.lean".to_owned()];
+    assert!(workspace.read(&reserve[0]).is_err());
+    let create = || FileChange::CreateFile {
+        path: "Sources é/σ.lean".into(),
+    };
+    assert!(workspace.apply_file_change(create(), &reserve).is_err());
+    assert!(!destination.exists());
+    workspace.apply_file_change(create(), &[]).unwrap();
+    assert!(destination.exists());
 }
 
 #[test]

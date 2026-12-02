@@ -1,3 +1,4 @@
+import { validateShortcuts } from './keyboard-shortcuts.mjs';
 import {
   defaultUnicodePreferences,
   validateUnicodePreferences,
@@ -369,6 +370,7 @@ export function defaultEditorPreferences() {
     proof: defaultProofPreferences(),
     infoview: {},
     server: defaultServerPreferences(),
+    shortcuts: {},
   };
 }
 
@@ -388,5 +390,8 @@ export function parseEditorPreferences(record) {
     server: Object.hasOwn(parsed, 'server')
       ? validateServerPreferences(parsed.server)
       : defaultServerPreferences(),
+    shortcuts: Object.hasOwn(parsed, 'shortcuts')
+      ? validateShortcuts(parsed.shortcuts)
+      : {},
   };
 }

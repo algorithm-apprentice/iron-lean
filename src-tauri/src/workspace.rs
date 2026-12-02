@@ -13,6 +13,9 @@ use std::{
 };
 use tauri::Url;
 
+mod file_changes;
+pub use file_changes::{FileChange, FileOutcome};
+
 type Identity = (u64, u64);
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub const CONFIGURATION_FILES: [&str; 4] = [
@@ -105,7 +108,15 @@ fn parts(relative: &str) -> io::Result<Vec<&str>> {
 }
 
 fn excluded(name: &str) -> bool {
-    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".lake")
+    name.eq_ignore_ascii_case(".git")
+        || name.eq_ignore_ascii_case(".lake")
+        || name.to_ascii_lowercase().starts_with(".iron-lean-trash-")
+}
+
+fn editable_file_name(name: &str) -> bool {
+    [".lean", ".md", ".markdown", ".lean4markdown"]
+        .iter()
+        .any(|extension| name.ends_with(extension))
 }
 
 fn regular(file: &File) -> io::Result<Metadata> {
@@ -122,6 +133,7 @@ fn regular(file: &File) -> io::Result<Metadata> {
 struct Entry {
     parents: Vec<Identity>,
     file: Identity,
+    directory: bool,
 }
 
 #[derive(Serialize)]
@@ -275,7 +287,16 @@ impl Workspace {
             if kind.is_dir() {
                 let child = open_at(directory, &name, libc::O_DIRECTORY)?;
                 let mut ancestors = parents.to_vec();
-                ancestors.push(identity(&child.metadata()?));
+                let id = identity(&child.metadata()?);
+                entries.insert(
+                    relative.clone(),
+                    Entry {
+                        parents: parents.to_vec(),
+                        file: id,
+                        directory: true,
+                    },
+                );
+                ancestors.push(id);
                 Self::scan(
                     &item.path(),
                     &child,
@@ -283,11 +304,7 @@ impl Workspace {
                     &ancestors,
                     entries,
                 )?;
-            } else if kind.is_file()
-                && [".lean", ".md", ".markdown", ".lean4markdown"]
-                    .iter()
-                    .any(|extension| name.ends_with(extension))
-            {
+            } else if kind.is_file() && editable_file_name(&name) {
                 let file = open_at(directory, &name, libc::O_NONBLOCK)?;
                 if let Ok(info) = regular(&file) {
                     entries.insert(
@@ -295,6 +312,7 @@ impl Workspace {
                         Entry {
                             parents: parents.to_vec(),
                             file: identity(&info),
+                            directory: false,
                         },
                     );
                 }
@@ -370,18 +388,30 @@ impl Workspace {
     }
 
     pub fn files(&self) -> io::Result<Vec<String>> {
+        self.list_paths(false)
+    }
+
+    pub fn folders(&self) -> io::Result<Vec<String>> {
+        self.list_paths(true)
+    }
+
+    fn list_paths(&self, directory: bool) -> io::Result<Vec<String>> {
         let mut files: Vec<_> = self
             .entries
             .lock()
             .map_err(|_| invalid("Project state is unavailable."))?
-            .keys()
-            .cloned()
+            .iter()
+            .filter(|(_, entry)| entry.directory == directory)
+            .map(|(path, _)| path.clone())
             .collect();
         files.sort();
         Ok(files)
     }
 
-    fn resolve(&self, relative: &str) -> io::Result<(File, Vec<Identity>, File)> {
+    fn resolve_parent<'path>(
+        &self,
+        relative: &'path str,
+    ) -> io::Result<(File, Vec<Identity>, &'path str)> {
         self.verify_root()?;
         let parts = parts(relative)?;
         let (leaf, parents) = parts.split_last().unwrap();
@@ -391,6 +421,11 @@ impl Workspace {
             dir = open_at(&dir, parent, libc::O_DIRECTORY)?;
             identities.push(identity(&dir.metadata()?));
         }
+        Ok((dir, identities, leaf))
+    }
+
+    fn resolve(&self, relative: &str) -> io::Result<(File, Vec<Identity>, File)> {
+        let (dir, identities, leaf) = self.resolve_parent(relative)?;
         let file = open_at(&dir, leaf, libc::O_NONBLOCK)?;
         Ok((dir, identities, file))
     }
@@ -404,7 +439,9 @@ impl Workspace {
         let info = regular(&file)?;
         let (canonical, _) = entries
             .iter()
-            .find(|(_, entry)| entry.file == identity(&info) && entry.parents == parents)
+            .find(|(_, entry)| {
+                !entry.directory && entry.file == identity(&info) && entry.parents == parents
+            })
             .ok_or_else(|| {
                 invalid("The file was not admitted or was replaced. Reopen the project.")
             })?;

@@ -220,7 +220,7 @@ func verifyProofSettingsAccessibility(pid: pid_t) throws {
     print("The macOS accessibility tree exposes both labeled proof settings.")
 }
 
-func selectMenuItem(pid: pid_t, menu: String, title: String) throws {
+func selectMenuItem(pid: pid_t, menu: String, title: String, inspectJumps: Bool = false) throws {
     guard AXIsProcessTrusted(), let running = NSRunningApplication(processIdentifier: pid) else {
         throw CheckFailure(message: "The test app and macOS Accessibility permission are required.")
     }
@@ -230,16 +230,57 @@ func selectMenuItem(pid: pid_t, menu: String, title: String) throws {
         find(app, title: menu, role: "AXMenuBarItem")
     }
     try press(menuItem)
+    if inspectJumps {
+        let entries = try eventually("The Go menu did not expose its items.") {
+            let menus: [AXUIElement] = attribute(menuItem, "AXChildren") ?? []
+            let entries = menus.flatMap { attribute($0, "AXChildren") ?? [] as [AXUIElement] }
+            return entries.isEmpty ? nil : entries
+        }
+        let labels = entries.map { attribute($0, "AXTitle") as String? }
+        let symbols = ["Go to Definition", "Go to Declaration", "Go to Type Definition"]
+        guard let index = labels.firstIndex(of: symbols[0]),
+              Array(labels.dropFirst(index).prefix(symbols.count)) == symbols.map(Optional.some),
+              (attribute(entries[index], "AXMenuItemCmdVirtualKey") as Int?) == 111,
+              entries.dropFirst(index + 1).prefix(2).allSatisfy({ item in
+                  (attribute(item, "AXMenuItemCmdVirtualKey") as Int? ?? 0) == 0 &&
+                  (attribute(item, "AXMenuItemCmdChar") as String? ?? "").isEmpty
+              }) else {
+            throw CheckFailure(message: "Go menu labels, order, or accelerators differ: \(labels)")
+        }
+    }
     let item = try eventually("\(title) was not in the native \(menu) menu.") {
         find(menuItem, title: title, role: "AXMenuItem").flatMap {
             (attribute($0, "AXEnabled") as Bool?) == true ? $0 : nil
+        }
+    }
+    if title == "Find All References" {
+        let modifiers: Int = attribute(item, "AXMenuItemCmdModifiers") ?? 0
+        guard (attribute(item, "AXMenuItemCmdVirtualKey") as Int?) == 111,
+              modifiers & 1 == 1, modifiers & 8 == 8 else {
+            throw CheckFailure(message: "Find All References does not expose Shift-F12.")
+        }
+    }
+    if title == "Command Palette…" {
+        let modifiers: Int = attribute(item, "AXMenuItemCmdModifiers") ?? 0
+        let character: String = attribute(item, "AXMenuItemCmdChar") ?? ""
+        guard character.lowercased() == "p", modifiers & 1 == 1, modifiers & 8 == 0 else {
+            throw CheckFailure(message: "Command Palette does not expose Shift-Command-P.")
         }
     }
     try press(item)
 }
 
 do {
-    if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--proof-settings-ax",
+    if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--go-jump-menu",
+       let pid = pid_t(CommandLine.arguments[2]) {
+        try selectMenuItem(pid: pid, menu: "Go", title: CommandLine.arguments[3], inspectJumps: true)
+    } else if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--references-menu",
+              let pid = pid_t(CommandLine.arguments[2]) {
+        try selectMenuItem(pid: pid, menu: "Go", title: "Find All References")
+    } else if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--command-palette-menu",
+              let pid = pid_t(CommandLine.arguments[2]) {
+        try selectMenuItem(pid: pid, menu: "View", title: "Command Palette…")
+    } else if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--proof-settings-ax",
        let pid = pid_t(CommandLine.arguments[2]) {
         try verifyProofSettingsAccessibility(pid: pid)
     } else if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--toggle-infoview-menu",

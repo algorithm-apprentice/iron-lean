@@ -25,6 +25,7 @@ export function bindEditorSettings(
   applyInfoview,
   applyServer = () => {},
   serverStatus = () => ({}),
+  shortcuts,
 ) {
   let current = defaultEditorPreferences();
   let record = null;
@@ -169,9 +170,11 @@ export function bindEditorSettings(
             }),
             infoview: readInfoview(),
             server: readServer(),
+            shortcuts: shortcuts.read(),
           };
       const previous = current;
       await commit(next, reset);
+      shortcuts.load(next.shortcuts);
       if (
         reset ||
         JSON.stringify(previous.unicode) !== JSON.stringify(next.unicode) ||
@@ -224,7 +227,9 @@ export function bindEditorSettings(
     async load() {
       try {
         record = await invoke('load_preferences');
-        current = parseEditorPreferences(record);
+        const loaded = parseEditorPreferences(record);
+        shortcuts.load(loaded.shortcuts);
+        current = loaded;
         apply(current);
         applyInfoview(current.infoview, { startup: true });
         applyServer(current.server, { startup: true });
@@ -246,6 +251,7 @@ export function bindEditorSettings(
           'Wait for InfoView defaults to finish saving before opening Settings.',
         );
       const { unicode, proof, server } = current;
+      shortcuts.open(current.shortcuts);
       field('enabled').checked = unicode.enabled;
       field('leader').value = unicode.leader;
       field('languages').value = unicode.languages.join(', ');
