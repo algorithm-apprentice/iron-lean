@@ -15,6 +15,11 @@ func inputID(_ source: TISInputSource) -> String? {
 
 func currentInput() -> TISInputSource { TISCopyCurrentKeyboardInputSource().takeRetainedValue() }
 
+let navigationShortcuts: [String: (CGKeyCode, CGEventFlags)] = [
+    "--find-references": (CGKeyCode(kVK_F12), [.maskShift]),
+    "--command-palette": (CGKeyCode(kVK_ANSI_P), [.maskCommand, .maskShift]),
+]
+
 func exerciseComposition(pid: pid_t, mode: String?) throws {
     struct Failure: LocalizedError {
         let errorDescription: String?
@@ -23,10 +28,15 @@ func exerciseComposition(pid: pid_t, mode: String?) throws {
     guard let app = NSRunningApplication(processIdentifier: pid), CGPreflightPostEventAccess() else {
         throw Failure("The disposable test app and macOS event-posting permission are required.")
     }
-    app.activate()
-    let deadline = Date().addingTimeInterval(4)
-    while NSWorkspace.shared.frontmostApplication?.processIdentifier != pid && Date() < deadline {
-        RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+    let navigationShortcut = mode.flatMap { navigationShortcuts[$0] }
+    // The navigation test has already checked which window is key. Activating
+    // the application here could change that window before the shortcut runs.
+    if navigationShortcut == nil {
+        app.activate()
+        let deadline = Date().addingTimeInterval(4)
+        while NSWorkspace.shared.frontmostApplication?.processIdentifier != pid && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+        }
     }
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
         throw Failure("The disposable test window did not receive focus.")
@@ -43,6 +53,7 @@ func exerciseComposition(pid: pid_t, mode: String?) throws {
         }
         RunLoop.current.run(until: Date().addingTimeInterval(0.2))
     }
+    if let (code, flags) = navigationShortcut { try send(code, flags: flags); return }
     if mode == "--tab" { try send(48); return }
     if mode == "--page-down" { try send(121); return }
     if mode == "--f2" { try send(120); return }
@@ -67,9 +78,10 @@ func exerciseComposition(pid: pid_t, mode: String?) throws {
 }
 
 let mode = CommandLine.arguments.dropFirst(2).first
+let modes = ["--tab", "--page-down", "--f2", "--escape", "--enter", "--restart-file", "--toggle-all-messages"] + navigationShortcuts.keys.sorted()
 guard [2, 3].contains(CommandLine.arguments.count), let pid = pid_t(CommandLine.arguments[1]),
-      mode == nil || ["--tab", "--page-down", "--f2", "--escape", "--enter", "--restart-file", "--toggle-all-messages"].contains(mode ?? "") else {
-    fail("Usage: swift ime.swift <test app PID> [--tab|--page-down|--f2|--escape|--enter|--restart-file|--toggle-all-messages]")
+      mode.map(modes.contains) ?? true else {
+    fail("Usage: swift ime.swift <test app PID> [\(modes.joined(separator: "|"))]")
 }
 do { try exerciseComposition(pid: pid, mode: mode) }
 catch { fail(error.localizedDescription) }

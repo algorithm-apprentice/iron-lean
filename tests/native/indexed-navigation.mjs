@@ -283,6 +283,7 @@ export async function verifyIndexedNavigation({
   clickFile,
   capture,
   appPid,
+  switchWindow,
 }) {
   const rows = () =>
     js(`return Array.from(document.querySelectorAll('#navigation-results .navigation-location'))
@@ -338,6 +339,22 @@ export async function verifyIndexedNavigation({
     menu,
     (items) => items['go-references'] && items['go-call-hierarchy'],
   );
+  if (process.argv.includes('--indexed-navigation-focus')) {
+    await origin();
+    await eventually(
+      'The origin can use Show Goal to restore detached focus',
+      menu,
+      (items) => items['lean-show-goal'],
+    );
+    await verifyDetachedNavigationFocus({
+      js,
+      dispatch,
+      menu,
+      eventually,
+      appPid,
+      switchWindow,
+    });
+  }
   await open('Sources/NavBase.lean');
   await origin();
   await js(
@@ -727,5 +744,97 @@ export async function verifyIndexedNavigation({
   );
   console.log(
     'Indexed references and call hierarchy, stale result ownership, and compact layout passed.',
+  );
+}
+
+async function verifyDetachedNavigationFocus({
+  js,
+  dispatch,
+  menu,
+  eventually,
+  appPid,
+  switchWindow,
+}) {
+  const detached = 'infoview';
+  const main = 'main';
+  const focus = () => js('return document.hasFocus();');
+
+  await dispatch('view-detach-infoview');
+  await eventually(
+    'InfoView detaches',
+    () => js('return window.ironLeanTest.infoviewPresentation();'),
+    (presentation) => presentation === 'detached',
+  );
+  const keys = [
+    [
+      'Shift-F12',
+      '--find-references',
+      '#navigation-results',
+      '#navigation-heading',
+      'References',
+    ],
+    [
+      'Shift-Command-P',
+      '--command-palette',
+      '#workbench-picker',
+      '#workbench-picker input',
+      'Command Palette',
+    ],
+  ];
+  for (const [index, [label, key, surface, target, title]] of keys.entries()) {
+    if (index > 0) await dispatch('lean-show-goal');
+    await switchWindow(detached);
+    await eventually(
+      `Detached InfoView is the key window before ${label}`,
+      focus,
+      Boolean,
+    );
+    await switchWindow(main);
+    assert.equal(await focus(), false);
+
+    execFileSync(
+      '/usr/bin/swift',
+      [
+        fileURLToPath(new URL('./ime.swift', import.meta.url)),
+        String(appPid),
+        key,
+      ],
+      { stdio: 'inherit' },
+    );
+    await eventually(
+      `${label} focuses ${title} in the main window`,
+      () =>
+        js(
+          `const [surfaceSelector, focusSelector] = arguments;
+        const view = document.querySelector(surfaceSelector);
+        return { visible: view instanceof HTMLDialogElement ? view.open : !view.hidden,
+          title: view.querySelector('h2').textContent,
+          focused: document.hasFocus(),
+          target: document.activeElement.matches(focusSelector) };`,
+          surface,
+          target,
+        ),
+      (state) =>
+        state.visible && state.title === title && state.focused && state.target,
+    );
+    await js(
+      `const view = document.querySelector(arguments[0]);
+      if (view instanceof HTMLDialogElement) view.close();
+      else view.querySelector('#close-navigation').click();`,
+      surface,
+    );
+  }
+  await eventually(
+    'The palette releases the workbench transition',
+    menu,
+    (items) => items['view-detach-infoview'],
+  );
+  await dispatch('view-detach-infoview');
+  await eventually(
+    'The workbench retains focus when InfoView docks again',
+    () =>
+      js(`return document.hasFocus() && Boolean(document.activeElement.closest('#editor')) &&
+      window.ironLeanTest.infoviewPresentation().startsWith('docked-');`),
+    Boolean,
   );
 }

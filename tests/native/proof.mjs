@@ -1143,6 +1143,8 @@ try {
       clickFile,
       capture,
       appPid: app.pid,
+      switchWindow: (handle) =>
+        webdriver(`/session/${session}/window`, { handle }),
     });
   } else if (moduleNavigationOnly) {
     await verifyModuleNavigation({
