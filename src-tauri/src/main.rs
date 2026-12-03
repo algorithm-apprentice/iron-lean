@@ -11,7 +11,10 @@ use iron_lean::{
     lake_reported_fallback,
     preferences::Preferences,
     probe_lean_short_version,
-    project_toolchain::installed_project_toolchains,
+    project_toolchain::{
+        installed_project_toolchains, published_project_toolchains, PublishedToolchain,
+        MAX_RELEASE_CATALOG_BYTES,
+    },
     startup_log::read_startup_log,
     validate_server_options,
     workspace::{
@@ -316,31 +319,80 @@ async fn list_project_toolchains(
     validate_server_options(&[], &env_path_extensions).map_err(|error| error.to_string())?;
     let elan = find_elan(&env_path_extensions)?;
     let mut command = tokio::process::Command::new(elan);
+    command.args(["toolchain", "list"]);
+    if let Some(path) = extended_path(env::var_os("PATH").as_deref(), None, &env_path_extensions) {
+        command.env("PATH", path);
+    }
+    let output = bounded_tool_output(
+        command,
+        65_536,
+        Duration::from_secs(4),
+        "Listing installed Lean versions",
+    )
+    .await?;
+    let text = std::str::from_utf8(&output).map_err(|error| error.to_string())?;
+    Ok(installed_project_toolchains(text))
+}
+
+#[tauri::command]
+async fn list_published_toolchains(window: WebviewWindow) -> Result<Vec<PublishedToolchain>> {
+    require_main_window(window.label())?;
+    let mut command = tokio::process::Command::new("/usr/bin/curl");
     command
-        .args(["toolchain", "list"])
+        .args([
+            "--disable", // Must come first to ignore user curl configuration.
+            "--no-netrc",
+            "--silent",
+            "--fail",
+            "--compressed",
+            "--proto",
+            "=https",
+            "--connect-timeout",
+            "4",
+            "--max-time",
+            "10",
+            "--write-out",
+            "\n%{http_code}",
+            "--max-filesize",
+        ])
+        .arg(MAX_RELEASE_CATALOG_BYTES.to_string())
+        .arg("https://release.lean-lang.org/");
+    let output = bounded_tool_output(
+        command,
+        MAX_RELEASE_CATALOG_BYTES + b"\n200".len(),
+        Duration::from_secs(10),
+        "Loading published Lean releases",
+    )
+    .await?;
+    published_project_toolchains(&output).map_err(str::to_owned)
+}
+
+async fn bounded_tool_output(
+    mut command: tokio::process::Command,
+    limit: usize,
+    deadline: Duration,
+    operation: &str,
+) -> Result<Vec<u8>> {
+    command
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    if let Some(path) = extended_path(env::var_os("PATH").as_deref(), None, &env_path_extensions) {
-        command.env("PATH", path);
-    }
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     let stdout = child
         .stdout
         .take()
-        .ok_or("The Elan toolchain list is unavailable.")?;
-    tokio::time::timeout(Duration::from_secs(4), async {
-        const LIMIT: u64 = 65_536;
+        .ok_or_else(|| format!("{operation} could not read command output."))?;
+    tokio::time::timeout(deadline, async {
         let mut bytes = Vec::new();
         stdout
-            .take(LIMIT + 1)
+            .take(limit as u64 + 1)
             .read_to_end(&mut bytes)
             .await
             .map_err(|error| error.to_string())?;
-        if bytes.len() as u64 > LIMIT {
-            return Err("The Elan toolchain list is too large.".into());
+        if bytes.len() > limit {
+            return Err(format!("{operation} returned too much data."));
         }
         if !child
             .wait()
@@ -348,13 +400,12 @@ async fn list_project_toolchains(
             .map_err(|error| error.to_string())?
             .success()
         {
-            return Err("Elan could not list installed toolchains.".into());
+            return Err(format!("{operation} failed."));
         }
-        let text = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
-        Ok(installed_project_toolchains(text))
+        Ok(bytes)
     })
     .await
-    .map_err(|_| "Listing installed Lean versions timed out.")?
+    .map_err(|_| format!("{operation} timed out."))?
 }
 
 fn preflight(elan: &Path, root: &Path, env_path_extensions: &[String]) -> Result<Toolchain> {
@@ -1455,6 +1506,7 @@ fn main() {
             read_project_toolchain,
             set_project_toolchain,
             list_project_toolchains,
+            list_published_toolchains,
             change_workspace_file,
             read_workspace_file,
             save_workspace_file,

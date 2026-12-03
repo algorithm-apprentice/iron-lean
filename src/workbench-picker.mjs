@@ -7,6 +7,8 @@ export function bindWorkbenchPicker(dialog, decision) {
   const results = dialog.querySelector('select');
   const message = dialog.querySelector('[role=status]');
   const accept = dialog.querySelector('button[value=select]');
+  const loadMore = dialog.querySelector('#workbench-picker-load-more');
+  const loadStatus = dialog.querySelector('#workbench-picker-load-status');
   let picker;
 
   function retireQuery(view) {
@@ -58,22 +60,31 @@ export function bindWorkbenchPicker(dialog, decision) {
       ) {
         message.textContent = `${state.items.length} ${state.items.length === 1 ? 'result' : 'results'}`;
       }
-      results.selectedIndex = state.items.findIndex(
-        (item) => item.enabled !== false,
-      );
+      const retained =
+        state.retainedKey === undefined
+          ? -1
+          : state.items.findIndex(
+              (item) =>
+                item.key === state.retainedKey && item.enabled !== false,
+            );
+      results.selectedIndex =
+        retained >= 0
+          ? retained
+          : state.items.findIndex((item) => item.enabled !== false);
       updateSelection();
     } catch (error) {
       if (state.current()) message.textContent = String(error);
     }
   }
 
-  function search(view) {
+  function search(view, retainedKey) {
     retireQuery(view);
     clearResults();
     const value = query.value.trim();
     const state = {
       cancel: new AbortController(),
       items: [],
+      retainedKey,
       current: () =>
         dialog.open &&
         picker === view &&
@@ -92,6 +103,30 @@ export function bindWorkbenchPicker(dialog, decision) {
         view.debounce,
       );
     else void populate(view, state, value);
+  }
+
+  async function loadAdditionalChoices() {
+    const view = picker;
+    const additional = view?.additionalChoices;
+    const current = () => dialog.open && picker === view && view.current();
+    if (!additional || loadMore.disabled || loadMore.hidden || !current())
+      return;
+    if (document.activeElement === loadMore)
+      query.focus({ preventScroll: true });
+    loadMore.disabled = true;
+    loadStatus.hidden = false;
+    loadStatus.textContent = additional.loading;
+    try {
+      await additional.load(current);
+      if (!current()) return;
+      loadMore.hidden = true;
+      loadStatus.textContent = additional.loaded;
+      search(view, selected(view.query)?.key);
+    } catch {
+      if (!current()) return;
+      loadMore.disabled = false;
+      loadStatus.textContent = additional.failed;
+    }
   }
 
   async function activate() {
@@ -132,6 +167,7 @@ export function bindWorkbenchPicker(dialog, decision) {
       void activate();
     });
   accept.addEventListener('click', () => void activate());
+  loadMore.addEventListener('click', () => void loadAdditionalChoices());
 
   return {
     retireStale() {
@@ -149,6 +185,11 @@ export function bindWorkbenchPicker(dialog, decision) {
         dialog.setAttribute('aria-describedby', description.id);
       else dialog.removeAttribute('aria-describedby');
       accept.textContent = view.acceptLabel ?? 'Open';
+      loadMore.textContent = view.additionalChoices?.label ?? '';
+      loadMore.hidden = !view.additionalChoices;
+      loadMore.disabled = false;
+      loadStatus.hidden = true;
+      loadStatus.textContent = '';
       clearResults();
       try {
         return await decision(dialog, () => search(view), view.current);

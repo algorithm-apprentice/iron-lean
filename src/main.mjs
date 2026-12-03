@@ -2707,31 +2707,48 @@ function openQuickFile() {
 
 const exactLeanVersion =
   /^(?:leanprover\/lean4:)?v4\.\d+\.\d+(?:-(?:rc|m)\d+)?$|^(?:leanprover\/lean4(?:-nightly)?:)?nightly-\d{4}-\d{2}-\d{2}(?:-rev\d+)?$/;
+const releaseFamily = {
+  stable: 'Stable release',
+  prerelease: 'Prerelease',
+  nightly: 'Nightly',
+};
 
-function projectToolchainPicks(installed, query) {
+function projectToolchainPicks(installed, published, query) {
   const needle = query.toLowerCase();
   const pinnedTag =
     query.length <= 80 && exactLeanVersion.test(query)
       ? query.split(':').at(-1)
       : undefined;
-  const matchesTag = (version) =>
-    pinnedTag && version.endsWith(`:${pinnedTag}`);
-  const matches = (installed ?? []).filter(
-    (version) => version.includes(needle) || matchesTag(version),
+  const choices = new Map(
+    (installed ?? []).map((version) => [version, 'Installed']),
   );
-  const choices = matches.map((version) => ({
-    label: version,
-    detail: 'Installed',
-    version,
-  }));
-  if (pinnedTag && !matches.some(matchesTag)) {
-    choices.unshift({
+  for (const { version, kind } of published) {
+    const family = releaseFamily[kind];
+    choices.set(
+      version,
+      choices.has(version) ? `Installed · ${family}` : family,
+    );
+  }
+  const matches = [];
+  for (const [version, detail] of choices) {
+    const key = version.split(':')[1];
+    if (
+      pinnedTag
+        ? key === pinnedTag
+        : version.includes(needle) || detail.toLowerCase().includes(needle)
+    ) {
+      matches.push({ label: version, detail, version, key });
+    }
+  }
+  if (pinnedTag && !matches.length) {
+    matches.push({
       label: query,
       detail: 'Check availability when Lean starts',
       version: query,
+      key: pinnedTag,
     });
   }
-  return choices;
+  return matches;
 }
 
 function selectProjectToolchain() {
@@ -2745,22 +2762,41 @@ function selectProjectToolchain() {
     const installed = invoke('list_project_toolchains', {
       envPathExtensions: [...serverPreferences.envPathExtensions],
     }).catch(() => undefined);
+    let published = [];
     let choice;
     await workbenchPicker.open({
       title: 'Select Project Lean Version',
       description: `${workspace.path}\nCurrent lean-toolchain: ${expected.text.trim() || '(empty)'}`,
-      placeholder: 'Filter installed versions or enter an exact tag',
-      empty:
-        'No installed versions matched. Enter an exact tag such as v4.36.0.',
+      placeholder: 'Filter versions or enter an exact tag',
+      empty: 'No versions matched. Enter an exact tag such as v4.36.0.',
       acceptLabel: 'Set Version',
       current,
+      additionalChoices: {
+        label: 'Browse Published Releases',
+        loading: 'Loading published Lean releases…',
+        loaded: 'Published Lean releases loaded.',
+        failed:
+          'Could not load published Lean releases. Installed versions and exact pins are still available.',
+        async load(current) {
+          const pending =
+            import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+            window.ironLeanTest.publishedReleaseRequest
+              ? window.ironLeanTest.publishedReleaseRequest()
+              : invoke('list_published_toolchains');
+          const releases = await awaitWithCancellation(
+            pending,
+            AbortSignal.timeout(12_000),
+          );
+          if (current()) published = releases;
+        },
+      },
       async lookup(query) {
         const versions = await installed;
-        if (!versions && !query)
+        if (!versions && !published.length && !query)
           throw new Error(
             'Could not list installed Lean versions. Enter an exact tag such as v4.36.0.',
           );
-        return projectToolchainPicks(versions, query);
+        return projectToolchainPicks(versions, published, query);
       },
       accept(item, current, commit) {
         if (!current()) return false;

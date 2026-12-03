@@ -1,4 +1,7 @@
-use iron_lean::project_toolchain::{canonical_project_toolchain, installed_project_toolchains};
+use iron_lean::project_toolchain::{
+    canonical_project_toolchain, installed_project_toolchains, published_project_toolchains,
+    MAX_RELEASE_CATALOG_BYTES,
+};
 use iron_lean::{
     effective_toolchain, extended_path, find_elan_in, lake_command, lake_reported_fallback,
     parse_lean_short_version, validate_server_options, Toolchain,
@@ -58,6 +61,89 @@ fn project_picker_accepts_only_exact_official_pins() {
     }
     assert_eq!(installed_project_toolchains("v4.37.0\nleanprover/lean4:v4.36.0 (default)\nleanprover/lean4:nightly-2026-03-29-rev1\nleanprover/lean4-nightly:nightly-2026-03-29-rev1\nleanprover/lean4:v4.38.0 (unknown)\nlocal-debug\n"),
         ["leanprover/lean4-nightly:nightly-2026-03-29-rev1", "leanprover/lean4:v4.36.0"]);
+}
+
+fn release_response(catalog: &serde_json::Value, status: u16) -> Vec<u8> {
+    format!("{catalog}\n{status}").into_bytes()
+}
+
+#[test]
+fn published_toolchains_validate_families_and_retain_feed_order() {
+    let response = release_response(
+        &json!({
+            "version": "1",
+            "stable": [
+                { "name": "v4.39.0", "assets": [{ "browser_download_url": "https://example.com/a" }] },
+                { "name": "v4.36.0" }, { "name": "v4.39.0" },
+                { "name": "v4.37.0-rc2" }, { "name": "leanprover/lean4:v4.38.0" },
+                { "name": "stable" }
+            ],
+            "beta": [{ "name": "v4.37.0-rc2" }, { "name": "v4.0.0-m5" }, { "name": "v4.35.0" }],
+            "nightly": [
+                { "name": "nightly-2026-03-29-rev1" }, { "name": "nightly-2026-03-30" },
+                { "name": "nightly-2026-02-29" }, { "name": "v4.0.0-m5" }
+            ]
+        }),
+        200,
+    );
+    let catalog = published_project_toolchains(&response).unwrap();
+    assert_eq!(
+        serde_json::to_value(catalog).unwrap(),
+        json!([
+            { "version": "leanprover/lean4:v4.39.0", "kind": "stable" },
+            { "version": "leanprover/lean4:v4.36.0", "kind": "stable" },
+            { "version": "leanprover/lean4:v4.37.0-rc2", "kind": "prerelease" },
+            { "version": "leanprover/lean4:v4.0.0-m5", "kind": "prerelease" },
+            { "version": "leanprover/lean4-nightly:nightly-2026-03-29-rev1", "kind": "nightly" },
+            { "version": "leanprover/lean4-nightly:nightly-2026-03-30", "kind": "nightly" }
+        ])
+    );
+}
+
+#[test]
+fn published_toolchains_reject_unavailable_and_oversized_catalogs() {
+    let valid =
+        json!({ "version": "1", "stable": [{ "name": "v4.36.0" }], "beta": [], "nightly": [] });
+    assert!(published_project_toolchains(&release_response(&valid, 302)).is_err());
+    assert!(published_project_toolchains(b"not JSON\n200").is_err());
+    for (field, invalid) in [
+        ("version", json!(1)),
+        ("version", json!("2")),
+        ("nightly", json!(null)),
+        ("stable", json!([{"name": 7}])),
+        ("stable", json!([{"name": "stable"}])),
+        ("stable", json!(vec![json!({"name": "v4.36.0"}); 8193])),
+    ] {
+        let mut catalog = valid.clone();
+        catalog[field] = invalid;
+        assert!(
+            published_project_toolchains(&release_response(&catalog, 200)).is_err(),
+            "{field}"
+        );
+    }
+    let mut oversized = vec![b' '; MAX_RELEASE_CATALOG_BYTES + 1];
+    oversized.extend_from_slice(b"\n200");
+    assert!(published_project_toolchains(&oversized)
+        .unwrap_err()
+        .contains("too large"));
+}
+
+#[test]
+fn published_toolchains_require_utf8_and_named_objects() {
+    let positional_catalog = b"[\"1\",[{\"name\":\"v4.36.0\"}],[],[]]\n200";
+    let positional_tag =
+        b"{\"version\":\"1\",\"stable\":[[\"v4.36.0\"]],\"beta\":[],\"nightly\":[]}\n200";
+    let invalid_asset = b"{\"version\":\"1\",\"stable\":[{\"name\":\"v4.36.0\",\"assets\":[\"\xff\"]}],\"beta\":[],\"nightly\":[]}\n200";
+    for (response, reason) in [
+        (positional_catalog.as_slice(), "positional catalog"),
+        (positional_tag.as_slice(), "positional tag"),
+        (
+            invalid_asset.as_slice(),
+            "invalid UTF-8 in ignored metadata",
+        ),
+    ] {
+        assert!(published_project_toolchains(response).is_err(), "{reason}");
+    }
 }
 
 #[test]

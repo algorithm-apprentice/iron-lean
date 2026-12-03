@@ -30,6 +30,7 @@ import { verifyDetachedInfoview } from './infoview-window.mjs';
 import { jumpSource, verifySourceJumps } from './navigation.mjs';
 import { verifyProjectNavigation } from './project-navigation.mjs';
 import { verifyProjectToolchain } from './project-toolchain.mjs';
+import { verifyPublishedReleases } from './published-releases.mjs';
 import { symbolSource, verifySymbolNavigation } from './symbol-navigation.mjs';
 
 const binary = fileURLToPath(
@@ -47,6 +48,12 @@ const moduleNavigationOnly = process.argv.includes('--module-navigation');
 const symbolNavigationOnly = process.argv.includes('--symbol-navigation');
 const projectNavigationOnly = process.argv.includes('--project-navigation');
 const projectToolchainOnly = process.argv.includes('--project-toolchain');
+const livePublishedReleases = process.argv.includes(
+  '--published-releases-live',
+);
+const publishedReleasesOnly =
+  livePublishedReleases || process.argv.includes('--published-releases');
+const isolatedToolchainCase = projectToolchainOnly || publishedReleasesOnly;
 const liveAnnotations = process.argv.includes('--annotations-live');
 const annotationsOnly =
   liveAnnotations || process.argv.includes('--annotations');
@@ -104,7 +111,7 @@ if (
     moduleNavigationOnly ||
     symbolNavigationOnly ||
     projectNavigationOnly ||
-    projectToolchainOnly)
+    isolatedToolchainCase)
 )
   throw new Error(
     'Workspace edit, rename, navigation, and toolchain change tests require the disposable proof fixture.',
@@ -487,7 +494,7 @@ fi
     { mode: 0o700 },
   );
 }
-if (projectToolchainOnly) {
+if (isolatedToolchainCase) {
   await Promise.all(
     ['bin', 'toolchains'].map((directory) =>
       mkdir(join(elanHome, directory), { recursive: true }),
@@ -498,6 +505,12 @@ if (projectToolchainOnly) {
     join(localElan, 'toolchains', installed),
     join(elanHome, 'toolchains', installed),
   );
+  if (publishedReleasesOnly && !livePublishedReleases) {
+    await symlink(
+      join(localElan, 'toolchains', installed),
+      join(elanHome, 'toolchains', 'leanprover--lean4---v4.35.0-rc1'),
+    );
+  }
   await writeFile(
     join(elanHome, 'bin/elan'),
     `#!/bin/sh
@@ -536,7 +549,7 @@ const app = spawn(binary, {
           ),
         }
       : {}),
-    ...(projectToolchainOnly
+    ...(isolatedToolchainCase
       ? {
           ELAN_HOME: elanHome,
           ELAN_TOOLCHAIN: '',
@@ -1203,6 +1216,16 @@ try {
       clickFile,
       prefsFile,
       appPid: app.pid,
+    });
+  } else if (publishedReleasesOnly) {
+    await verifyPublishedReleases({
+      js,
+      dispatch,
+      menu,
+      eventually,
+      project,
+      elanHome,
+      live: livePublishedReleases,
     });
   } else if (projectToolchainOnly) {
     await verifyProjectToolchain({

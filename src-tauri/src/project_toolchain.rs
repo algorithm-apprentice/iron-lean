@@ -1,7 +1,12 @@
-use std::collections::BTreeSet;
+use serde::{
+    de::{value::MapAccessDeserializer, MapAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
+use std::{collections::BTreeSet, fmt, marker::PhantomData};
 
 const RELEASE_ORIGIN: &str = "leanprover/lean4";
 const NIGHTLY_ORIGIN: &str = "leanprover/lean4-nightly";
+pub const MAX_RELEASE_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 
 fn release_number(digits: &str) -> Option<u32> {
     if !digits.bytes().all(|byte| byte.is_ascii_digit())
@@ -102,4 +107,104 @@ pub fn installed_project_toolchains(output: &str) -> Vec<String> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ReleaseKind {
+    Stable,
+    Prerelease,
+    Nightly,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PublishedToolchain {
+    version: String,
+    kind: ReleaseKind,
+}
+
+#[derive(Deserialize)]
+struct ReleaseCatalog {
+    version: String,
+    stable: Vec<CatalogObject<ReleaseTag>>,
+    beta: Vec<CatalogObject<ReleaseTag>>,
+    nightly: Vec<CatalogObject<ReleaseTag>>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseTag {
+    name: String,
+}
+
+// Derived Serde structs also accept positional arrays. The catalog requires objects.
+struct CatalogObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for CatalogObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = CatalogObject<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a catalog object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(CatalogObject)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
+}
+
+pub fn published_project_toolchains(
+    output: &[u8],
+) -> Result<Vec<PublishedToolchain>, &'static str> {
+    let body = output
+        .strip_suffix(b"\n200")
+        .ok_or("The official Lean release service did not return HTTP 200.")?;
+    if body.len() > MAX_RELEASE_CATALOG_BYTES {
+        return Err("The official Lean release catalog is too large.");
+    }
+    let text =
+        std::str::from_utf8(body).map_err(|_| "The official Lean release catalog is not UTF-8.")?;
+    let CatalogObject(catalog) = serde_json::from_str::<CatalogObject<ReleaseCatalog>>(text)
+        .map_err(|_| "The official Lean release catalog is invalid.")?;
+    if catalog.version != "1" {
+        return Err("The official Lean release catalog uses an unsupported format.");
+    }
+    if catalog.stable.len() + catalog.beta.len() + catalog.nightly.len() > 8192 {
+        return Err("The official Lean release catalog contains too many records.");
+    }
+    let groups = [
+        (ReleaseKind::Stable, catalog.stable),
+        (ReleaseKind::Prerelease, catalog.beta),
+        (ReleaseKind::Nightly, catalog.nightly),
+    ];
+    let mut releases = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (kind, tags) in groups {
+        for CatalogObject(ReleaseTag { name }) in tags {
+            let belongs = match kind {
+                ReleaseKind::Stable => name.starts_with("v4.") && !name.contains('-'),
+                ReleaseKind::Prerelease => name.starts_with("v4.") && name.contains('-'),
+                ReleaseKind::Nightly => name.starts_with("nightly-"),
+            };
+            if !belongs {
+                continue;
+            }
+            let Some(version) = canonical_project_toolchain(&name) else {
+                continue;
+            };
+            if seen.insert(name) {
+                releases.push(PublishedToolchain { version, kind });
+            }
+        }
+    }
+    if releases.is_empty() {
+        return Err("The official Lean release catalog contains no usable pins.");
+    }
+    Ok(releases)
 }
