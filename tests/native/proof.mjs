@@ -11,6 +11,7 @@ import {
   rename,
   rm,
   stat,
+  symlink,
   utimes,
   writeFile,
 } from 'node:fs/promises';
@@ -28,6 +29,7 @@ import {
 import { verifyDetachedInfoview } from './infoview-window.mjs';
 import { jumpSource, verifySourceJumps } from './navigation.mjs';
 import { verifyProjectNavigation } from './project-navigation.mjs';
+import { verifyProjectToolchain } from './project-toolchain.mjs';
 import { symbolSource, verifySymbolNavigation } from './symbol-navigation.mjs';
 
 const binary = fileURLToPath(
@@ -44,6 +46,7 @@ const indexedNavigationOnly = process.argv.includes('--indexed-navigation');
 const moduleNavigationOnly = process.argv.includes('--module-navigation');
 const symbolNavigationOnly = process.argv.includes('--symbol-navigation');
 const projectNavigationOnly = process.argv.includes('--project-navigation');
+const projectToolchainOnly = process.argv.includes('--project-toolchain');
 const liveAnnotations = process.argv.includes('--annotations-live');
 const annotationsOnly =
   liveAnnotations || process.argv.includes('--annotations');
@@ -100,10 +103,11 @@ if (
     indexedNavigationOnly ||
     moduleNavigationOnly ||
     symbolNavigationOnly ||
-    projectNavigationOnly)
+    projectNavigationOnly ||
+    projectToolchainOnly)
 )
   throw new Error(
-    'Workspace edit, rename, and navigation tests require the disposable proof fixture.',
+    'Workspace edit, rename, navigation, and toolchain change tests require the disposable proof fixture.',
   );
 const organizeSource = '#check fixtureBlueNumber\n#check fixtureRedNumber\n';
 const dependencyFailure = process.argv.includes('--dependency-failure');
@@ -483,6 +487,31 @@ fi
     { mode: 0o700 },
   );
 }
+if (projectToolchainOnly) {
+  await Promise.all(
+    ['bin', 'toolchains'].map((directory) =>
+      mkdir(join(elanHome, directory), { recursive: true }),
+    ),
+  );
+  const installed = 'leanprover--lean4---v4.36.0';
+  await symlink(
+    join(localElan, 'toolchains', installed),
+    join(elanHome, 'toolchains', installed),
+  );
+  await writeFile(
+    join(elanHome, 'bin/elan'),
+    `#!/bin/sh
+printf '%s|%s\n' "$PWD" "$*" >> "$ELAN_HOME/commands"
+if [ "$*" = 'toolchain list' ] && [ -f "$ELAN_HOME/fail-listing" ]; then exit 1; fi
+if [ "$1" = 'toolchain' ] && [ "$2" = 'install' ]; then
+  printf '%s' "$*" > "$ELAN_HOME/install-started"
+  exit 1
+fi
+exec "$IRON_LEAN_REAL_ELAN" "$@"
+`,
+    { mode: 0o700 },
+  );
+}
 const listener = createServer();
 await new Promise((resolve) => listener.listen(0, '127.0.0.1', resolve));
 const { port } = listener.address();
@@ -505,6 +534,13 @@ const app = spawn(binary, {
             localElan,
             'toolchains/leanprover--lean4---v4.36.0',
           ),
+        }
+      : {}),
+    ...(projectToolchainOnly
+      ? {
+          ELAN_HOME: elanHome,
+          ELAN_TOOLCHAIN: '',
+          IRON_LEAN_REAL_ELAN: join(localElan, 'bin/elan'),
         }
       : {}),
   },
@@ -1167,6 +1203,21 @@ try {
       clickFile,
       prefsFile,
       appPid: app.pid,
+    });
+  } else if (projectToolchainOnly) {
+    await verifyProjectToolchain({
+      js,
+      start,
+      dispatch,
+      menu,
+      eventually,
+      project,
+      elanHome,
+      source,
+      clickFile,
+      state,
+      hasGoals,
+      wd: (path, data) => webdriver(`/session/${session}${path}`, data),
     });
   } else if (process.argv.includes('--detached-infoview')) {
     await verifyDetachedInfoview({

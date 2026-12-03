@@ -219,6 +219,7 @@ if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
     },
     leanAvailable: () => !toolsBusy() && !transition,
     trustState: () => project?.trust,
+    projectId: () => project?.id,
     resize: (width, height) => invoke('test_window_size', { width, height }),
     readyForLanguage: () => Boolean(captureEditor(model)),
     appearance: (dark) => invoke('test_window_appearance', { dark }),
@@ -2704,6 +2705,91 @@ function openQuickFile() {
   );
 }
 
+const exactLeanVersion =
+  /^(?:leanprover\/lean4:)?v4\.\d+\.\d+(?:-(?:rc|m)\d+)?$|^(?:leanprover\/lean4(?:-nightly)?:)?nightly-\d{4}-\d{2}-\d{2}(?:-rev\d+)?$/;
+
+function projectToolchainPicks(installed, query) {
+  const needle = query.toLowerCase();
+  const pinnedTag =
+    query.length <= 80 && exactLeanVersion.test(query)
+      ? query.split(':').at(-1)
+      : undefined;
+  const matchesTag = (version) =>
+    pinnedTag && version.endsWith(`:${pinnedTag}`);
+  const matches = (installed ?? []).filter(
+    (version) => version.includes(needle) || matchesTag(version),
+  );
+  const choices = matches.map((version) => ({
+    label: version,
+    detail: 'Installed',
+    version,
+  }));
+  if (pinnedTag && !matches.some(matchesTag)) {
+    choices.unshift({
+      label: query,
+      detail: 'Check availability when Lean starts',
+      version: query,
+    });
+  }
+  return choices;
+}
+
+function selectProjectToolchain() {
+  if (!project || transition || toolsBusy()) return;
+  const workspace = project;
+  return projectTransition(async (owner) => {
+    const current = () => project === workspace && transition === owner;
+    const id = workspace.id;
+    const expected = await invoke('read_project_toolchain', { id });
+    if (!current()) return;
+    const installed = invoke('list_project_toolchains', {
+      envPathExtensions: [...serverPreferences.envPathExtensions],
+    }).catch(() => undefined);
+    let choice;
+    await workbenchPicker.open({
+      title: 'Select Project Lean Version',
+      description: `${workspace.path}\nCurrent lean-toolchain: ${expected.text.trim() || '(empty)'}`,
+      placeholder: 'Filter installed versions or enter an exact tag',
+      empty:
+        'No installed versions matched. Enter an exact tag such as v4.36.0.',
+      acceptLabel: 'Set Version',
+      current,
+      async lookup(query) {
+        const versions = await installed;
+        if (!versions && !query)
+          throw new Error(
+            'Could not list installed Lean versions. Enter an exact tag such as v4.36.0.',
+          );
+        return projectToolchainPicks(versions, query);
+      },
+      accept(item, current, commit) {
+        if (!current()) return false;
+        choice = item.version;
+        commit();
+        return true;
+      },
+    });
+    if (!choice || !current()) return;
+    if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
+      await window.ironLeanTest.beforeProjectToolchainWrite?.();
+    }
+    if (!current()) return;
+    const result = await invoke('set_project_toolchain', {
+      id,
+      expected,
+      version: choice,
+    });
+    if (!current() || !result.changed) return;
+    missingToolchain = undefined;
+    if (active?.ready && !active.broken) {
+      await checkConfiguration(active);
+    } else {
+      workspace.leanFailure = undefined;
+      setStatus(stopFailure?.message ?? `Project declares ${result.name}.`);
+    }
+  });
+}
+
 const explorerTitles = {
   createFile: 'New File',
   createFolder: 'New Folder',
@@ -4066,6 +4152,10 @@ const commands = {
   'file-open-project': workbenchCommand(
     () => openProject(),
     () => !installing,
+  ),
+  'project-select-toolchain': workbenchCommand(
+    selectProjectToolchain,
+    () => project && !toolsBusy(),
   ),
   'file-save': workbenchCommand(
     () => saveTab(selected),

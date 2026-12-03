@@ -1,5 +1,8 @@
 use iron_lean::workspace::{FileChange, Workspace};
-use std::{fs, os::unix::fs::symlink};
+use std::{
+    fs,
+    os::unix::fs::{symlink, PermissionsExt},
+};
 
 fn fixture() -> (tempfile::TempDir, Workspace) {
     let dir = tempfile::tempdir().unwrap();
@@ -31,6 +34,76 @@ fn opens_and_saves_a_single_admitted_snapshot() {
     assert!(workspace
         .save(&first.relative, &first.revision, "-- stale\n")
         .is_err());
+}
+
+#[test]
+fn project_toolchain_change_preserves_mode_and_refuses_old_snapshots() {
+    let (_directory, workspace) = fixture();
+    let path = workspace.root().join("lean-toolchain");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::write(&path, "leanprover/lean4:v4.36.0\r\n\r\n").unwrap();
+    let original = workspace.project_toolchain().unwrap();
+    assert!(
+        !workspace
+            .set_project_toolchain(&original, "v4.36.0")
+            .unwrap()
+            .changed
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original.text);
+    let changed = workspace
+        .set_project_toolchain(&original, "v4.35.0")
+        .unwrap();
+    assert!(changed.changed);
+    assert_eq!(changed.name, "leanprover/lean4:v4.35.0");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "leanprover/lean4:v4.35.0\n"
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert!(workspace
+        .set_project_toolchain(&original, "v4.36.0")
+        .is_err());
+
+    let current = workspace.project_toolchain().unwrap();
+    let wrong_bytes = iron_lean::workspace::ProjectToolchainSnapshot {
+        text: original.text,
+        ..current.clone()
+    };
+    assert!(workspace
+        .set_project_toolchain(&wrong_bytes, "v4.36.0")
+        .is_err());
+    fs::hard_link(&path, workspace.root().join("Pinned.lean")).unwrap();
+    assert!(workspace
+        .set_project_toolchain(&current, "v4.36.0")
+        .is_err());
+    fs::remove_file(workspace.root().join("Pinned.lean")).unwrap();
+    fs::rename(&path, workspace.root().join("Pinned.lean")).unwrap();
+    symlink(workspace.root().join("Pinned.lean"), &path).unwrap();
+    assert!(workspace
+        .set_project_toolchain(&current, "v4.36.0")
+        .is_err());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "leanprover/lean4:v4.35.0\n"
+    );
+}
+
+#[test]
+fn toolchain_write_rejects_a_replaced_project_root() {
+    let (directory, workspace) = fixture();
+    let original = workspace.project_toolchain().unwrap();
+    let root = workspace.root();
+    fs::rename(root, directory.path().join("retired")).unwrap();
+    fs::create_dir(root).unwrap();
+    let path = root.join("lean-toolchain");
+    fs::write(&path, &original.text).unwrap();
+    assert!(workspace
+        .set_project_toolchain(&original, "v4.35.0")
+        .is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), original.text);
 }
 
 #[test]

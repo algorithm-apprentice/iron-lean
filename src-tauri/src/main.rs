@@ -11,11 +11,12 @@ use iron_lean::{
     lake_reported_fallback,
     preferences::Preferences,
     probe_lean_short_version,
+    project_toolchain::installed_project_toolchains,
     startup_log::read_startup_log,
     validate_server_options,
     workspace::{
-        Configuration, FileChange, FileOutcome, ReadOnlyRoot, Snapshot, Workspace,
-        CONFIGURATION_FILES,
+        Configuration, FileChange, FileOutcome, ProjectToolchainChange, ProjectToolchainSnapshot,
+        ReadOnlyRoot, Snapshot, Workspace, CONFIGURATION_FILES,
     },
     LeanInput, ServerLifecycle, Toolchain,
 };
@@ -41,7 +42,7 @@ use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     AppHandle, Emitter, EventTarget, Manager, State, Url, WebviewWindow,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -264,6 +265,96 @@ fn find_elan(env_path_extensions: &[String]) -> Result<PathBuf> {
         env_path_extensions,
     )
     .ok_or_else(|| "Could not find elan. Install elan and reopen Iron Lean.".into())
+}
+
+#[tauri::command]
+async fn read_project_toolchain(
+    window: WebviewWindow,
+    id: u32,
+    workspaces: State<'_, Workspaces>,
+) -> Result<ProjectToolchainSnapshot> {
+    require_main_window(window.label())?;
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = workspaces.lock().map_err(|error| error.to_string())?;
+        state
+            .active(id)?
+            .project_toolchain()
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn set_project_toolchain(
+    window: WebviewWindow,
+    id: u32,
+    expected: ProjectToolchainSnapshot,
+    version: String,
+    workspaces: State<'_, Workspaces>,
+) -> Result<ProjectToolchainChange> {
+    require_main_window(window.label())?;
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = workspaces.lock().map_err(|error| error.to_string())?;
+        state
+            .active(id)?
+            .set_project_toolchain(&expected, &version)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn list_project_toolchains(
+    window: WebviewWindow,
+    env_path_extensions: Vec<String>,
+) -> Result<Vec<String>> {
+    require_main_window(window.label())?;
+    validate_server_options(&[], &env_path_extensions).map_err(|error| error.to_string())?;
+    let elan = find_elan(&env_path_extensions)?;
+    let mut command = tokio::process::Command::new(elan);
+    command
+        .args(["toolchain", "list"])
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(path) = extended_path(env::var_os("PATH").as_deref(), None, &env_path_extensions) {
+        command.env("PATH", path);
+    }
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("The Elan toolchain list is unavailable.")?;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        const LIMIT: u64 = 65_536;
+        let mut bytes = Vec::new();
+        stdout
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("The Elan toolchain list is too large.".into());
+        }
+        if !child
+            .wait()
+            .await
+            .map_err(|error| error.to_string())?
+            .success()
+        {
+            return Err("Elan could not list installed toolchains.".into());
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+        Ok(installed_project_toolchains(text))
+    })
+    .await
+    .map_err(|_| "Listing installed Lean versions timed out.")?
 }
 
 fn preflight(elan: &Path, root: &Path, env_path_extensions: &[String]) -> Result<Toolchain> {
@@ -945,6 +1036,7 @@ fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
     match id {
         "quit-iron-lean" | "file-close-window" => close_main_window(app),
         "file-open-project"
+        | "project-select-toolchain"
         | "file-save"
         | "file-save-all"
         | "file-close-editor"
@@ -1083,6 +1175,13 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         "file-open-project",
         "Open Project…",
         Some("Cmd+O"),
+        false,
+    )?;
+    append(
+        file,
+        "project-select-toolchain",
+        "Select Project Lean Version…",
+        None,
         false,
     )?;
     file.append(&PredefinedMenuItem::separator(app)?)?;
@@ -1353,6 +1452,9 @@ fn main() {
             load_preferences,
             save_preferences,
             commit_workspace,
+            read_project_toolchain,
+            set_project_toolchain,
+            list_project_toolchains,
             change_workspace_file,
             read_workspace_file,
             save_workspace_file,

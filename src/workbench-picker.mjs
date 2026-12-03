@@ -2,6 +2,7 @@ const resultLimit = 200;
 
 export function bindWorkbenchPicker(dialog, decision) {
   const heading = dialog.querySelector('h2');
+  const description = dialog.querySelector('#workbench-picker-description');
   const query = dialog.querySelector('input');
   const results = dialog.querySelector('select');
   const message = dialog.querySelector('[role=status]');
@@ -142,6 +143,11 @@ export function bindWorkbenchPicker(dialog, decision) {
       query.value = '';
       query.placeholder = view.placeholder;
       heading.textContent = view.title;
+      description.textContent = view.description ?? '';
+      description.hidden = !view.description;
+      if (view.description)
+        dialog.setAttribute('aria-describedby', description.id);
+      else dialog.removeAttribute('aria-describedby');
       accept.textContent = view.acceptLabel ?? 'Open';
       clearResults();
       try {

@@ -466,6 +466,10 @@ summary {
 #workbench-picker select {
   max-height: 45vh;
 }
+#workbench-picker-description {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
 #workbench-picker .settings-actions {
   display: flex;
   justify-content: flex-end;

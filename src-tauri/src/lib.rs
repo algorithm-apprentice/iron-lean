@@ -1,5 +1,6 @@
 use lsp_server::Message;
 pub mod preferences;
+pub mod project_toolchain;
 pub mod startup_log;
 pub mod workspace;
 use serde_json::{json, Value};

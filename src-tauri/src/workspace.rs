@@ -14,7 +14,9 @@ use std::{
 use tauri::Url;
 
 mod file_changes;
+mod project_toolchain;
 pub use file_changes::{FileChange, FileOutcome};
+pub use project_toolchain::{ProjectToolchainChange, ProjectToolchainSnapshot};
 
 type Identity = (u64, u64);
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;

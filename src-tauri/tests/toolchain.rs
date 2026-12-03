@@ -1,3 +1,4 @@
+use iron_lean::project_toolchain::{canonical_project_toolchain, installed_project_toolchains};
 use iron_lean::{
     effective_toolchain, extended_path, find_elan_in, lake_command, lake_reported_fallback,
     parse_lean_short_version, validate_server_options, Toolchain,
@@ -10,6 +11,54 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
+
+#[test]
+fn project_picker_accepts_only_exact_official_pins() {
+    for (input, expected) in [
+        ("v4.36.0", "leanprover/lean4:v4.36.0"),
+        (
+            "leanprover/lean4:v4.37.0-rc2",
+            "leanprover/lean4:v4.37.0-rc2",
+        ),
+        ("v4.0.0-m5", "leanprover/lean4:v4.0.0-m5"),
+        (
+            "nightly-2024-02-29",
+            "leanprover/lean4-nightly:nightly-2024-02-29",
+        ),
+        (
+            "leanprover/lean4:nightly-2026-03-29-rev1",
+            "leanprover/lean4-nightly:nightly-2026-03-29-rev1",
+        ),
+    ] {
+        assert_eq!(
+            canonical_project_toolchain(input).as_deref(),
+            Some(expected)
+        );
+    }
+    for invalid in [
+        "stable",
+        "nightly",
+        "leanprover/lean4:stable",
+        "v4.36",
+        "v4.36.0-rc",
+        "v4.36.0-rc0",
+        "leanprover/lean4:v4.36.0 (default)",
+        "v5.0.0",
+        "nightly-2026-02-29",
+        "nightly-2026-01-00",
+        "--install",
+        "../v4.36.0",
+        "/tmp/lean",
+        "https://example.com/v4.36.0",
+        ":v4.36.0",
+        "other/lean4:v4.36.0",
+        "v4.36.0\nnightly-2026-12-02",
+    ] {
+        assert_eq!(canonical_project_toolchain(invalid), None, "{invalid}");
+    }
+    assert_eq!(installed_project_toolchains("v4.37.0\nleanprover/lean4:v4.36.0 (default)\nleanprover/lean4:nightly-2026-03-29-rev1\nleanprover/lean4-nightly:nightly-2026-03-29-rev1\nleanprover/lean4:v4.38.0 (unknown)\nlocal-debug\n"),
+        ["leanprover/lean4-nightly:nightly-2026-03-29-rev1", "leanprover/lean4:v4.36.0"]);
+}
 
 #[test]
 fn launch_pins_the_toolchain_and_fails_if_lake_disappears() {
