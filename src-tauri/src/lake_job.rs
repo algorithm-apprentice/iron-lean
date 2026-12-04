@@ -1,6 +1,8 @@
 use crate::{
     download_job::{sanitize_output_line, sanitize_progress_line, ChildGroup, DownloadLease},
-    extended_path, validate_server_options,
+    extended_path,
+    lake_manifest::validate_package_name,
+    validate_server_options,
     workspace::Workspace,
 };
 use serde::{Deserialize, Serialize};
@@ -37,6 +39,7 @@ pub enum LakeOperation {
     Build,
     Clean,
     UpdateAll,
+    UpdateDependency { package: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -57,20 +60,34 @@ fn executable(path: &Path) -> bool {
         .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
 }
 
-pub fn supports_keep_toolchain(version: Option<&str>) -> bool {
-    let Some(raw) = version else {
-        return false;
-    };
+pub fn parse_lean_version_major_minor(version: Option<&str>) -> Option<(u32, u32)> {
+    let raw = version?;
     let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
     let core = trimmed.split_once('-').map_or(trimmed, |(core, _)| core);
     let mut parts = core.split('.');
-    let (Some(major), Some(minor)) = (parts.next(), parts.next()) else {
-        return false;
-    };
-    let (Ok(major), Ok(minor)) = (major.parse::<u32>(), minor.parse::<u32>()) else {
-        return false;
-    };
-    major > 4 || (major == 4 && minor >= 14)
+    let (major, minor) = (parts.next()?, parts.next()?);
+    let (major, minor) = (major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?);
+    Some((major, minor))
+}
+
+pub fn supports_keep_toolchain(version: Option<&str>) -> bool {
+    parse_lean_version_major_minor(version)
+        .is_some_and(|(major, minor)| major > 4 || (major == 4 && minor >= 14))
+}
+
+pub fn verify_update_package(workspace: &Workspace, package: &str) -> io::Result<()> {
+    validate_package_name(package)?;
+    let manifest = workspace.read_lake_manifest()?;
+    if !manifest
+        .direct_git_dependencies
+        .iter()
+        .any(|dep| dep.name == package)
+    {
+        return Err(invalid(&format!(
+            "Dependency '{package}' is not a direct Git dependency in lake-manifest.json."
+        )));
+    }
+    Ok(())
 }
 
 pub fn is_unknown_cache_executable(lines: &[String]) -> bool {
@@ -288,7 +305,22 @@ pub fn spawn_lake_command(
         LakeOperation::FetchFileCaches { uris } => {
             resolve_cache_file_paths(workspace, uris).map_err(|error| error.to_string())?
         }
+        LakeOperation::UpdateDependency { package } => {
+            verify_update_package(workspace, package).map_err(|error| error.to_string())?;
+            Vec::new()
+        }
         _ => Vec::new(),
+    };
+
+    let use_keep_toolchain = match operation {
+        LakeOperation::UpdateAll => true,
+        LakeOperation::UpdateDependency { .. } => {
+            let (major, minor) = parse_lean_version_major_minor(lean_version).ok_or_else(|| {
+                "Cannot verify the Lean toolchain version to safely run lake update.".to_string()
+            })?;
+            major > 4 || (major == 4 && minor >= 14)
+        }
+        _ => supports_keep_toolchain(lean_version),
     };
 
     let lake = sysroot.join("bin/lake");
@@ -303,7 +335,7 @@ pub fn spawn_lake_command(
         .anchor_clone()
         .map_err(|error| format!("Cannot anchor the project directory: {error}"))?;
     let mut command = Command::new(&lake);
-    if matches!(operation, LakeOperation::UpdateAll) || supports_keep_toolchain(lean_version) {
+    if use_keep_toolchain {
         command.arg("--keep-toolchain");
     }
     match operation {
@@ -327,6 +359,13 @@ pub fn spawn_lake_command(
         }
         LakeOperation::UpdateAll => {
             command.arg("update").env("MATHLIB_NO_CACHE_ON_UPDATE", "1");
+        }
+        LakeOperation::UpdateDependency { package } => {
+            // Do not pass `--`: Lake's CLI parser routes arguments after `--` into `subArgs`
+            // and leaves `getArgs` empty, which would silently upgrade every dependency.
+            command
+                .args(["update", package])
+                .env("MATHLIB_NO_CACHE_ON_UPDATE", "1");
         }
     }
 

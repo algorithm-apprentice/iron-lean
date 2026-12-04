@@ -310,6 +310,7 @@ export async function verifyStandaloneFiles({
   for (const lakeCmd of [
     'project-build',
     'project-clean',
+    'project-update-dependency',
     'project-fetch-cache',
     'project-fetch-file-cache',
     'project-fetch-all-open-file-caches',

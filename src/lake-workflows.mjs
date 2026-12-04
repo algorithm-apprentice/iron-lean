@@ -25,5 +25,8 @@ export function nextPendingSetup(current, workflow, outcome) {
   ) {
     return undefined;
   }
+  if (workflow === 'update-dependency' && current === 'downloaded') {
+    return undefined;
+  }
   return current;
 }

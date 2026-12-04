@@ -52,6 +52,10 @@ import {
   verifyStandaloneFiles,
 } from './standalone-files.mjs';
 import { symbolSource, verifySymbolNavigation } from './symbol-navigation.mjs';
+import {
+  createUpdateDependencyFixture,
+  verifyUpdateDependency,
+} from './update-dependency.mjs';
 
 const binary = fileURLToPath(
   new URL('../../src-tauri/target/debug/iron-lean', import.meta.url),
@@ -78,6 +82,7 @@ const downloadProjectsOnly =
   process.argv.includes('--download-projects') ||
   process.argv.includes('--download-project-picker-ax');
 const lakeWorkflowsOnly = process.argv.includes('--lake-workflows');
+const updateDependencyOnly = process.argv.includes('--update-dependency');
 const standaloneFilesOnly =
   process.argv.includes('--standalone-files') ||
   process.argv.includes('--standalone-picker-ax');
@@ -93,7 +98,8 @@ const isolatedToolchainCase =
   standaloneFilesOnly ||
   createProjectsOnly ||
   downloadProjectsOnly ||
-  lakeWorkflowsOnly;
+  lakeWorkflowsOnly ||
+  updateDependencyOnly;
 const liveAnnotations = process.argv.includes('--annotations-live');
 const annotationsOnly =
   liveAnnotations || process.argv.includes('--annotations');
@@ -166,6 +172,7 @@ const project =
   );
 let lakeTestTrap;
 let downloadFixture;
+let updateDependencyFixture;
 if (!mathlib) {
   await mkdir(project);
   for (const file of ['lean-toolchain', 'lakefile.toml', 'Proof.lean']) {
@@ -575,6 +582,14 @@ if (isolatedToolchainCase) {
       testToolchain,
       elanHome,
     );
+  else if (updateDependencyOnly)
+    updateDependencyFixture = await createUpdateDependencyFixture(
+      project,
+      sandbox,
+      sysroot,
+      testToolchain,
+      elanHome,
+    );
   else await symlink(sysroot, testToolchain);
   if (publishedReleasesOnly && !livePublishedReleases) {
     await symlink(
@@ -582,7 +597,7 @@ if (isolatedToolchainCase) {
       join(elanHome, 'toolchains', 'leanprover--lean4---v4.35.0-rc1'),
     );
   }
-  if (!lakeWorkflowsOnly) {
+  if (!lakeWorkflowsOnly && !updateDependencyOnly) {
     await writeFile(
       join(elanHome, 'bin/elan'),
       `#!/bin/sh
@@ -616,6 +631,8 @@ exec "$IRON_LEAN_REAL_ELAN" "$@"
   }
   if (lakeWorkflowFixture) {
     downloadFixture = { sources: lakeWorkflowFixture.sources };
+  } else if (updateDependencyFixture) {
+    downloadFixture = { sources: updateDependencyFixture.sources };
   }
 }
 const listener = createServer();
@@ -1402,6 +1419,22 @@ try {
       clickFile,
       elanHome,
       processes,
+    });
+  } else if (updateDependencyOnly) {
+    await verifyUpdateDependency({
+      js,
+      menu,
+      dispatch,
+      eventually,
+      project,
+      start,
+      state,
+      hasGoals,
+      source,
+      clickFile,
+      elanHome,
+      processes,
+      fixture: updateDependencyFixture,
     });
   } else if (standaloneFilesOnly) {
     await verifyStandaloneFiles({
@@ -4810,6 +4843,7 @@ try {
       for (const lakeCmd of [
         'project-build',
         'project-clean',
+        'project-update-dependency',
         'project-fetch-cache',
         'project-fetch-file-cache',
         'project-fetch-all-open-file-caches',

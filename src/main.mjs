@@ -2995,10 +2995,19 @@ function confirmLakeAction(
   message,
   acceptLabel,
   cancelLabel = 'Cancel',
+  secondaryLabel,
 ) {
   element('lake-confirm-title').textContent = title;
   element('lake-confirm-message').textContent = message;
   element('lake-confirm-accept').textContent = acceptLabel;
+  const secondary = element('lake-confirm-secondary');
+  if (secondaryLabel) {
+    secondary.textContent = secondaryLabel;
+    secondary.hidden = false;
+  } else {
+    secondary.textContent = '';
+    secondary.hidden = true;
+  }
   element('lake-confirm-cancel').textContent = cancelLabel;
   return dialogDecision(element('lake-confirm'));
 }
@@ -3265,6 +3274,357 @@ async function runPendingAcquireSetup(owner) {
   }
 }
 
+async function ensureLakeToolchain(
+  workspace,
+  envPathExtensions,
+  { uris, pkg } = {},
+) {
+  let preflight;
+  try {
+    preflight = await invoke('preflight_lake_project', {
+      id: workspace.id,
+      uris,
+      package: pkg,
+      envPathExtensions,
+    });
+  } catch (error) {
+    if (!active || active.broken) setStatus('Toolchain preflight failed.');
+    return { ok: false, error };
+  }
+
+  if (preflight.kind === 'installed') {
+    if (!active || active.broken) {
+      missingToolchain = undefined;
+      workspace.leanFailure = undefined;
+    }
+    return { ok: true };
+  }
+
+  if (!active || active.broken) {
+    missingToolchain = preflight.name;
+    setStatus(
+      `Toolchain required: ${preflight.name} (project declares ${preflight.declared})`,
+    );
+  }
+  element('install-question').textContent =
+    `Install ${preflight.name} with elan?`;
+  const decision = await dialogDecision(element('install-consent'));
+  if (decision !== 'install' || project !== workspace) {
+    return { ok: false, declined: true };
+  }
+  const priorStatus = element('status').textContent;
+  try {
+    installing = true;
+    updateControls();
+    setStatus(`Installing ${preflight.name}…`);
+    await invoke('install_toolchain', {
+      id: workspace.id,
+      expected: preflight.name,
+      envPathExtensions,
+    });
+  } catch (error) {
+    if (!active || active.broken) setStatus('Toolchain installation failed.');
+    else setStatus(priorStatus);
+    return { ok: false, error };
+  } finally {
+    installing = false;
+    updateControls();
+  }
+  missingToolchain = undefined;
+  try {
+    const recheck = await invoke('preflight_lake_project', {
+      id: workspace.id,
+      uris,
+      package: pkg,
+      envPathExtensions,
+    });
+    if (recheck.kind !== 'installed') {
+      if (!active || active.broken) {
+        missingToolchain = recheck.name;
+        setStatus(
+          `Toolchain required: ${recheck.name} (project declares ${recheck.declared})`,
+        );
+      } else {
+        setStatus(priorStatus);
+      }
+      return {
+        ok: false,
+        error: new Error(
+          `Toolchain required: ${recheck.name} (project declares ${recheck.declared})`,
+        ),
+      };
+    }
+    if (!active || active.broken) workspace.leanFailure = undefined;
+    else setStatus(priorStatus);
+    return { ok: true };
+  } catch (error) {
+    if (!active || active.broken) setStatus('Toolchain preflight failed.');
+    else setStatus(priorStatus);
+    return { ok: false, error };
+  }
+}
+
+async function runUpdateDependency() {
+  if (!hasLakeProject() || installing || toolsBusy() || stopFailure) return;
+  const workspace = project;
+  const envPathExtensions = [...serverPreferences.envPathExtensions];
+  let restartAfter = false;
+  let deferredError;
+
+  await projectTransition(async (owner) => {
+    if (project !== workspace) return;
+    let manifest;
+    try {
+      manifest = await invoke('read_lake_manifest', { id: workspace.id });
+    } catch (error) {
+      deferredError = error;
+      return;
+    }
+    const deps = manifest.directGitDependencies ?? [];
+    if (!deps.length) {
+      deferredError = new Error(
+        'No direct Git dependencies found in lake-manifest.json.',
+      );
+      return;
+    }
+
+    let chosen;
+    await workbenchPicker.open({
+      title: 'Update Dependency',
+      placeholder: 'Filter dependencies',
+      empty: 'No matching direct Git dependencies.',
+      acceptLabel: 'Select',
+      current: () => transition === owner && project === workspace,
+      lookup(query) {
+        const needle = query.toLowerCase();
+        return deps
+          .filter(
+            (dep) =>
+              dep.name.toLowerCase().includes(needle) ||
+              dep.url.toLowerCase().includes(needle),
+          )
+          .map((dep) => ({
+            id: dep.name,
+            label: dep.name,
+            detail: `${dep.url} (${dep.inputRev})`,
+            dep,
+          }));
+      },
+      accept(item, current, commit) {
+        if (!current()) return false;
+        chosen = item.dep;
+        commit();
+        return true;
+      },
+    });
+    if (!chosen || project !== workspace) return;
+
+    const warning = await confirmLakeAction(
+      'Update Dependency',
+      `This will update ${chosen.name} to its latest compatible version. If the updated version is incompatible with other dependencies or your code, the project may stop building. Proceed?`,
+      'Update',
+      'Cancel',
+    );
+    if (warning !== 'confirm' || project !== workspace) return;
+
+    if (workspace.trust !== 'trusted') {
+      const priorTrust = workspace.trust;
+      workspace.trust = 'offered';
+      populateTrustDialog(workspace);
+      const decision = await dialogDecision(element('trust-dialog'));
+      if (project !== workspace) return;
+      if (decision !== 'trust') {
+        workspace.trust = priorTrust ?? 'deferred';
+        setStatus('Lean is not running.');
+        return;
+      }
+      workspace.trust = 'trusted';
+    }
+
+    const ready = await ensureLakeToolchain(workspace, envPathExtensions, {
+      pkg: chosen.name,
+    });
+    if (!ready.ok) {
+      if (ready.error) deferredError = ready.error;
+      return;
+    }
+
+    let beforePin;
+    try {
+      beforePin = await invoke('read_project_toolchain', { id: workspace.id });
+    } catch (error) {
+      if (!active || active.broken) setStatus('Dependency update failed.');
+      deferredError = error;
+      return;
+    }
+
+    const wasRunning = Boolean(active && !active.broken);
+    let stoppedLean = false;
+    let allowRestart = true;
+    if (active || stopping) {
+      await stop();
+      stoppedLean = true;
+    }
+    editor.updateOptions({ readOnly: true });
+
+    try {
+      const updated = await withLakeProgressDialog(
+        `Updating ${chosen.name}`,
+        async ({ runStep, isCancelled }) => {
+          const outcome = await runStep(
+            workspace.id,
+            `Updating ${chosen.name}`,
+            { kind: 'updateDependency', package: chosen.name },
+            envPathExtensions,
+          );
+          return outcome.kind === 'cancelled' || isCancelled()
+            ? 'cancelled'
+            : 'completed';
+        },
+      );
+      if (updated !== 'completed') {
+        if (!wasRunning) setStatus('Dependency update cancelled.');
+        return;
+      }
+
+      let info;
+      try {
+        info = await invoke('inspect_dependency_toolchain', {
+          id: workspace.id,
+          package: chosen.name,
+        });
+      } catch (error) {
+        allowRestart = false;
+        setStatus('Dependency update failed.');
+        deferredError = error;
+        return;
+      }
+
+      let toolchainChanged =
+        info.snapshot.text.trim() !== beforePin.text.trim();
+      const verifyChangedToolchain = async () => {
+        if (!toolchainChanged) return true;
+        const postReady = await ensureLakeToolchain(
+          workspace,
+          envPathExtensions,
+        );
+        if (!postReady.ok) {
+          allowRestart = false;
+          if (postReady.error) deferredError = postReady.error;
+          return false;
+        }
+        return true;
+      };
+
+      if (info.kind === 'removed') {
+        writeOutput(`${chosen.name} was removed from lake-manifest.json.`);
+        if (!(await verifyChangedToolchain())) return;
+      } else if (info.kind === 'matches') {
+        if (!(await verifyChangedToolchain())) return;
+      } else if (info.kind === 'differs') {
+        const choice = await confirmLakeAction(
+          'Update Project Lean Version',
+          `The project uses '${info.current}', but ${chosen.name} uses '${info.dependency}'. Update lean-toolchain to '${info.dependency}' before checking for a Mathlib cache?`,
+          'Update Lean Version',
+          'Cancel',
+          'Keep Current Version',
+        );
+        if (choice === 'confirm') {
+          try {
+            await invoke('set_project_toolchain', {
+              id: workspace.id,
+              expected: info.snapshot,
+              version: info.dependency,
+            });
+          } catch (error) {
+            allowRestart = false;
+            setStatus('Dependency update failed.');
+            deferredError = error;
+            return;
+          }
+          toolchainChanged = true;
+          if (!(await verifyChangedToolchain())) return;
+        } else if (choice === 'secondary') {
+          if (!(await verifyChangedToolchain())) return;
+        } else {
+          if (!(await verifyChangedToolchain())) return;
+          if (!wasRunning)
+            setStatus('Dependency updated; cache fetch skipped.');
+          return;
+        }
+      } else {
+        const message =
+          info.kind === 'unsupported'
+            ? `${chosen.name} declares '${info.dependency}', which is not an exact official Lean release or dated nightly. Keep '${info.current}' and continue checking for a Mathlib cache?`
+            : `Could not read the Lean version of ${chosen.name} (${info.reason}). Keep '${info.current}' and continue checking for a Mathlib cache?`;
+        const choice = await confirmLakeAction(
+          info.kind === 'unsupported'
+            ? 'Unsupported Dependency Lean Version'
+            : 'Dependency Lean Version Unavailable',
+          message,
+          'Continue',
+          'Stop',
+        );
+        if (!(await verifyChangedToolchain())) return;
+        if (choice !== 'confirm') {
+          if (!wasRunning)
+            setStatus('Dependency updated; cache fetch skipped.');
+          return;
+        }
+      }
+
+      const cached = await withLakeProgressDialog(
+        'Fetching Mathlib Cache',
+        async ({ runStep, isCancelled }) => {
+          const probe = await runStep(
+            workspace.id,
+            'Checking Mathlib cache availability',
+            { kind: 'probeCache' },
+            envPathExtensions,
+          );
+          if (probe.kind === 'cancelled' || isCancelled()) return 'cancelled';
+          if (probe.kind === 'cacheAvailable') {
+            const fetched = await runStep(
+              workspace.id,
+              'Fetching Mathlib build cache',
+              { kind: 'fetchProjectCache' },
+              envPathExtensions,
+            );
+            if (fetched.kind === 'cancelled' || isCancelled())
+              return 'cancelled';
+          }
+          return 'completed';
+        },
+      );
+      if (cached === 'completed') {
+        workspace.pendingAcquireSetup = nextPendingSetup(
+          workspace.pendingAcquireSetup,
+          'update-dependency',
+          'completed',
+        );
+        setStatus('Dependency updated successfully.');
+      } else {
+        setStatus('Dependency update cancelled.');
+      }
+    } catch (error) {
+      if (!wasRunning) setStatus('Dependency update failed.');
+      deferredError = error;
+    } finally {
+      if (stoppedLean && wasRunning && allowRestart) restartAfter = true;
+    }
+  });
+
+  if (deferredError) displayOperationError(deferredError);
+  if (
+    restartAfter &&
+    project === workspace &&
+    workspace.trust === 'trusted' &&
+    !stopFailure
+  ) {
+    await withTools(startLean);
+  }
+}
+
 async function runLakeWorkflow(kind) {
   if (!hasLakeProject() || installing || toolsBusy() || stopFailure) return;
   const workspace = project;
@@ -3318,72 +3678,12 @@ async function runLakeWorkflow(kind) {
       workspace.trust = 'trusted';
     }
 
-    let preflight;
-    try {
-      preflight = await invoke('preflight_lake_project', {
-        id: workspace.id,
-        uris: targetUris,
-        envPathExtensions,
-      });
-    } catch (error) {
-      if (!active || active.broken) setStatus('Toolchain preflight failed.');
-      deferredError = error;
+    const ready = await ensureLakeToolchain(workspace, envPathExtensions, {
+      uris: targetUris,
+    });
+    if (!ready.ok) {
+      if (ready.error) deferredError = ready.error;
       return;
-    }
-
-    if (preflight.kind === 'missing') {
-      if (!active || active.broken) {
-        missingToolchain = preflight.name;
-        setStatus(
-          `Toolchain required: ${preflight.name} (project declares ${preflight.declared})`,
-        );
-      }
-      element('install-question').textContent =
-        `Install ${preflight.name} with elan?`;
-      const decision = await dialogDecision(element('install-consent'));
-      if (decision !== 'install' || project !== workspace) return;
-      try {
-        installing = true;
-        updateControls();
-        setStatus(`Installing ${preflight.name}…`);
-        await invoke('install_toolchain', {
-          id: workspace.id,
-          expected: preflight.name,
-          envPathExtensions,
-        });
-      } catch (error) {
-        if (!active || active.broken)
-          setStatus('Toolchain installation failed.');
-        deferredError = error;
-        return;
-      } finally {
-        installing = false;
-        updateControls();
-      }
-      missingToolchain = undefined;
-      try {
-        const recheck = await invoke('preflight_lake_project', {
-          id: workspace.id,
-          uris: targetUris,
-          envPathExtensions,
-        });
-        if (recheck.kind !== 'installed') {
-          if (!active || active.broken) {
-            missingToolchain = recheck.name;
-            setStatus(
-              `Toolchain required: ${recheck.name} (project declares ${recheck.declared})`,
-            );
-          }
-          deferredError = new Error(
-            `Toolchain required: ${recheck.name} (project declares ${recheck.declared})`,
-          );
-          return;
-        }
-      } catch (error) {
-        if (!active || active.broken) setStatus('Toolchain preflight failed.');
-        deferredError = error;
-        return;
-      }
     }
 
     const wasRunning = Boolean(active && !active.broken);
@@ -5221,6 +5521,10 @@ const commands = {
   ),
   'project-clean': workbenchCommand(
     () => runLakeWorkflow('clean'),
+    () => hasLakeProject() && !installing && !toolsBusy() && !stopFailure,
+  ),
+  'project-update-dependency': workbenchCommand(
+    runUpdateDependency,
     () => hasLakeProject() && !installing && !toolsBusy() && !stopFailure,
   ),
   'project-fetch-cache': workbenchCommand(

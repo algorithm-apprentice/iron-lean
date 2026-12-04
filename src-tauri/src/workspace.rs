@@ -14,6 +14,7 @@ use std::{
 use tauri::Url;
 
 mod file_changes;
+mod lake_manifest;
 mod lean_file;
 mod project_creation;
 mod project_download;

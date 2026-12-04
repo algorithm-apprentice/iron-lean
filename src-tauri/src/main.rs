@@ -15,9 +15,10 @@ use iron_lean::{
     effective_toolchain, elan_selection_matches, extended_path, find_elan_in, ipc_message,
     lake_command,
     lake_job::{
-        attach_lake_child, resolve_cache_file_paths, wait_attached_lake_child, LakeJobResult,
-        LakeOperation,
+        attach_lake_child, resolve_cache_file_paths, verify_update_package,
+        wait_attached_lake_child, LakeJobResult, LakeOperation,
     },
+    lake_manifest::{DependencyToolchainInfo, LakeManifestInfo},
     lake_reported_fallback, lean_file_command,
     preferences::Preferences,
     probe_lean_short_version,
@@ -700,10 +701,50 @@ enum LakeJobEvent {
 }
 
 #[tauri::command]
+async fn read_lake_manifest(
+    window: WebviewWindow,
+    id: u32,
+    workspaces: State<'_, Workspaces>,
+) -> Result<LakeManifestInfo> {
+    require_main_window(window.label())?;
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = workspaces.lock().map_err(|error| error.to_string())?;
+        let project = state.active(id)?;
+        project
+            .read_lake_manifest()
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn inspect_dependency_toolchain(
+    window: WebviewWindow,
+    id: u32,
+    package: String,
+    workspaces: State<'_, Workspaces>,
+) -> Result<DependencyToolchainInfo> {
+    require_main_window(window.label())?;
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = workspaces.lock().map_err(|error| error.to_string())?;
+        let project = state.active(id)?;
+        project
+            .inspect_dependency_toolchain(&package)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn preflight_lake_project(
     window: WebviewWindow,
     id: u32,
     uris: Option<Vec<String>>,
+    package: Option<String>,
     env_path_extensions: Vec<String>,
     workspaces: State<'_, Workspaces>,
 ) -> Result<PreflightOutcome> {
@@ -719,6 +760,9 @@ async fn preflight_lake_project(
             }
             if let Some(uris) = &uris {
                 resolve_cache_file_paths(project, uris).map_err(|error| error.to_string())?;
+            }
+            if let Some(package) = &package {
+                verify_update_package(project, package).map_err(|error| error.to_string())?;
             }
             (
                 project.root().to_path_buf(),
@@ -737,6 +781,9 @@ async fn preflight_lake_project(
             verify_launch_pin(project, pin.as_ref())?;
             if let Some(uris) = &uris {
                 resolve_cache_file_paths(project, uris).map_err(|error| error.to_string())?;
+            }
+            if let Some(package) = &package {
+                verify_update_package(project, package).map_err(|error| error.to_string())?;
             }
         }
         match toolchain {
@@ -805,6 +852,9 @@ async fn run_lake_job(
                 }
                 if let LakeOperation::FetchFileCaches { uris } = &op_for_prep {
                     resolve_cache_file_paths(project, uris).map_err(|error| error.to_string())?;
+                }
+                if let LakeOperation::UpdateDependency { package } = &op_for_prep {
+                    verify_update_package(project, package).map_err(|error| error.to_string())?;
                 }
                 (
                     project.root().to_path_buf(),
@@ -2116,6 +2166,7 @@ fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
         | "lean-show-setup-error"
         | "project-build"
         | "project-clean"
+        | "project-update-dependency"
         | "project-fetch-cache"
         | "project-fetch-file-cache"
         | "project-fetch-all-open-file-caches"
@@ -2403,6 +2454,13 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     append(&lean, "project-clean", "Clean Project…", None, false)?;
     append(
         &lean,
+        "project-update-dependency",
+        "Update Dependency…",
+        None,
+        false,
+    )?;
+    append(
+        &lean,
         "project-fetch-cache",
         "Fetch Mathlib Cache",
         None,
@@ -2566,6 +2624,8 @@ fn main() {
             preflight_lake_project,
             run_lake_job,
             cancel_lake_job,
+            read_lake_manifest,
+            inspect_dependency_toolchain,
             list_published_toolchains,
             change_workspace_file,
             read_workspace_file,

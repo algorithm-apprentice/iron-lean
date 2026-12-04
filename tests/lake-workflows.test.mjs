@@ -58,4 +58,20 @@ test('updates pendingAcquireSetup only on completing qualifying workflows', () =
     nextPendingSetup('downloaded', 'post-trust-setup', 'completed'),
     undefined,
   );
+  assert.equal(
+    nextPendingSetup('downloaded', 'update-dependency', 'completed'),
+    undefined,
+  );
+  assert.equal(
+    nextPendingSetup('downloaded', 'update-dependency', 'cancelled'),
+    'downloaded',
+  );
+  assert.equal(
+    nextPendingSetup('downloaded', 'update-dependency', 'skipped'),
+    'downloaded',
+  );
+  assert.equal(
+    nextPendingSetup('created-mathlib', 'update-dependency', 'completed'),
+    'created-mathlib',
+  );
 });

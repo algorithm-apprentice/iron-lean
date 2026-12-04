@@ -276,14 +276,14 @@ pub fn collect_git_proxy_env(
     Ok(forwarded)
 }
 
-fn is_bidi_control(ch: char) -> bool {
+pub fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch,
         '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
 }
 
-fn strip_terminal_sequences(raw: &str) -> String {
+pub fn strip_terminal_sequences(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut index = 0;
