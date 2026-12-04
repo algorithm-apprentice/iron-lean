@@ -147,3 +147,59 @@ test('normalization runs inside the save job and returns only its own version', 
   assert.equal(document.text, 'newer  ');
   assert.equal(documents.dirty(document), true);
 });
+
+test('tracks normalized display alongside exact disk bytes for mixed line endings and BOMs', async () => {
+  const documents = new Documents();
+  const raw = '\ufeffname = "App"\r\ndefaultTargets = ["App"]\n';
+  const display = 'name = "App"\ndefaultTargets = ["App"]\n';
+  const document = documents.open(
+    {
+      uri: 'file:///project/lakefile.toml',
+      relative: 'lakefile.toml',
+      text: raw,
+      revision: 'r1',
+    },
+    display,
+  );
+  assert.equal(documents.dirty(document), false);
+  assert.equal(document.savedText, raw);
+
+  // Edit then undo back to admitted display: stays clean and save does not write.
+  documents.edit(document, `${display}# draft\n`);
+  assert.equal(documents.dirty(document), true);
+  documents.edit(document, display);
+  assert.equal(documents.dirty(document), false);
+  let writes = 0;
+  await documents.save(document, async () => {
+    writes++;
+    return 'r2';
+  });
+  assert.equal(writes, 0);
+  assert.equal(document.savedText, raw);
+
+  // Save changed text B preserving BOM, then undo back to A -> dirty.
+  const changed = `${display}# saved\n`;
+  documents.edit(document, changed);
+  assert.equal(documents.dirty(document), true);
+  await documents.save(
+    document,
+    async ({ text, revision }) => {
+      assert.equal(revision, 'r1');
+      assert.equal(text, `\ufeff${changed}`);
+      writes++;
+      return 'r2';
+    },
+    {
+      format: (text) => `\ufeff${text}`,
+      display: (_text, original) => original,
+    },
+  );
+  assert.equal(writes, 1);
+  assert.equal(documents.dirty(document), false);
+  assert.equal(document.savedText, `\ufeff${changed}`);
+
+  documents.edit(document, display);
+  assert.equal(documents.dirty(document), true);
+  documents.edit(document, changed);
+  assert.equal(documents.dirty(document), false);
+});

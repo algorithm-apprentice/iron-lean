@@ -426,7 +426,9 @@ impl Workspace {
                     &ancestors,
                     entries,
                 )?;
-            } else if kind.is_file() && editable_file_name(&name) {
+            } else if kind.is_file()
+                && (editable_file_name(&name) || (prefix.is_empty() && name == "lakefile.toml"))
+            {
                 let file = open_at(directory, &name, libc::O_NONBLOCK)?;
                 if let Ok(info) = regular(&file) {
                     entries.insert(

@@ -1,5 +1,8 @@
+import { editorRangeFits } from './editor-protocol.mjs';
+
 function markerKey(marker) {
   return JSON.stringify([
+    marker.owner,
     marker.startLineNumber,
     marker.startColumn,
     marker.endLineNumber,
@@ -24,6 +27,10 @@ export function bindProblemsPanel(
     [levels.Info, 'Information'],
   ]);
   let deferredFocus = false;
+  const currentMarker = (tab, marker) =>
+    marker.owner !== 'lakefile' ||
+    (tab.lakefileValidatedVersion === tab.wireVersion &&
+      editorRangeFits(marker, tab.model));
 
   function focusFirst() {
     const target = rows.querySelector('button') ?? control;
@@ -48,13 +55,15 @@ export function bindProblemsPanel(
       : undefined;
     const items = [];
     for (const tab of documents.all()) {
-      if (tab.readOnly || !tab.model) continue;
+      if (tab.readOnly || !tab.model || tab.model.isDisposed()) continue;
       const version = tab.wireVersion;
-      const filter = { owner: 'lean', resource: tab.model.uri };
-      const markers = monaco.editor.getModelMarkers(filter);
+      const resource = tab.model.uri;
+      const markers = ['lean', 'lakefile'].flatMap((owner) =>
+        monaco.editor.getModelMarkers({ owner, resource }),
+      );
       for (const marker of markers) {
         const label = labels.get(marker.severity);
-        if (!label) continue;
+        if (!label || !currentMarker(tab, marker)) continue;
         const key = markerKey(marker);
         const entry = document.createElement('li');
         const row = document.createElement('button');
@@ -70,8 +79,10 @@ export function bindProblemsPanel(
         row.addEventListener('click', () => {
           if (
             documents.match(tab.uri, version) === tab &&
+            !tab.model.isDisposed() &&
+            currentMarker(tab, marker) &&
             monaco.editor
-              .getModelMarkers(filter)
+              .getModelMarkers({ owner: marker.owner, resource })
               .some((item) => markerKey(item) === key)
           ) {
             reveal(tab, marker);
@@ -93,5 +104,5 @@ export function bindProblemsPanel(
   }
 
   monaco.editor.onDidChangeMarkers(render);
-  return { focusFirst, restoreFocus };
+  return { focusFirst, restoreFocus, render };
 }

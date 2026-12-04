@@ -84,6 +84,11 @@ import {
 import 'monaco-editor/editor/contrib/comment/browser/comment.js';
 import { nextPendingSetup, openCacheFilePicks } from './lake-workflows.mjs';
 import {
+  completeLakefileToml,
+  hoverLakefileToml,
+  validateLakefileToml,
+} from './lakefile-toml.mjs';
+import {
   callHierarchy,
   hasModuleHierarchy,
   moduleHierarchy,
@@ -133,10 +138,30 @@ monaco.languages.register({
   id: 'lean4markdown',
   extensions: ['.lean4markdown'],
 });
+const lakefileToml = 'lakefile.toml';
+monaco.languages.register({ id: 'toml', filenames: [lakefileToml] });
+const tomlBrackets = [
+  ['[', ']'],
+  ['{', '}'],
+];
+const tomlPairs = tomlBrackets.map(([open, close]) => ({ open, close }));
+const tomlQuotes = ['"', "'"].map((quote) => ({ open: quote, close: quote }));
+monaco.languages.setLanguageConfiguration('toml', {
+  comments: { lineComment: '#' },
+  brackets: tomlBrackets,
+  autoClosingPairs: [
+    ...tomlPairs,
+    ...tomlQuotes.map((pair) => ({ ...pair, notIn: ['string', 'comment'] })),
+  ],
+  surroundingPairs: [...tomlPairs, ...tomlQuotes],
+});
 
 const isLeanPath = (path) => path.endsWith('.lean');
 const isLeanSource = (tab) => !!tab && isLeanPath(tab.relative);
 const isEditableLeanSource = (tab) => isLeanSource(tab) && !tab.readOnly;
+const isLakefile = (tab) => !tab?.readOnly && tab?.relative === lakefileToml;
+const isProjectLakefile = (path) =>
+  path === lakefileToml || path.toLowerCase() === 'lakefile.lean';
 const sourceJumps = {
   'go-definition': ['definitionProvider', 'editor.action.revealDefinition'],
   'go-declaration': ['declarationProvider', 'editor.action.revealDeclaration'],
@@ -282,6 +307,33 @@ if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
         scratch: monaco.editor
           .getModels()
           .filter(({ uri }) => uri.scheme === 'iron-lean-compare').length,
+      };
+    },
+    comparisonTomlServices: async () => {
+      const scratch = monaco.editor
+        .getModels()
+        .find(
+          (candidate) =>
+            candidate.uri.scheme === 'iron-lean-compare' &&
+            candidate.getLanguageId() === 'toml',
+        );
+      if (!scratch) return null;
+      const position = new monaco.Position(4, 4);
+      const [hovers, completion] = await Promise.all([
+        invokeEditorCommand('_executeHoverProvider', scratch.uri, position),
+        invokeEditorCommand(
+          '_executeCompletionItemProvider',
+          scratch.uri,
+          position,
+        ),
+      ]);
+      return {
+        markers: monaco.editor.getModelMarkers({
+          owner: 'lakefile',
+          resource: scratch.uri,
+        }).length,
+        hovers: hovers.length,
+        suggestions: completion.suggestions.length,
       };
     },
     leanEditorOptions: () => ({
@@ -806,6 +858,38 @@ monaco.languages.registerHoverProvider('lean4', {
         contents: hoverContents({ kind: 'plaintext', value: hover.text }),
       }
     );
+  },
+});
+function isAdmittedLakefileModel(source) {
+  return (
+    project &&
+    !project.standaloneFile &&
+    !source.isDisposed() &&
+    workspaceTab(lakefileToml)?.model === source
+  );
+}
+monaco.languages.registerCompletionItemProvider('toml', {
+  triggerCharacters: ['[', '.', '=', ' ', '"', "'"],
+  provideCompletionItems(source, { lineNumber, column }) {
+    if (!isAdmittedLakefileModel(source)) return;
+    const kinds = monaco.languages.CompletionItemKind;
+    const suggestions = completeLakefileToml(
+      source.getValue(),
+      lineNumber,
+      column,
+    ).map(({ kind, ...item }) => ({
+      ...item,
+      kind: { key: kinds.Property, value: kinds.Value, header: kinds.Struct }[
+        kind
+      ],
+    }));
+    return { suggestions };
+  },
+});
+monaco.languages.registerHoverProvider('toml', {
+  provideHover(source, { lineNumber, column }) {
+    if (isAdmittedLakefileModel(source))
+      return hoverLakefileToml(source.getValue(), lineNumber, column);
   },
 });
 editor.addCommand(
@@ -1612,7 +1696,8 @@ function sendCursor(force = false) {
     context.clear();
     navigationResults.retireStale();
     void infoview.sink.cursor(undefined);
-    if (selected && !isLeanSource(selected)) setStatus('Editing Markdown');
+    if (isLakefile(selected)) setStatus('Editing Lakefile');
+    else if (selected && !isLeanSource(selected)) setStatus('Editing Markdown');
     else if (selected?.readOnly) setStatus('Read-only Lean source');
     else if (active?.ready && !active.broken)
       setStatus('Lean is ready. Open a file to check it.');
@@ -2212,6 +2297,7 @@ function createLeanModel(text, resource) {
 }
 
 function languageForPath(relative) {
+  if (relative === lakefileToml) return 'toml';
   if (isLeanPath(relative)) return 'lean4';
   return relative.endsWith('.lean4markdown') ? 'lean4markdown' : 'markdown';
 }
@@ -2225,17 +2311,59 @@ function createSourceModel(text, resource, relative) {
 }
 
 function admitTab(snapshot, stagedModel) {
-  const tab = documents.open(snapshot);
-  if (!tab.model) {
-    const resource = monaco.Uri.parse(tab.uri);
-    tab.model =
-      stagedModel ?? createSourceModel(tab.text, resource, tab.relative);
-    if (stagedModel && stagedModel.getValue() !== tab.text) {
-      documents.edit(tab, stagedModel.getValue());
-    }
-    tab.model.onDidChangeContent((event) => changeDocument(tab, event));
+  const existing = documents.get(snapshot.uri);
+  if (existing) return existing;
+  const resource = monaco.Uri.parse(snapshot.uri);
+  const source =
+    stagedModel ??
+    createSourceModel(snapshot.text, resource, snapshot.relative);
+  const display = stagedModel ? snapshot.text : source.getValue();
+  const tab = documents.open(snapshot, display);
+  tab.bom = !stagedModel && snapshot.text.startsWith('\ufeff') ? '\ufeff' : '';
+  tab.model = source;
+  if (stagedModel && source.getValue() !== tab.text) {
+    documents.edit(tab, source.getValue());
+  }
+  tab.model.onDidChangeContent((event) => changeDocument(tab, event));
+  if (isLakefile(tab)) {
+    tab.model.onWillDispose(() => clearTimeout(tab.lakefileValidationTimer));
+    validateLakefile(tab);
   }
   return tab;
+}
+
+function validateLakefile(tab) {
+  clearTimeout(tab.lakefileValidationTimer);
+  const markers = validateLakefileToml(tab.model.getValue()).map(
+    ({ severity, ...marker }) => ({
+      ...marker,
+      source: 'Lakefile',
+      severity:
+        severity === 'error'
+          ? monaco.MarkerSeverity.Error
+          : monaco.MarkerSeverity.Warning,
+    }),
+  );
+  tab.lakefileValidatedVersion = tab.wireVersion;
+  monaco.editor.setModelMarkers(tab.model, 'lakefile', markers);
+}
+
+function scheduleLakefileValidation(tab) {
+  clearTimeout(tab.lakefileValidationTimer);
+  const owner = project;
+  const source = tab.model;
+  const version = source.getVersionId();
+  tab.lakefileValidationTimer = setTimeout(() => {
+    if (
+      project === owner &&
+      documents.get(tab.uri) === tab &&
+      tab.model === source &&
+      !source.isDisposed() &&
+      source.getVersionId() === version
+    )
+      validateLakefile(tab);
+  }, 150);
+  problems.render();
 }
 
 function normalizeSavedTab(tab, plan) {
@@ -2305,6 +2433,19 @@ async function saveTab(tab) {
   if (tab.readOnly || !documents.canSave(tab)) return;
   const id = project.id;
   const plan = isLeanSource(tab) ? leanSavePlan(tab.text) : undefined;
+  const bom = !isLeanSource(tab) ? (tab.bom ?? '') : '';
+  const formatting = plan
+    ? {
+        format: () => plan.text,
+        display: () => plan.text,
+        apply: () => normalizeSavedTab(tab, plan),
+      }
+    : bom
+      ? {
+          format: (text) => `${bom}${text}`,
+          display: (_text, original) => original,
+        }
+      : undefined;
   try {
     const saving = documents.save(
       tab,
@@ -2314,13 +2455,20 @@ async function saveTab(tab) {
         }
         return invoke('save_workspace_file', { id, ...snapshot });
       },
-      plan && {
-        format: () => plan.text,
-        apply: () => normalizeSavedTab(tab, plan),
-      },
+      formatting,
     );
     updateControls();
-    return await saving;
+    const result = await saving;
+    if (
+      isProjectLakefile(tab.relative) &&
+      active &&
+      !active.broken &&
+      active.configurationReady &&
+      active.projectId === id
+    ) {
+      void checkConfiguration(active);
+    }
+    return result;
   } catch (error) {
     throw new Error(`Could not save ${tab.relative}: ${error}`);
   } finally {
@@ -2538,6 +2686,10 @@ function commitWorkspaceEdit(run, targets, label) {
       for (const { source } of staged) source.dispose();
       for (const { tab } of targets) {
         if (!tab) continue;
+        if (isLakefile(tab)) {
+          validateLakefile(tab);
+          continue;
+        }
         const opened = run?.open.get(tab);
         // Undo restores Monaco’s alternative version but advances its event version.
         if (
@@ -2720,6 +2872,8 @@ async function replaceWorkspace(candidate, owner) {
     documents.close(tab);
     tab.model.dispose();
   }
+  monaco.editor.removeAllMarkers('lakefile');
+  problems.render();
   project = candidate;
   comparePath = undefined;
   renderTabs();
@@ -3935,6 +4089,11 @@ function closeLeanDocument(tab) {
 async function discardTab(tab) {
   editor.updateOptions({ readOnly: true });
   documents.close(tab);
+  if (isLakefile(tab)) {
+    clearTimeout(tab.lakefileValidationTimer);
+    monaco.editor.setModelMarkers(tab.model, 'lakefile', []);
+    problems.render();
+  }
   // Let InfoView unmount the retired cursor before switching to the next tab.
   const reset =
     selected === tab ? flushSync(() => clearDocument(tab)) : clearDocument(tab);
@@ -4219,7 +4378,7 @@ function explorerActions(target) {
       const compare = kind === 'mark' || kind === 'compare';
       control.hidden =
         !file ||
-        (!compare && file.toLowerCase() === 'lakefile.lean') ||
+        (!compare && isProjectLakefile(file)) ||
         (kind === 'compare' && (!comparePath || comparePath === file));
       control.disabled = control.hidden;
     }
@@ -4249,7 +4408,11 @@ function explorerActions(target) {
       );
     } else if (Object.hasOwn(explorerTitles, action)) {
       const source = action === 'move' || action === 'trash' ? file : undefined;
-      if (!source && (action === 'move' || action === 'trash')) return;
+      if (
+        (action === 'move' || action === 'trash') &&
+        (!source || isProjectLakefile(source))
+      )
+        return;
       await reviseExplorer(action, source, folder, current);
     }
   });
@@ -4539,6 +4702,7 @@ function changeDocument(tab, event) {
   if (applyingWorkspaceEdit) return;
   dismissInfoviewMenu();
   documents.edit(tab, tab.model.getValue());
+  if (isLakefile(tab)) scheduleLakefileValidation(tab);
   renderTabs();
   const run = active;
   const opened = run?.open.get(tab);

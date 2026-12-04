@@ -39,6 +39,7 @@ import {
   createLakeWorkflowFixture,
   verifyLakeWorkflows,
 } from './lake-workflows.mjs';
+import { verifyLakefileEditing } from './lakefile-editing.mjs';
 import { jumpSource, verifySourceJumps } from './navigation.mjs';
 import {
   createNestedProjectFixture,
@@ -83,6 +84,7 @@ const downloadProjectsOnly =
   process.argv.includes('--download-project-picker-ax');
 const lakeWorkflowsOnly = process.argv.includes('--lake-workflows');
 const updateDependencyOnly = process.argv.includes('--update-dependency');
+const lakefileEditingOnly = process.argv.includes('--lakefile-editing');
 const standaloneFilesOnly =
   process.argv.includes('--standalone-files') ||
   process.argv.includes('--standalone-picker-ax');
@@ -99,7 +101,8 @@ const isolatedToolchainCase =
   createProjectsOnly ||
   downloadProjectsOnly ||
   lakeWorkflowsOnly ||
-  updateDependencyOnly;
+  updateDependencyOnly ||
+  lakefileEditingOnly;
 const liveAnnotations = process.argv.includes('--annotations-live');
 const annotationsOnly =
   liveAnnotations || process.argv.includes('--annotations');
@@ -1419,6 +1422,21 @@ try {
       clickFile,
       elanHome,
       processes,
+    });
+  } else if (lakefileEditingOnly) {
+    await verifyLakefileEditing({
+      js,
+      menu,
+      dispatch,
+      eventually,
+      project,
+      sandbox,
+      start,
+      state,
+      hasGoals,
+      source,
+      clickFile,
+      elanHome,
     });
   } else if (updateDependencyOnly) {
     await verifyUpdateDependency({

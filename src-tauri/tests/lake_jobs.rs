@@ -104,6 +104,9 @@ fn cache_file_resolution_rejects_bad_paths_and_deduplicates_valid_sources() {
     let missing_uri = Url::from_file_path(ws.root().join("Missing.lean"))
         .unwrap()
         .to_string();
+    let lakefile_uri = Url::from_file_path(ws.root().join("lakefile.toml"))
+        .unwrap()
+        .to_string();
 
     // Valid URIs deduplicated in order.
     assert_eq!(
@@ -117,8 +120,15 @@ fn cache_file_resolution_rejects_bad_paths_and_deduplicates_valid_sources() {
     // Reject empty and >256.
     assert!(resolve_cache_file_paths(&ws, &[]).is_err());
     assert!(resolve_cache_file_paths(&ws, &vec![proof_uri.clone(); 257]).is_err());
-    // Reject non-.lean, - prefix, hard-linked, outside, missing.
-    for bad in [md_uri, dash_uri, hard_uri, outside_uri, missing_uri] {
+    // Reject non-.lean (including root lakefile.toml), - prefix, hard-linked, outside, missing.
+    for bad in [
+        md_uri,
+        lakefile_uri,
+        dash_uri,
+        hard_uri,
+        outside_uri,
+        missing_uri,
+    ] {
         assert!(resolve_cache_file_paths(&ws, &[bad]).is_err());
     }
     // Reject symlinked replacement and newly introduced nested boundary.

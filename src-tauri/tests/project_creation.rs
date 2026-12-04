@@ -78,7 +78,7 @@ fn private_stages_never_open_and_publish_only_to_a_new_destination() {
     second.publish().unwrap();
     let workspace = second.admit().unwrap();
     assert_eq!(workspace.root(), parent.join("Second"));
-    assert_eq!(workspace.files().unwrap(), ["Main.lean"]);
+    assert_eq!(workspace.files().unwrap(), ["Main.lean", "lakefile.toml"]);
 }
 
 #[test]

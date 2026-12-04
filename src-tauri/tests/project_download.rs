@@ -377,7 +377,7 @@ async fn clone_validates_lake_roots_skips_submodules_and_cleans_up_safely() {
     )
     .unwrap();
     let reopened = Workspace::open(ws.root()).unwrap();
-    assert_eq!(reopened.files().unwrap(), ["Main.lean"]);
+    assert_eq!(reopened.files().unwrap(), ["Main.lean", "lakefile.toml"]);
     assert!(reopened.folders().unwrap().is_empty());
     assert!(reopened.nested_projects().unwrap().is_empty());
     assert!(reopened

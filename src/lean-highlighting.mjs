@@ -1,5 +1,6 @@
 import lean4 from '@shikijs/langs/lean4';
 import markdown from '@shikijs/langs/markdown';
+import toml from '@shikijs/langs/toml';
 import { shikiToMonaco } from '@shikijs/monaco';
 import darkPlus from '@shikijs/themes/dark-plus';
 import lightPlus from '@shikijs/themes/light-plus';
@@ -116,7 +117,7 @@ export function createLeanHighlighter() {
   );
   return createHighlighterCore({
     themes,
-    langs: [leanWithDocMarkup, markdownWithLean],
+    langs: [leanWithDocMarkup, markdownWithLean, toml],
     engine: createJavaScriptRegexEngine(),
   });
 }

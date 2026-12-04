@@ -49,7 +49,10 @@ fn outer_projects_do_not_admit_files_past_a_lean_root_marker() {
     }
     fs::write(child.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
     let workspace = Workspace::open(root).unwrap();
-    assert_eq!(workspace.files().unwrap(), ["Sources é/Main.lean"]);
+    assert_eq!(
+        workspace.files().unwrap(),
+        ["Sources é/Main.lean", "lakefile.toml"]
+    );
     assert_eq!(workspace.folders().unwrap(), ["Group", "Sources é"]);
     assert_eq!(
         workspace.nested_projects().unwrap(),
@@ -184,6 +187,10 @@ fn a_standalone_file_uses_its_enclosing_pin_and_never_admits_siblings() {
     let plain = selection.admit().unwrap();
     assert!(plain.toolchain_pin().unwrap().is_none());
     assert_eq!(plain.files().unwrap(), ["Only.lean"]);
+    let lakefile = parent.join("lakefile.toml");
+    fs::write(&lakefile, "name = \"NewProject\"\n").unwrap();
+    assert!(plain.read("lakefile.toml").is_err());
+    fs::remove_file(lakefile).unwrap();
 
     let pin = root.join("lean-toolchain");
     fs::write(&pin, "leanprover/lean4:v4.35.0\n").unwrap();
@@ -527,6 +534,98 @@ fn admits_markdown_as_guarded_workspace_text_without_trimming() {
         assert_eq!(fs::read_to_string(root.join(name)).unwrap(), "Change  \n\n");
     }
     assert!(workspace.read("Alias.md").is_err());
+}
+
+#[test]
+fn admits_root_lakefile_toml_for_editing_without_allowing_file_changes_or_links() {
+    let (_dir, existing) = fixture();
+    let root = existing.root();
+    fs::write(root.join("Other.toml"), "x = 1\n").unwrap();
+    fs::create_dir_all(root.join("Sub")).unwrap();
+    fs::write(root.join("Sub/lakefile.toml"), "name = \"Sub\"\n").unwrap();
+    let workspace = Workspace::open(root).unwrap();
+    assert_eq!(
+        workspace.files().unwrap(),
+        ["Sources é/Main.lean", "lakefile.toml"]
+    );
+    let opened = workspace.read("lakefile.toml").unwrap();
+    assert_eq!(opened.relative, "lakefile.toml");
+    assert_eq!(opened.text, "name = \"Fixture\"\n");
+    let revision = workspace
+        .save("lakefile.toml", &opened.revision, "name = \"Fixture\"  \n")
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("lakefile.toml")).unwrap(),
+        "name = \"Fixture\"  \n"
+    );
+    assert!(workspace.read("Other.toml").is_err());
+    assert!(workspace.read("Sub/lakefile.toml").is_err());
+
+    // apply_file_change still forbids creating, moving/renaming, or trashing lakefile.toml.
+    assert!(workspace
+        .apply_file_change(
+            FileChange::CreateFile {
+                path: "lakefile.toml".into()
+            },
+            &[],
+        )
+        .is_err());
+    assert!(workspace
+        .apply_file_change(
+            FileChange::Move {
+                source: "lakefile.toml".into(),
+                destination: "Renamed.lean".into(),
+                expected: revision.clone(),
+            },
+            &[],
+        )
+        .is_err());
+    assert!(workspace
+        .apply_file_change(
+            FileChange::Trash {
+                source: "lakefile.toml".into(),
+                expected: revision,
+            },
+            &[],
+        )
+        .is_err());
+
+    // Symlinked or hard-linked root lakefile.toml is not admitted into files() or readable.
+    let outside = tempfile::tempdir().unwrap();
+    let ext = outside.path().join("external.toml");
+    fs::write(&ext, "name = \"External\"\n").unwrap();
+    fs::write(root.join("lakefile.lean"), "import Lake\n").unwrap();
+    fs::remove_file(root.join("lakefile.toml")).unwrap();
+    symlink(&ext, root.join("lakefile.toml")).unwrap();
+    let linked_ws = Workspace::open(root).unwrap();
+    assert!(!linked_ws
+        .files()
+        .unwrap()
+        .iter()
+        .any(|f| f == "lakefile.toml"));
+    assert!(linked_ws.read("lakefile.toml").is_err());
+
+    fs::remove_file(root.join("lakefile.toml")).unwrap();
+    fs::hard_link(&ext, root.join("lakefile.toml")).unwrap();
+    let hard_ws = Workspace::open(root).unwrap();
+    assert!(!hard_ws
+        .files()
+        .unwrap()
+        .iter()
+        .any(|f| f == "lakefile.toml"));
+    assert!(hard_ws.read("lakefile.toml").is_err());
+
+    fs::remove_file(root.join("lakefile.toml")).unwrap();
+    fs::File::create(root.join("lakefile.toml"))
+        .unwrap()
+        .set_len(2 * 1024 * 1024 + 1)
+        .unwrap();
+    let oversized = Workspace::open(root).unwrap();
+    assert_eq!(
+        oversized.files().unwrap(),
+        ["Sources é/Main.lean", "lakefile.lean"]
+    );
+    assert!(oversized.read("lakefile.toml").is_err());
 }
 
 #[test]
