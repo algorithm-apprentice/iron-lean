@@ -1,6 +1,6 @@
 use super::{
-    editable_file_name, identity, invalid, open_at, regular, revision, Entry, Identity, Workspace,
-    CONFIGURATION_FILES, MAX_FILE_BYTES,
+    editable_file_name, identity, invalid, open_at, regular, revision, Entry, EntryKind, Identity,
+    Workspace, CONFIGURATION_FILES, MAX_FILE_BYTES,
 };
 use objc2::rc::autoreleasepool;
 use objc2_foundation::{NSComparisonResult, NSFileManager, NSString, NSURL};
@@ -45,7 +45,7 @@ pub enum FileOutcome {
 }
 
 // Use the kernel's spelling when checking admitted names on a case-insensitive volume.
-fn descriptor_path(file: &File) -> io::Result<PathBuf> {
+pub(super) fn descriptor_path(file: &File) -> io::Result<PathBuf> {
     let mut buffer = [0u8; libc::PATH_MAX as usize];
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } < 0 {
         return Err(io::Error::last_os_error());
@@ -57,7 +57,7 @@ fn descriptor_path(file: &File) -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsStr::from_bytes(&buffer[..end])))
 }
 
-fn mkdir(parent: &File, name: &str, mode: libc::mode_t) -> io::Result<()> {
+pub(super) fn mkdir(parent: &File, name: &str, mode: libc::mode_t) -> io::Result<()> {
     let name = CString::new(name)?;
     if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) } != 0 {
         return Err(io::Error::last_os_error());
@@ -65,7 +65,12 @@ fn mkdir(parent: &File, name: &str, mode: libc::mode_t) -> io::Result<()> {
     Ok(())
 }
 
-fn move_exclusively(from: &File, leaf: &str, to: &File, destination: &str) -> io::Result<()> {
+pub(super) fn move_exclusively(
+    from: &File,
+    leaf: &str,
+    to: &File,
+    destination: &str,
+) -> io::Result<()> {
     let leaf = CString::new(leaf)?;
     let destination = CString::new(destination)?;
     if unsafe {
@@ -83,6 +88,15 @@ fn move_exclusively(from: &File, leaf: &str, to: &File, destination: &str) -> io
     Ok(())
 }
 
+fn name_matches(name: &NSString, other: &str, case_sensitive: bool) -> bool {
+    let other = NSString::from_str(other).precomposedStringWithCanonicalMapping();
+    if case_sensitive {
+        name == &*other
+    } else {
+        name.caseInsensitiveCompare(&other) == NSComparisonResult::Same
+    }
+}
+
 struct Location<'a> {
     workspace: &'a Workspace,
     relative: &'a str,
@@ -90,6 +104,7 @@ struct Location<'a> {
     leaf: &'a str,
     parent: File,
     ancestors: Vec<Identity>,
+    case_sensitive: bool,
 }
 
 impl<'a> Location<'a> {
@@ -98,22 +113,27 @@ impl<'a> Location<'a> {
         relative: &'a str,
         entries: &HashMap<String, Entry>,
     ) -> io::Result<Self> {
-        if relative.len() > 1024
-            || relative.chars().any(char::is_control)
-            || CONFIGURATION_FILES
-                .iter()
-                .any(|name| relative.eq_ignore_ascii_case(name))
-        {
-            return Err(invalid(
-                "Choose an editable project path other than its configuration files.",
-            ));
+        if relative.len() > 1024 || relative.chars().any(char::is_control) {
+            return Err(invalid("Choose an editable project path."));
         }
         let (parent, ancestors, leaf) = workspace.resolve_parent(relative)?;
+        let case_sensitive =
+            unsafe { libc::fpathconf(parent.as_raw_fd(), libc::_PC_CASE_SENSITIVE) } == 1;
+        if autoreleasepool(|_| {
+            let name = NSString::from_str(leaf).precomposedStringWithCanonicalMapping();
+            CONFIGURATION_FILES
+                .iter()
+                .any(|marker| name_matches(&name, marker, case_sensitive))
+        }) {
+            return Err(invalid(
+                "Choose a path other than a project configuration file.",
+            ));
+        }
         let path = workspace.root.join(relative);
         if let Some((parent_path, _)) = relative.rsplit_once('/') {
             let id = identity(&parent.metadata()?);
             if !entries.get(parent_path).is_some_and(|entry| {
-                entry.directory
+                entry.kind == EntryKind::Directory
                     && entry.file == id
                     && entry.parents.as_slice() == &ancestors[..ancestors.len() - 1]
             }) {
@@ -130,6 +150,7 @@ impl<'a> Location<'a> {
             leaf,
             parent,
             ancestors,
+            case_sensitive,
         })
     }
 
@@ -161,7 +182,11 @@ impl<'a> Location<'a> {
             Entry {
                 parents: self.ancestors.clone(),
                 file: identity(info),
-                directory,
+                kind: if directory {
+                    EntryKind::Directory
+                } else {
+                    EntryKind::File
+                },
             },
         );
     }
@@ -174,8 +199,6 @@ impl<'a> Location<'a> {
         if entries.contains_key(self.relative) {
             return true;
         }
-        let case_sensitive =
-            unsafe { libc::fpathconf(self.parent.as_raw_fd(), libc::_PC_CASE_SENSITIVE) } == 1;
         autoreleasepool(|_| {
             let leaf = NSString::from_str(self.leaf).precomposedStringWithCanonicalMapping();
             let indexed = entries
@@ -190,14 +213,9 @@ impl<'a> Location<'a> {
                 let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
                 (folder == parent).then_some(name)
             });
-            indexed.chain(open).any(|name| {
-                let sibling = NSString::from_str(name).precomposedStringWithCanonicalMapping();
-                if case_sensitive {
-                    leaf == sibling
-                } else {
-                    leaf.caseInsensitiveCompare(&sibling) == NSComparisonResult::Same
-                }
-            })
+            indexed
+                .chain(open)
+                .any(|name| name_matches(&leaf, name, self.case_sensitive))
         })
     }
 }
@@ -224,7 +242,7 @@ impl ReviewedFile {
         let info = regular(&file)?;
         let id = identity(&info);
         if !entries.get(location.relative).is_some_and(|entry| {
-            !entry.directory && entry.file == id && entry.parents == location.ancestors
+            entry.kind == EntryKind::File && entry.file == id && entry.parents == location.ancestors
         }) || revision(&info) != expected
         {
             return Err(invalid(
@@ -266,6 +284,7 @@ impl Workspace {
         change: FileChange,
         reserved_paths: &[String],
     ) -> io::Result<FileOutcome> {
+        self.require_lake_project()?;
         self.change_file(change, reserved_paths, platform_trash)
     }
 

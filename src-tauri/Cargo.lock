@@ -1737,10 +1737,12 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 name = "iron-lean"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "libc",
  "lsp-server",
  "notify",
  "objc2",
+ "objc2-app-kit",
  "objc2-foundation",
  "rfd",
  "serde",

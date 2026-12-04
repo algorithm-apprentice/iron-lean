@@ -7,7 +7,9 @@ use serde_json::{json, Value};
 use std::{
     env,
     ffi::{OsStr, OsString},
+    fs,
     io::{self, Read},
+    os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
     process::{ChildStdin, Command, Stdio},
     thread,
@@ -28,10 +30,21 @@ pub struct LeanInput {
 
 impl LeanInput {
     pub fn new(input: ChildStdin) -> io::Result<Self> {
+        Self::with_message_check(input, |_| Ok(()))
+    }
+
+    pub fn with_message_check(
+        input: ChildStdin,
+        mut check: impl FnMut(&Message) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
         let mut input = tokio::process::ChildStdin::from_std(input)?;
         let (sender, mut receiver) = mpsc::channel::<PendingWrite>(16);
         let task = tokio::spawn(async move {
             while let Some((message, reply)) = receiver.recv().await {
+                if let Err(error) = check(&message) {
+                    let _ = reply.send(Err(error));
+                    continue;
+                }
                 let mut frame = Vec::new();
                 let result = match message.write(&mut frame) {
                     Ok(()) => input.write_all(&frame).await,
@@ -158,6 +171,19 @@ pub fn effective_toolchain(state: &Value) -> Toolchain {
         },
         None => Toolchain::Missing(name.into()),
     }
+}
+
+pub fn elan_selection_matches(state: &Value, pin: Option<&Path>) -> bool {
+    let active = &state["toolchains"]["active_override"];
+    let reason = &active["reason"];
+    reason.as_str() == Some("Environment")
+        || reason["OverrideDB"]
+            .as_str()
+            .is_some_and(|path| Path::new(path).is_absolute())
+        || reason["ToolchainFile"]
+            .as_str()
+            .is_some_and(|path| Some(Path::new(path)) == pin)
+        || (pin.is_none() && active.is_null())
 }
 
 const MAX_SERVER_LIST_ITEMS: usize = 32;
@@ -420,21 +446,60 @@ pub fn lake_command(
             "the toolchain is missing Lake or Lean",
         ));
     }
-    let mut command = Command::new(lake);
+    let mut command = pinned_server_command(lake, sysroot, project_root, env_path_extensions);
     command
         .args(["serve", "--"])
         .arg(project_root)
+        .args(server_args);
+    Ok(command)
+}
+
+pub fn lean_file_command(
+    sysroot: &Path,
+    parent: &Path,
+    server_args: &[String],
+    env_path_extensions: &[String],
+) -> io::Result<(Command, tempfile::TempDir)> {
+    validate_server_options(server_args, env_path_extensions)?;
+    let lean = sysroot.join("bin/lean");
+    if !lean.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the toolchain is missing Lean",
+        ));
+    }
+    let helper_directory = tempfile::Builder::new()
+        .prefix("iron-lean-server-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let helper = helper_directory.path().canonicalize()?.join("no-lake");
+    // Lean writes a full JSON line before inspecting the no-Lakefile exit status.
+    fs::write(&helper, "#!/bin/sh\nIFS= read -r header\nexit 2\n")?;
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+    let mut command = pinned_server_command(lean, sysroot, parent, env_path_extensions);
+    command
+        .arg("--server")
         .args(server_args)
-        .current_dir(project_root)
-        .env("LEAN_SYSROOT", sysroot);
+        .env("LAKE", helper);
+    Ok((command, helper_directory))
+}
+
+fn pinned_server_command(
+    binary: PathBuf,
+    sysroot: &Path,
+    root: &Path,
+    env_path_extensions: &[String],
+) -> Command {
+    let mut command = Command::new(binary);
+    command.current_dir(root).env("LEAN_SYSROOT", sysroot);
     if let Some(path) = extended_path(
         env::var_os("PATH").as_deref(),
-        Some(project_root),
+        Some(root),
         env_path_extensions,
     ) {
         command.env("PATH", path);
     }
-    Ok(command)
+    command
 }
 
 pub fn lake_reported_fallback(line: &str) -> bool {

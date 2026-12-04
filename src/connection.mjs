@@ -98,8 +98,12 @@ class IpcWriter extends AbstractMessageWriter {
     ) {
       window.ironLeanTest.definitionPosition = message.params.position;
     }
+    const send = () => invoke('send_lean', { session: this.session, message });
     const sent = this.#previous.then(() =>
-      invoke('send_lean', { session: this.session, message }),
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      window.ironLeanTest.sendLeanMessage
+        ? window.ironLeanTest.sendLeanMessage(message, send)
+        : send(),
     );
     this.#previous = sent.catch((error) =>
       this.fireError(error, message, undefined),

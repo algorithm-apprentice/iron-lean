@@ -1,8 +1,10 @@
 # Iron Lean
 
-Iron Lean is a macOS workbench for writing Lean 4 proofs in existing Lake projects. It uses Monaco for editing, the project's elan-managed Lean toolchain for language features, and the official InfoView for goals, hypotheses, and messages.
+Iron Lean is a macOS workbench for writing Lean 4 proofs in Lake projects and standalone Lean files. It uses Monaco for editing, an elan-managed toolchain for language features, and the official InfoView for goals, hypotheses, and messages.
 
-Choose **File → Open Project…** (`Command-O`) and select the Lake root containing `lean-toolchain` and `lakefile.lean` or `lakefile.toml`. Open a `.lean` file and grant trust in InfoView to start Lean. Editing, syntax highlighting, and **File → Save** (`Command-S`) remain available if Lean cannot start. **Dark Modern** and **Light Modern** follow the macOS appearance.
+Choose **File → Open Project…** (`Command-O`) to open a Lake project. Nested projects appear as separate entries in Explorer. Use **File → Open Lean File…** to open a `.lean` file in its owning project, or by itself when it has no Lake project. Grant trust to start Lean. Editing, syntax highlighting, and **File → Save** (`Command-S`) remain available without a running Lean session. **Dark Modern** and **Light Modern** follow the macOS appearance.
+
+Use **File → New Lean Project…** to create a Lean or Mathlib starter with an installed stable Lean version and an initial Git commit. Dependencies, builds, and caches are separate from creation.
 
 ## Build on macOS
 

@@ -420,7 +420,13 @@ summary {
   gap: 8px;
 }
 
-:is(#workbench-picker, #explorer-actions, #file-operation, #file-comparison) {
+:is(
+  #workbench-picker,
+  #explorer-actions,
+  #file-operation,
+  #file-comparison,
+  #new-lean-project
+) {
   box-sizing: border-box;
   width: min(38rem, calc(100vw - 32px));
   border: 1px solid var(--inputBorder);
@@ -428,18 +434,34 @@ summary {
   background: var(--widget);
   color: var(--text);
 }
-:is(#workbench-picker, #explorer-actions, #file-operation, #file-comparison)
+:is(
+    #workbench-picker,
+    #explorer-actions,
+    #file-operation,
+    #file-comparison,
+    #new-lean-project
+  )
   form {
   display: grid;
   gap: 8px;
 }
-:is(#workbench-picker, #explorer-actions, #file-operation, #file-comparison)
+:is(
+    #workbench-picker,
+    #explorer-actions,
+    #file-operation,
+    #file-comparison,
+    #new-lean-project
+  )
   :is(h2, p) {
   margin: 0;
 }
 #file-operation-path {
   box-sizing: border-box;
   width: 100%;
+}
+#new-lean-project label {
+  display: grid;
+  gap: 4px;
 }
 .explorer-action-list {
   display: grid;

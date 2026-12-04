@@ -330,36 +330,41 @@ export function composeConfigurationNotice({
   changedFiles = [],
   configCheckError = '',
   changedServerPreferences = [],
+  standalone = false,
 } = {}) {
   const hasFiles = changedFiles.length > 0;
   const hasServer = changedServerPreferences.length > 0;
   const hasError = Boolean(configCheckError);
   if (!hasFiles && !hasServer && !hasError) return null;
 
+  const configuration = standalone ? 'Lean toolchain' : 'Project configuration';
+  const current = standalone ? 'Lean toolchain' : 'Lake configuration';
+  const verificationError = standalone
+    ? `Cannot verify the Lean toolchain: ${configCheckError}`
+    : `Cannot verify project configuration: ${configCheckError}`;
   let banner;
   let title;
   let copy;
   if (hasFiles && hasServer) {
-    banner = `Project configuration (${changedFiles.join(', ')}) and server preferences (${changedServerPreferences.join(', ')}) changed. Restart Lean to apply them.`;
+    banner = `${configuration} (${changedFiles.join(', ')}) and server preferences (${changedServerPreferences.join(', ')}) changed. Restart Lean to apply them.`;
     title = 'Configuration and server preferences changed';
-    copy =
-      'Restart Lean to use the current Lake configuration and server preferences.';
+    copy = `Restart Lean to use the current ${current} and server preferences.`;
   } else if (hasFiles) {
-    banner = `Project configuration changed (${changedFiles.join(', ')}). Restart Lean to apply it.`;
-    title = 'Project configuration changed';
-    copy = 'Restart Lean to use the current Lake configuration.';
+    banner = `${configuration} changed (${changedFiles.join(', ')}). Restart Lean to apply it.`;
+    title = `${configuration} changed`;
+    copy = `Restart Lean to use the current ${current}.`;
   } else if (hasServer) {
     banner = `Server preferences changed (${changedServerPreferences.join(', ')}). Restart Lean to apply them.`;
     title = 'Lean server preferences changed';
     copy = 'Restart Lean to use the current server preferences.';
   } else {
-    banner = `Cannot verify project configuration: ${configCheckError}`;
-    title = 'Project configuration changed';
-    copy = 'Restart Lean to use the current Lake configuration.';
+    banner = verificationError;
+    title = `${configuration} changed`;
+    copy = `Restart Lean to use the current ${current}.`;
   }
 
   if (hasError && (hasFiles || hasServer)) {
-    banner = `${banner} Cannot verify project configuration: ${configCheckError}`;
+    banner = `${banner} ${verificationError}`;
   }
   return { banner, title, copy };
 }

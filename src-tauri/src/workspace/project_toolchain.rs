@@ -1,10 +1,13 @@
-use super::{invalid, open_at, regular, revision, SaveStage, Workspace, CONFIGURATION_FILES};
+use super::{
+    identity, invalid, open_at, regular, revision, SaveStage, Workspace, CONFIGURATION_FILES,
+};
 use crate::project_toolchain::canonical_project_toolchain;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::CString,
-    fs::Permissions,
+    fs::{File, Permissions},
     io::{self, Read, Write},
+    path::Path,
 };
 
 const DECLARATION: &str = CONFIGURATION_FILES[0];
@@ -23,32 +26,41 @@ pub struct ProjectToolchainChange {
     pub changed: bool,
 }
 
+pub(super) fn read_toolchain_at(
+    root: &Path,
+    anchor: &File,
+) -> io::Result<(ProjectToolchainSnapshot, Permissions)> {
+    let root_identity = identity(&anchor.metadata()?);
+    Workspace::verify_anchor(root, root_identity)?;
+    let file = open_at(anchor, DECLARATION, libc::O_NONBLOCK)?;
+    let before = regular(&file)?;
+    if before.len() > MAX_BYTES {
+        return Err(invalid("The lean-toolchain file is too large."));
+    }
+    let mut text = String::new();
+    file.take(MAX_BYTES + 1).read_to_string(&mut text)?;
+    let expected = revision(&before);
+    let current = open_at(anchor, DECLARATION, libc::O_NONBLOCK)?;
+    if text.len() as u64 > MAX_BYTES
+        || text.contains('\0')
+        || revision(&regular(&current)?) != expected
+    {
+        return Err(invalid(CHANGED));
+    }
+    Workspace::verify_anchor(root, root_identity)?;
+    Ok((
+        ProjectToolchainSnapshot {
+            text,
+            revision: expected,
+        },
+        before.permissions(),
+    ))
+}
+
 impl Workspace {
     fn read_project_toolchain(&self) -> io::Result<(ProjectToolchainSnapshot, Permissions)> {
-        self.verify_root()?;
-        let file = open_at(&self.anchor, DECLARATION, libc::O_NONBLOCK)?;
-        let before = regular(&file)?;
-        if before.len() > MAX_BYTES {
-            return Err(invalid("The lean-toolchain file is too large."));
-        }
-        let mut text = String::new();
-        file.take(MAX_BYTES + 1).read_to_string(&mut text)?;
-        let expected = revision(&before);
-        let current = open_at(&self.anchor, DECLARATION, libc::O_NONBLOCK)?;
-        if text.len() as u64 > MAX_BYTES
-            || text.contains('\0')
-            || revision(&regular(&current)?) != expected
-        {
-            return Err(invalid(CHANGED));
-        }
-        self.verify_root()?;
-        Ok((
-            ProjectToolchainSnapshot {
-                text,
-                revision: expected,
-            },
-            before.permissions(),
-        ))
+        self.require_lake_project()?;
+        read_toolchain_at(&self.root, &self.anchor)
     }
 
     pub fn project_toolchain(&self) -> io::Result<ProjectToolchainSnapshot> {

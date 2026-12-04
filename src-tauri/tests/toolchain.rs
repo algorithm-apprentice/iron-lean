@@ -3,17 +3,120 @@ use iron_lean::project_toolchain::{
     MAX_RELEASE_CATALOG_BYTES,
 };
 use iron_lean::{
-    effective_toolchain, extended_path, find_elan_in, lake_command, lake_reported_fallback,
-    parse_lean_short_version, validate_server_options, Toolchain,
+    effective_toolchain, elan_selection_matches, extended_path, find_elan_in, lake_command,
+    lake_reported_fallback, lean_file_command, parse_lean_short_version, validate_server_options,
+    Toolchain,
 };
 use serde_json::json;
 use std::{
     env,
     ffi::OsStr,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
+
+#[test]
+fn nested_preflight_requires_its_own_pin_or_an_explicit_elan_override() {
+    let pin = Path::new("/Projects/Outer/Child/lean-toolchain");
+    for (reason, allowed) in [
+        (json!({"ToolchainFile": pin}), true),
+        (
+            json!({"ToolchainFile": "/Projects/Outer/lean-toolchain"}),
+            false,
+        ),
+        (json!("Environment"), true),
+        (json!({"OverrideDB": "/Projects/Outer"}), true),
+        (serde_json::Value::Null, false),
+    ] {
+        assert_eq!(
+            elan_selection_matches(
+                &json!({ "toolchains": { "active_override": { "reason": reason } } }),
+                Some(pin)
+            ),
+            allowed
+        );
+    }
+}
+
+#[test]
+fn an_unpinned_file_accepts_only_the_default_or_an_explicit_override() {
+    for (active_override, allowed) in [
+        (json!(null), true),
+        (json!({"reason": "Environment"}), true),
+        (json!({"reason": {"OverrideDB": "/Files"}}), true),
+        (
+            json!({"reason": {"ToolchainFile": "/Files/lean-toolchain"}}),
+            false,
+        ),
+        (json!({"reason": "Unknown"}), false),
+    ] {
+        assert_eq!(
+            elan_selection_matches(
+                &json!({"toolchains": {"active_override": active_override}}),
+                None
+            ),
+            allowed
+        );
+    }
+}
+
+#[test]
+fn a_standalone_launch_uses_lean_and_drains_one_setup_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::write(bin.join("lean"), "").unwrap();
+    let (launch, lifetime) = lean_file_command(root, root, &["-q".into()], &[]).unwrap();
+    assert_eq!(launch.get_program(), bin.join("lean"));
+    assert_eq!(launch.get_args().collect::<Vec<_>>(), ["--server", "-q"]);
+    assert_eq!(launch.get_current_dir(), Some(root));
+    let helper = PathBuf::from(
+        launch
+            .get_envs()
+            .find(|(key, _)| *key == "LAKE")
+            .unwrap()
+            .1
+            .unwrap(),
+    );
+    assert_eq!(
+        Command::new(&helper)
+            .arg("available-imports")
+            .stdin(Stdio::null())
+            .status()
+            .unwrap()
+            .code(),
+        Some(2)
+    );
+    let mut setup = Command::new(&helper)
+        .arg("setup-file")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = setup.stdin.take().unwrap();
+    let header = format!("{{\"imports\":[\"{}\"]}}\n", "a".repeat(1024 * 1024));
+    let written = input.write_all(header.as_bytes());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = setup.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            setup.kill().unwrap();
+            break setup.wait().unwrap();
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    drop(input);
+    written.unwrap();
+    assert_eq!(status.code(), Some(2));
+    drop(lifetime);
+    assert!(!helper.exists());
+}
 
 #[test]
 fn project_picker_accepts_only_exact_official_pins() {

@@ -75,6 +75,24 @@ func typePath(_ path: String, to pid: pid_t) {
     }
 }
 
+func goToPickerPath(_ path: String, in app: AXUIElement, to pid: pid_t) throws {
+    _ = try eventually("The picker did not become the foreground application.") {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? true : nil
+    }
+    key(5, flags: [.maskCommand, .maskShift], to: pid)
+    RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+    if let focus: AXUIElement = attribute(app, "AXFocusedUIElement"),
+       (attribute(focus, "AXRole") as String?) == "AXTextField",
+       AXUIElementSetAttributeValue(focus, kAXValueAttribute as CFString, path as CFString) == .success {
+        // The native Go to Folder field accepted the path directly.
+    } else {
+        typePath(path, to: pid)
+    }
+    RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+    key(36, to: pid)
+    RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+}
+
 func verifyPicker() throws {
     guard AXIsProcessTrusted(), CommandLine.arguments.count == 3 else {
         throw CheckFailure(message: "Usage: swift picker.swift <Iron Lean.app> <Lake project root>; Accessibility permission is required.")
@@ -124,21 +142,7 @@ func verifyPicker() throws {
     }
     key(31, flags: [.maskCommand], to: pid)
     _ = try eventually("The second native picker did not appear.") { find(app, title: "Cancel") }
-    _ = try eventually("The picker did not become the foreground application.") {
-        NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? true : nil
-    }
-    key(5, flags: [.maskCommand, .maskShift], to: pid)
-    RunLoop.current.run(until: Date().addingTimeInterval(0.25))
-    if let focus: AXUIElement = attribute(app, "AXFocusedUIElement"),
-       (attribute(focus, "AXRole") as String?) == "AXTextField",
-       AXUIElementSetAttributeValue(focus, kAXValueAttribute as CFString, project.path as CFString) == .success {
-        // The native Go to Folder field accepted the path directly.
-    } else {
-        typePath(project.path, to: pid)
-    }
-    RunLoop.current.run(until: Date().addingTimeInterval(0.25))
-    key(36, to: pid)
-    RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+    try goToPickerPath(project.path, in: app, to: pid)
     let panelButton: AXUIElement?
     do { panelButton = try eventually("The picker did not confirm the project folder.") { () -> AXUIElement?? in
         if find(app, title: "Open Proof.lean") != nil { return .some(nil) }
@@ -270,6 +274,142 @@ func selectMenuItem(pid: pid_t, menu: String, title: String, inspectJumps: Bool 
     try press(item)
 }
 
+func verifyLeanFilePicker(pid: pid_t, path: String?) throws {
+    guard AXIsProcessTrusted(), let running = NSRunningApplication(processIdentifier: pid) else {
+        throw CheckFailure(message: "The test app and macOS Accessibility permission are required.")
+    }
+    running.activate()
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.5)
+    let opener: AXUIElement = try eventually("File → Open Lean File did not become available.") {
+        guard let menu: AXUIElement = attribute(app, "AXMenuBar"),
+              let file = find(menu, title: "File", role: "AXMenuBarItem") else { return nil }
+        return find(file, title: "Open Lean File…", role: "AXMenuItem").flatMap {
+            (attribute($0, "AXEnabled") as Bool?) == true ? $0 : nil
+        }
+    }
+    try press(opener)
+    func panelControl(_ title: String, role: String? = nil) -> AXUIElement? {
+        let windows: [AXUIElement] = attribute(app, "AXWindows") ?? []
+        var level: [AXUIElement] = []
+        for window in windows {
+            let windowRole: String? = attribute(window, "AXRole")
+            guard windowRole == "AXWindow" || windowRole == "AXSheet" else { continue }
+            let sheets: [AXUIElement] = attribute(window, "AXSheets") ?? []
+            level += sheets.isEmpty ? [window] : sheets
+        }
+        let deadline = Date().addingTimeInterval(1)
+        for _ in 0..<12 where !level.isEmpty {
+            var children: [AXUIElement] = []
+            for node in level {
+                guard Date() < deadline else { return nil }
+                let nodeRole: String? = attribute(node, "AXRole")
+                if ["AXApplication", "AXMenuBar", "AXWebArea"].contains(nodeRole ?? "") { continue }
+                if role == "AXButton", ["AXTable", "AXOutline", "AXBrowser"].contains(nodeRole ?? "") { continue }
+                if role == nil || nodeRole == role {
+                    for key in ["AXTitle", "AXDescription", "AXValue"] {
+                        if let text: String = attribute(node, key), text == title { return node }
+                    }
+                }
+                let descendants: [AXUIElement] = attribute(node, "AXChildren") ?? []
+                children.append(contentsOf: descendants.prefix(64))
+            }
+            level = children
+        }
+        return nil
+    }
+    let cancel: AXUIElement
+    do {
+        cancel = try eventually("The native Lean file picker did not appear.") {
+            panelControl("Cancel", role: "AXButton")
+        }
+    } catch {
+        let windows: [AXUIElement] = attribute(app, "AXWindows") ?? []
+        let roles = windows.compactMap { attribute($0, "AXRole") as String? }
+        fputs("Native window roles: \(roles)\n", stderr)
+        throw error
+    }
+    if let path {
+        let file = URL(fileURLWithPath: path)
+        // The test starts the native panel in the fixture directory. Select the actual row.
+        let isLink = (try file.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink == true
+        let item = try eventually("The picker did not list \(file.lastPathComponent) in the fixture directory.") {
+            panelControl(file.lastPathComponent) ?? panelControl(file.deletingPathExtension().lastPathComponent)
+        }
+        var ancestors = [item]
+        for _ in 0..<6 {
+            guard let parent: AXUIElement = attribute(ancestors.last!, "AXParent") else { break }
+            ancestors.append(parent)
+        }
+        let row = ancestors.first { (attribute($0, "AXRole") as String?) == "AXRow" } ?? item
+        let list = ancestors.firstIndex { (attribute($0, "AXRole") as String?) == "AXList" }
+        let listRow = list.flatMap { $0 > 0 ? ancestors[$0 - 1] : nil }
+        if isLink, [item, row, listRow ?? item].contains(where: { (attribute($0, "AXEnabled") as Bool?) == false }) {
+            try press(cancel)
+            print("link disabled")
+        } else {
+            let chosen: () -> Bool
+            let select: AXError
+            if let list, let group = listRow {
+                select = AXUIElementSetAttributeValue(ancestors[list], kAXSelectedChildrenAttribute as CFString, [group] as CFArray)
+                chosen = {
+                    let children: [AXUIElement] = attribute(ancestors[list], "AXSelectedChildren") ?? []
+                    return children.contains { CFEqual($0, group) }
+                }
+            } else if let table = ancestors.first(where: {
+                ["AXTable", "AXOutline"].contains(attribute($0, "AXRole") as String? ?? "")
+            }) {
+                select = AXUIElementSetAttributeValue(table, kAXSelectedRowsAttribute as CFString, [row] as CFArray)
+                chosen = {
+                    let rows: [AXUIElement] = attribute(table, "AXSelectedRows") ?? []
+                    return rows.contains { CFEqual($0, row) }
+                }
+            } else {
+                select = AXUIElementSetAttributeValue(row, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+                chosen = { (attribute(row, "AXSelected") as Bool?) == true }
+            }
+            if select != .success {
+                let target = listRow ?? row
+                var point = CGPoint.zero
+                var size = CGSize.zero
+                guard let position: AXValue = attribute(target, "AXPosition"),
+                      let dimensions: AXValue = attribute(target, "AXSize"),
+                      AXValueGetValue(position, .cgPoint, &point), AXValueGetValue(dimensions, .cgSize, &size),
+                      size.width > 0, size.height > 0,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                    throw CheckFailure(message: "Could not select the picker row (\(select.rawValue)).")
+                }
+                let center = CGPoint(x: point.x + size.width / 2, y: point.y + size.height / 2)
+                for eventType in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
+                    let event = CGEvent(mouseEventSource: nil, mouseType: eventType, mouseCursorPosition: center, mouseButton: .left)
+                    event?.setIntegerValueField(.mouseEventClickState, value: 1)
+                    event?.post(tap: .cghidEventTap)
+                }
+            }
+            _ = try eventually("The picker did not select the expected row.") { chosen() ? true : nil }
+            let open: (AXUIElement, Bool) = try eventually("The picker Open control did not expose its enabled state.") {
+                guard let control = panelControl("Open", role: "AXButton"),
+                      let enabled: Bool = attribute(control, "AXEnabled"),
+                      isLink || enabled else { return nil }
+                return (control, enabled)
+            }
+            if open.1 {
+                try press(open.0)
+                print("confirmed")
+            } else {
+                try press(cancel)
+                print("link disabled")
+            }
+        }
+    } else {
+        try press(cancel)
+        print("cancelled")
+    }
+    _ = try eventually("The native Lean file picker did not dismiss.") {
+        panelControl("Open", role: "AXButton") == nil ? true : nil
+    }
+}
+
 do {
     if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--go-jump-menu",
        let pid = pid_t(CommandLine.arguments[2]) {
@@ -292,6 +432,17 @@ do {
     } else if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--show-goal-menu",
               let pid = pid_t(CommandLine.arguments[2]) {
         try selectMenuItem(pid: pid, menu: "Lean", title: "Show Goal")
+    } else if (3...4).contains(CommandLine.arguments.count), CommandLine.arguments[1] == "--lean-file-picker",
+              let pid = pid_t(CommandLine.arguments[2]) {
+        try verifyLeanFilePicker(pid: pid, path: CommandLine.arguments.dropFirst(3).first)
+    } else if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--cancel-project-folder-picker",
+              let pid = pid_t(CommandLine.arguments[2]) {
+        guard AXIsProcessTrusted() else { throw CheckFailure(message: "Accessibility permission is required.") }
+        let app = AXUIElementCreateApplication(pid)
+        let cancel = try eventually("The new-project folder picker did not appear.") {
+            find(app, title: "Cancel", role: "AXButton")
+        }
+        try press(cancel)
     } else {
         try verifyPicker()
     }

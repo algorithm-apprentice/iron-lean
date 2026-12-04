@@ -1,4 +1,4 @@
-use iron_lean::workspace::{FileChange, Workspace};
+use iron_lean::workspace::{FileChange, LeanFileSelection, Workspace};
 use std::{
     fs,
     os::unix::fs::{symlink, PermissionsExt},
@@ -34,6 +34,312 @@ fn opens_and_saves_a_single_admitted_snapshot() {
     assert!(workspace
         .save(&first.relative, &first.revision, "-- stale\n")
         .is_err());
+}
+
+#[test]
+fn outer_projects_do_not_admit_files_past_a_lean_root_marker() {
+    let (_directory, first) = fixture();
+    let root = first.root();
+    let child = root.join("Group/Nested Project");
+    let incomplete = root.join("Group/Incomplete");
+    for boundary in [&child, &incomplete] {
+        fs::create_dir_all(boundary.join("Sources")).unwrap();
+        fs::write(boundary.join("Sources/ChildOnly.lean"), "def child := 42\n").unwrap();
+        fs::write(boundary.join("lakefile.toml"), "name = \"Child\"\n").unwrap();
+    }
+    fs::write(child.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    let workspace = Workspace::open(root).unwrap();
+    assert_eq!(workspace.files().unwrap(), ["Sources é/Main.lean"]);
+    assert_eq!(workspace.folders().unwrap(), ["Group", "Sources é"]);
+    assert_eq!(
+        workspace.nested_projects().unwrap(),
+        ["Group/Incomplete", "Group/Nested Project"]
+    );
+    assert!(workspace
+        .read("Group/Nested Project/Sources/ChildOnly.lean")
+        .is_err());
+    assert!(workspace
+        .read("Group/Incomplete/Sources/ChildOnly.lean")
+        .is_err());
+    let nearest = Workspace::open_nearest_project(&child.join("Sources")).unwrap();
+    assert_eq!(nearest.root(), child);
+    assert_eq!(nearest.declared().unwrap(), "leanprover/lean4:v4.35.0");
+    assert!(Workspace::open_nearest_project(&incomplete.join("Sources")).is_err());
+    let candidate = workspace
+        .open_nested_project("Group/Nested Project")
+        .unwrap();
+    fs::rename(&child, root.join("Group/Replaced")).unwrap();
+    fs::create_dir(&child).unwrap();
+    fs::write(child.join("lakefile.toml"), "name = \"Child\"\n").unwrap();
+    fs::write(child.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+    assert!(workspace
+        .open_nested_project("Group/Nested Project")
+        .is_err());
+    assert!(workspace
+        .verify_nested_candidate("Group/Nested Project", &candidate)
+        .is_err());
+}
+
+#[test]
+fn a_marker_added_after_admission_blocks_existing_path_operations() {
+    let (_directory, workspace) = fixture();
+    let snapshot = workspace.read("Sources é/Main.lean").unwrap();
+    workspace.verify_file_scope(&snapshot.uri).unwrap();
+    assert!(workspace
+        .apply_file_change(
+            FileChange::CreateFile {
+                path: "Sources é/lakefile.lean".into()
+            },
+            &[]
+        )
+        .is_err());
+    fs::write(
+        workspace.root().join("Sources é/lean-toolchain"),
+        "leanprover/lean4:v4.35.0\n",
+    )
+    .unwrap();
+    assert!(workspace.verify_file_scope(&snapshot.uri).is_err());
+    assert!(workspace.read(&snapshot.relative).is_err());
+    assert!(workspace
+        .save(&snapshot.relative, &snapshot.revision, "stale")
+        .is_err());
+    assert!(workspace
+        .apply_file_change(
+            FileChange::CreateFile {
+                path: "Sources é/New.lean".into()
+            },
+            &[]
+        )
+        .is_err());
+    assert!(!workspace.root().join("Sources é/New.lean").exists());
+    assert_eq!(
+        fs::read_to_string(workspace.root().join(snapshot.relative)).unwrap(),
+        snapshot.text
+    );
+}
+
+#[test]
+fn explicit_dependency_admission_uses_its_own_root() {
+    let (_directory, first) = fixture();
+    let root = first.root();
+    let dependency = root.join(".lake/packages/Dep");
+    fs::create_dir_all(dependency.join("Sources")).unwrap();
+    fs::write(dependency.join("lakefile.toml"), "name = \"Dep\"\n").unwrap();
+    fs::write(
+        dependency.join("lean-toolchain"),
+        "leanprover/lean4:v4.35.0\n",
+    )
+    .unwrap();
+    fs::write(dependency.join("Sources/Dep.lean"), "def dep := 1\n").unwrap();
+    let outer = Workspace::open(root).unwrap();
+    assert!(outer.nested_projects().unwrap().is_empty());
+    assert!(outer
+        .read_dependency(&dependency.join("Sources/Dep.lean"))
+        .is_ok());
+    let explicit = Workspace::open_nearest_project(&dependency.join("Sources")).unwrap();
+    assert_eq!(explicit.root(), dependency);
+    assert_eq!(explicit.declared().unwrap(), "leanprover/lean4:v4.35.0");
+}
+
+#[test]
+fn a_selected_lean_file_admits_its_nearest_lake_project() {
+    let (_directory, outer) = fixture();
+    let child = outer.root().join("Child");
+    fs::create_dir_all(child.join("Sources")).unwrap();
+    let path = child.join("Sources/Proof.lean");
+    fs::write(&path, "example : True := trivial\n").unwrap();
+    fs::write(child.join("lakefile.toml"), "name = \"Child\"\n").unwrap();
+    let selection = LeanFileSelection::open(&path).unwrap();
+    assert!(selection.admit().is_err());
+    fs::write(child.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    let workspace = selection.admit().unwrap();
+    assert_eq!(workspace.root(), child);
+    assert_eq!(
+        selection.relative_in(&workspace).unwrap(),
+        "Sources/Proof.lean"
+    );
+    assert!(selection.relative_in(&outer).is_err());
+    fs::write(
+        child.join("Sources/lean-toolchain"),
+        "leanprover/lean4:v4.36.0\n",
+    )
+    .unwrap();
+    assert!(selection.relative_in(&workspace).is_err());
+    fs::remove_file(child.join("Sources/lean-toolchain")).unwrap();
+    fs::rename(&path, child.join("Sources/Replaced.lean")).unwrap();
+    fs::write(&path, "example : True := trivial\n").unwrap();
+    assert!(selection.relative_in(&workspace).is_err());
+}
+
+#[test]
+fn a_standalone_file_uses_its_enclosing_pin_and_never_admits_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let parent = root.join("Sources");
+    let path = parent.join("Only.lean");
+    fs::create_dir(&parent).unwrap();
+    fs::write(&path, "example : True := trivial\n").unwrap();
+    fs::write(parent.join("Sibling.lean"), "def n := 1\n").unwrap();
+    let selection = LeanFileSelection::open(&path).unwrap();
+    let plain = selection.admit().unwrap();
+    assert!(plain.toolchain_pin().unwrap().is_none());
+    assert_eq!(plain.files().unwrap(), ["Only.lean"]);
+
+    let pin = root.join("lean-toolchain");
+    fs::write(&pin, "leanprover/lean4:v4.35.0\n").unwrap();
+    assert!(plain.read("Only.lean").is_err());
+    let workspace = selection.admit().unwrap();
+    let relative = selection.relative_in(&workspace).unwrap();
+    assert_eq!(workspace.root(), parent);
+    assert_eq!(workspace.standalone_file().as_deref(), Some(path.as_path()));
+    assert_eq!(workspace.toolchain_pin().unwrap().unwrap().path, pin);
+    assert!(workspace.read("Sibling.lean").is_err());
+    assert!(workspace.project_toolchain().is_err());
+    assert!(workspace
+        .apply_file_change(
+            FileChange::CreateFile {
+                path: "Other.lean".into()
+            },
+            &[]
+        )
+        .is_err());
+    let dependency = parent.join(".lake/packages/Dep.lean");
+    fs::create_dir_all(dependency.parent().unwrap()).unwrap();
+    fs::write(&dependency, "def dependency := 1\n").unwrap();
+    assert!(workspace.read_dependency(&dependency).is_err());
+    let snapshot = workspace.read(&relative).unwrap();
+    workspace
+        .save(&relative, &snapshot.revision, "-- saved\n")
+        .unwrap();
+    workspace.verify_file_scope(&snapshot.uri).unwrap();
+    let saved = workspace.read(&relative).unwrap();
+    fs::write(parent.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+    assert!(workspace.verify_file_scope(&snapshot.uri).is_err());
+    assert!(workspace.toolchain_pin().is_err());
+    assert!(workspace
+        .save(&relative, &saved.revision, "-- refused\n")
+        .is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), "-- saved\n");
+}
+
+#[test]
+fn standalone_selection_refuses_linked_files_markers_and_private_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Proof.lean");
+    fs::write(&path, "example : True := trivial\n").unwrap();
+    let link = dir.path().join("Link.lean");
+    symlink(&path, &link).unwrap();
+    assert!(LeanFileSelection::open(&link).is_err());
+    for dirname in [".git", ".lake", ".iron-lean-trash-fixture"] {
+        let hidden = dir.path().join(dirname);
+        fs::create_dir(&hidden).unwrap();
+        let file = hidden.join("Hidden.lean");
+        fs::write(&file, "-- excluded\n").unwrap();
+        assert!(LeanFileSelection::open(&file).is_err());
+    }
+    let selection = LeanFileSelection::open(&path).unwrap();
+    let pin = dir.path().join("lean-toolchain");
+    symlink(&path, &pin).unwrap();
+    assert!(selection.admit().is_err());
+    fs::remove_file(&pin).unwrap();
+    fs::write(&pin, "leanprover/lean4:v4.36.0\n").unwrap();
+    symlink(&path, dir.path().join("lakefile.lean")).unwrap();
+    assert!(selection.admit().is_err());
+}
+
+#[test]
+fn standalone_reuse_checks_the_leaf_the_user_selected() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("Plain.lean");
+    let moved = dir.path().join("Moved.lean");
+    fs::write(&plain, "def original := 1\n").unwrap();
+    let workspace = LeanFileSelection::open(&plain).unwrap().admit().unwrap();
+    let alias = dir.path().join("plain.lean");
+    if alias.exists() {
+        let selected = LeanFileSelection::open(&alias).unwrap();
+        assert_eq!(
+            selected.snapshot_in(&workspace).unwrap().relative,
+            "Plain.lean"
+        );
+    }
+
+    fs::rename(&plain, &moved).unwrap();
+    let selection = LeanFileSelection::open(&moved).unwrap();
+    fs::rename(&moved, &plain).unwrap();
+    fs::write(&moved, "def replacement := 2\n").unwrap();
+
+    assert!(selection.snapshot_in(&workspace).is_err());
+    assert!(selection.admit().is_err());
+    assert_eq!(
+        workspace.read("Plain.lean").unwrap().text,
+        "def original := 1\n"
+    );
+}
+
+#[test]
+fn cached_scope_checks_refuse_a_leaf_replaced_with_a_symlink() {
+    let (_directory, workspace) = fixture();
+    let root = workspace.root();
+    let admitted = workspace.read("Sources é/Main.lean").unwrap();
+    let outside = root.join("Nested/Outside.lean");
+    fs::create_dir(outside.parent().unwrap()).unwrap();
+    fs::write(&outside, "def nested := 3\n").unwrap();
+    fs::write(
+        outside.parent().unwrap().join("lean-toolchain"),
+        "leanprover/lean4:v4.35.0\n",
+    )
+    .unwrap();
+    let path = root.join(&admitted.relative);
+    fs::remove_file(&path).unwrap();
+    symlink(outside, path).unwrap();
+    assert!(workspace.verify_file_scope(&admitted.uri).is_err());
+}
+
+#[test]
+fn a_linked_lean_lakefile_cannot_hide_behind_a_valid_toml() {
+    let (_directory, workspace) = fixture();
+    workspace.launch_pin().unwrap();
+    let target = workspace.root().join("Other.lean");
+    fs::write(&target, "-- invalid as a Lake project\n").unwrap();
+    symlink(target, workspace.root().join("lakefile.lean")).unwrap();
+    assert!(workspace
+        .launch_pin()
+        .unwrap_err()
+        .to_string()
+        .contains("lakefile.lean"));
+}
+
+#[test]
+fn a_filesystem_alias_for_a_project_marker_cannot_be_created_or_moved() {
+    for moving in [false, true] {
+        let (_directory, workspace) = fixture();
+        let root = workspace.root();
+        let marker = root.join("Sources é/lakefile.lean");
+        let alias = "Sources é/laKefile.lean";
+        fs::write(&marker, "probe").unwrap();
+        let aliases = root.join(alias).exists();
+        fs::remove_file(marker).unwrap();
+        if !aliases {
+            return;
+        }
+        let source = workspace.read("Sources é/Main.lean").unwrap();
+        let operation = if moving {
+            FileChange::Move {
+                source: source.relative.clone(),
+                destination: alias.into(),
+                expected: source.revision,
+            }
+        } else {
+            FileChange::CreateFile { path: alias.into() }
+        };
+        let refused = workspace.apply_file_change(operation, &[]);
+        assert!(!root.join(alias).exists());
+        assert_eq!(
+            fs::read_to_string(root.join(source.relative)).unwrap(),
+            source.text
+        );
+        assert!(refused.is_err());
+    }
 }
 
 #[test]

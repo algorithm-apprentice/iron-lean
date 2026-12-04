@@ -606,3 +606,18 @@ test('checks Lean >= 4.2.0 dependencyBuildMode support and composes restart noti
     },
   );
 });
+
+test('describes a changed standalone pin as a Lean toolchain change', () => {
+  assert.deepEqual(
+    composeConfigurationNotice({
+      standalone: true,
+      changedFiles: ['lean-toolchain'],
+    }),
+    {
+      banner:
+        'Lean toolchain changed (lean-toolchain). Restart Lean to apply it.',
+      title: 'Lean toolchain changed',
+      copy: 'Restart Lean to use the current Lean toolchain.',
+    },
+  );
+});

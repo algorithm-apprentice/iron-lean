@@ -22,15 +22,27 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultUnicodePreferences } from '../../src/unicode-preferences.mjs';
 import {
+  createScaffoldFixture,
+  verifyProjectCreation,
+} from './create-projects.mjs';
+import {
   createIndexedNavigationFixture,
   verifyIndexedNavigation,
   verifyModuleNavigation,
 } from './indexed-navigation.mjs';
 import { verifyDetachedInfoview } from './infoview-window.mjs';
 import { jumpSource, verifySourceJumps } from './navigation.mjs';
+import {
+  createNestedProjectFixture,
+  verifyNestedProjects,
+} from './nested-projects.mjs';
 import { verifyProjectNavigation } from './project-navigation.mjs';
 import { verifyProjectToolchain } from './project-toolchain.mjs';
 import { verifyPublishedReleases } from './published-releases.mjs';
+import {
+  createStandaloneFixture,
+  verifyStandaloneFiles,
+} from './standalone-files.mjs';
 import { symbolSource, verifySymbolNavigation } from './symbol-navigation.mjs';
 
 const binary = fileURLToPath(
@@ -48,12 +60,24 @@ const moduleNavigationOnly = process.argv.includes('--module-navigation');
 const symbolNavigationOnly = process.argv.includes('--symbol-navigation');
 const projectNavigationOnly = process.argv.includes('--project-navigation');
 const projectToolchainOnly = process.argv.includes('--project-toolchain');
+const nestedProjectsOnly = process.argv.includes('--nested-projects');
+const createProjectsOnly =
+  process.argv.includes('--create-projects') ||
+  process.argv.includes('--create-project-picker-ax');
+const standaloneFilesOnly =
+  process.argv.includes('--standalone-files') ||
+  process.argv.includes('--standalone-picker-ax');
 const livePublishedReleases = process.argv.includes(
   '--published-releases-live',
 );
 const publishedReleasesOnly =
   livePublishedReleases || process.argv.includes('--published-releases');
-const isolatedToolchainCase = projectToolchainOnly || publishedReleasesOnly;
+const isolatedToolchainCase =
+  projectToolchainOnly ||
+  publishedReleasesOnly ||
+  nestedProjectsOnly ||
+  standaloneFilesOnly ||
+  createProjectsOnly;
 const liveAnnotations = process.argv.includes('--annotations-live');
 const annotationsOnly =
   liveAnnotations || process.argv.includes('--annotations');
@@ -124,11 +148,15 @@ const project =
     sandbox,
     'Proof workspace é with a deliberately long path to test the minimum workbench width',
   );
+let lakeTestTrap;
 if (!mathlib) {
   await mkdir(project);
   for (const file of ['lean-toolchain', 'lakefile.toml', 'Proof.lean']) {
     await copyFile(join(fixture, file), join(project, file));
   }
+  if (nestedProjectsOnly) await createNestedProjectFixture(project);
+  if (standaloneFilesOnly)
+    lakeTestTrap = await createStandaloneFixture(project, sandbox);
   if (sourceJumpsOnly) {
     await writeFile(join(project, 'Proof.lean'), jumpSource);
     await writeFile(
@@ -501,10 +529,17 @@ if (isolatedToolchainCase) {
     ),
   );
   const installed = 'leanprover--lean4---v4.36.0';
-  await symlink(
-    join(localElan, 'toolchains', installed),
-    join(elanHome, 'toolchains', installed),
-  );
+  if (standaloneFilesOnly) {
+    await writeFile(
+      join(elanHome, 'settings.toml'),
+      'default_toolchain = "leanprover/lean4:v4.36.0"\nversion = "12"\n',
+    );
+  }
+  const sysroot = join(localElan, 'toolchains', installed);
+  const testToolchain = join(elanHome, 'toolchains', installed);
+  if (createProjectsOnly)
+    await createScaffoldFixture(sandbox, sysroot, testToolchain);
+  else await symlink(sysroot, testToolchain);
   if (publishedReleasesOnly && !livePublishedReleases) {
     await symlink(
       join(localElan, 'toolchains', installed),
@@ -516,6 +551,23 @@ if (isolatedToolchainCase) {
     `#!/bin/sh
 printf '%s|%s\n' "$PWD" "$*" >> "$ELAN_HOME/commands"
 if [ "$*" = 'toolchain list' ] && [ -f "$ELAN_HOME/fail-listing" ]; then exit 1; fi
+if [ "$*" = 'dump-state --no-net' ] && [ -f "$ELAN_HOME/hold-preflight" ]; then
+  if [ -f "$ELAN_HOME/capture-preflight-result" ]; then
+    result=$("$IRON_LEAN_REAL_ELAN" "$@") || exit "$?"
+  else
+    result=''
+  fi
+  printf '%s' "$PWD" > "$ELAN_HOME/preflight-started"
+  for i in $(seq 1 200); do
+    [ ! -f "$ELAN_HOME/hold-preflight" ] && break
+    sleep 0.05
+  done
+  [ ! -f "$ELAN_HOME/hold-preflight" ] || exit 1
+  if [ -n "$result" ]; then
+    printf '%s\n' "$result"
+    exit 0
+  fi
+fi
 if [ "$1" = 'toolchain' ] && [ "$2" = 'install' ]; then
   printf '%s' "$*" > "$ELAN_HOME/install-started"
   exit 1
@@ -554,6 +606,20 @@ const app = spawn(binary, {
           ELAN_HOME: elanHome,
           ELAN_TOOLCHAIN: '',
           IRON_LEAN_REAL_ELAN: join(localElan, 'bin/elan'),
+        }
+      : {}),
+    ...(standaloneFilesOnly
+      ? {
+          LAKE: lakeTestTrap,
+          IRON_LEAN_TEST_FILE_PICKER_DIRECTORY: join(
+            sandbox,
+            'Standalone Files',
+          ),
+          IRON_LEAN_LAKE_TRAP_LOG: join(sandbox, 'lake-trap-invocation'),
+          IRON_LEAN_STANDALONE_TEST_SYSROOT: join(
+            localElan,
+            'toolchains/leanprover--lean4---v4.36.0',
+          ),
         }
       : {}),
   },
@@ -1227,6 +1293,51 @@ try {
       elanHome,
       live: livePublishedReleases,
     });
+  } else if (nestedProjectsOnly) {
+    await verifyNestedProjects({
+      js,
+      start,
+      dispatch,
+      menu,
+      eventually,
+      project,
+      elanHome,
+      source,
+      clickFile,
+      state,
+      hasGoals,
+    });
+  } else if (createProjectsOnly) {
+    await verifyProjectCreation({
+      js,
+      menu,
+      dispatch,
+      eventually,
+      project,
+      start,
+      state,
+      hasGoals,
+      source,
+      clickFile,
+      elanHome,
+      appPid: app.pid,
+    });
+  } else if (standaloneFilesOnly) {
+    await verifyStandaloneFiles({
+      js,
+      start,
+      dispatch,
+      menu,
+      eventually,
+      project,
+      elanHome,
+      source,
+      state,
+      hasGoals,
+      sysroot: join(localElan, 'toolchains/leanprover--lean4---v4.36.0'),
+      appPid: app.pid,
+      processes,
+    });
   } else if (projectToolchainOnly) {
     await verifyProjectToolchain({
       js,
@@ -1451,6 +1562,11 @@ try {
     const settingsOpen = () =>
       js('return document.querySelector("#unicode-settings").open;');
     const openSettings = async () => {
+      await eventually(
+        'The Settings command is available',
+        menu,
+        (items) => items['app-settings'],
+      );
       await dispatch('app-settings');
       await eventually('Settings opens', settingsOpen, Boolean);
     };
@@ -1694,11 +1810,19 @@ try {
       // Reopen DepB -> sends dependencyBuildMode: 'always', builds DepA automatically, clears error;
       // Restart File also sends 'always' when automaticallyBuildDependencies is true.
       assert.equal(await clickFile('DepB.lean'), true);
+      await eventually(
+        'The verified DepB editor is selected before Close Editor',
+        () => js('return window.ironLeanTest.tab()?.relative;'),
+        (relative) => relative === 'DepB.lean',
+      );
       await dispatch('file-close-editor');
       await eventually(
-        'DepB closed',
-        () => js('return window.ironLeanTest.tab()?.relative ?? "";'),
-        (rel) => !rel.endsWith('DepB.lean'),
+        'DepB closes and releases the workbench',
+        async () => ({
+          selected: await js('return window.ironLeanTest.tab()?.relative;'),
+          canNavigate: (await menu())['go-file'],
+        }),
+        ({ selected, canNavigate }) => selected === 'Proof.lean' && canNavigate,
       );
       assert.equal(await clickFile('DepB.lean'), true);
       await eventually(
@@ -1728,6 +1852,11 @@ try {
 
       // 2. serverArgs + envPathExtensions + configuration-notice composition
       assert.equal(await clickFile('Proof.lean'), true);
+      await eventually(
+        'The verified proof editor is selected before opening Settings',
+        () => js('return window.ironLeanTest.tab()?.relative;'),
+        (relative) => relative === 'Proof.lean',
+      );
       await openSettings();
       await js(`document.querySelector('#server-args').value = '-DwarningAsError=true';
         document.querySelector('#server-env-path').value = 'tools/bin';`);
@@ -7635,7 +7764,7 @@ try {
         Boolean,
       );
       await js(
-        'window.ironLeanTest.workspaceInvocation = undefined; window.ironLeanTest.position(1, 1); void window.ironLeanTest.editorAction("editor.action.quickFix");',
+        'window.ironLeanTest.workspaceInvocation = undefined; window.ironLeanTest.position(1, 1); return window.ironLeanTest.editorAction("editor.action.quickFix");',
       );
       await eventually(
         'Monaco offers the workspace edit',
@@ -7844,7 +7973,23 @@ try {
       ({ panel }) => panel.includes('Proof.lean:3:2 (pinned)'),
     );
     await js(
-      'void window.ironLeanTest.editorAction("undo"); window.ironLeanTest.versionedOrigin = true;',
+      'window.ironLeanTest.versionedOrigin = true; return window.ironLeanTest.editorAction("undo");',
+    );
+    await eventually(
+      'The origin undo restores the base for the versioned action',
+      text,
+      (value) => value === before,
+    );
+    await eventually(
+      'The versioned base is fully checked before invoking Quick Fix',
+      () =>
+        js(
+          `return { uri: window.ironLeanTest.tab()?.uri, ...window.ironLeanTest.proofProgress() };`,
+        ),
+      ({ uri, wire, last }) =>
+        last?.textDocument?.uri === uri &&
+        last.textDocument.version === wire &&
+        last.processing?.length === 0,
     );
 
     await preview();
@@ -7867,7 +8012,11 @@ try {
     ]);
     assert.equal(await scratchTab(), true);
     assert.equal(await clickFile('Sources é/Scratch.lean'), true);
-    assert.equal(await text(), `-- previewed change\n${scratchText}`);
+    await eventually(
+      'The verified workspace-edit tab opens',
+      text,
+      (value) => value === `-- previewed change\n${scratchText}`,
+    );
     assert.equal(
       (await js('return window.ironLeanTest.leanEditorOptions();')).tabSize,
       2,

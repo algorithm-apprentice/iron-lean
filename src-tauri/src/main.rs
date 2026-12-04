@@ -1,14 +1,15 @@
 mod infoview_window;
 mod module_name;
 
+use block2::RcBlock;
 use infoview_window::{
     close_focused_infoview, close_infoview_window, destroy_infoview, focus_infoview_window,
     focus_main_window, infoview_bridge_message, open_infoview_window, require_main_window,
     send_to_infoview_window, window_destroyed, InfoviewWindowState, TestTheme,
 };
 use iron_lean::{
-    effective_toolchain, extended_path, find_elan_in, ipc_message, lake_command,
-    lake_reported_fallback,
+    effective_toolchain, elan_selection_matches, extended_path, find_elan_in, ipc_message,
+    lake_command, lake_reported_fallback, lean_file_command,
     preferences::Preferences,
     probe_lean_short_version,
     project_toolchain::{
@@ -18,19 +19,26 @@ use iron_lean::{
     startup_log::read_startup_log,
     validate_server_options,
     workspace::{
-        Configuration, FileChange, FileOutcome, ProjectToolchainChange, ProjectToolchainSnapshot,
-        ReadOnlyRoot, Snapshot, Workspace, CONFIGURATION_FILES,
+        Configuration, FileChange, FileOutcome, LeanFileSelection, NewProject, ProjectDestination,
+        ProjectStage, ProjectTemplate, ProjectToolchainChange, ProjectToolchainSnapshot,
+        ReadOnlyRoot, Snapshot, ToolchainPin, Workspace, CONFIGURATION_FILES,
     },
     LeanInput, ServerLifecycle, Toolchain,
 };
 use lsp_server::Message;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use objc2::MainThreadMarker;
+use objc2_app_kit::{
+    NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSWindow,
+};
+use objc2_foundation::{NSArray, NSString, NSURL};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    cell::Cell,
+    collections::{BTreeMap, HashSet},
     env,
-    io::BufReader,
-    os::unix::process::CommandExt,
+    io::{self, BufReader},
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -57,6 +65,8 @@ struct Project {
     root_uri: String,
     files: Vec<String>,
     folders: Vec<String>,
+    nested_projects: Vec<String>,
+    standalone_file: Option<PathBuf>,
 }
 
 fn preferences_store(app: &AppHandle) -> Result<Preferences> {
@@ -101,10 +111,40 @@ fn save_preferences(
 struct Projects {
     next_id: u32,
     active: Option<(u32, Workspace)>,
-    candidate: Option<(u32, Workspace)>,
+    candidate: Option<WorkspaceCandidate>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum WorkspaceSelection {
+    Nested { id: u32, relative: String },
+    LeanFile,
+}
+
+enum CandidateOrigin {
+    Folder,
+    Nested { id: u32, relative: String },
+    LeanFile(LeanFileSelection),
+}
+
+struct WorkspaceCandidate {
+    id: u32,
+    workspace: Workspace,
+    origin: CandidateOrigin,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum WorkspaceOpening {
+    Replace { project: Project },
+    Reuse { id: u32, snapshot: Snapshot },
 }
 
 impl Projects {
+    fn active_id(&self) -> Option<u32> {
+        self.active.as_ref().map(|(id, _)| *id)
+    }
+
     fn active(&self, id: u32) -> Result<&Workspace> {
         self.active
             .as_ref()
@@ -112,75 +152,224 @@ impl Projects {
             .map(|(_, workspace)| workspace)
             .ok_or_else(|| "The project is no longer active.".into())
     }
+
+    fn prepare(
+        &mut self,
+        workspace: Workspace,
+        origin: CandidateOrigin,
+    ) -> Result<WorkspaceOpening> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let project = Project {
+            id,
+            path: workspace.root().to_path_buf(),
+            root_uri: Url::from_directory_path(workspace.root())
+                .map_err(|()| "Invalid project URI")?
+                .into(),
+            files: workspace.files().map_err(|error| error.to_string())?,
+            folders: workspace.folders().map_err(|error| error.to_string())?,
+            nested_projects: workspace
+                .nested_projects()
+                .map_err(|error| error.to_string())?,
+            standalone_file: workspace.standalone_file(),
+        };
+        self.candidate = Some(WorkspaceCandidate {
+            id,
+            workspace,
+            origin,
+        });
+        Ok(WorkspaceOpening::Replace { project })
+    }
+
+    fn validate_candidate(&self, id: u32, previous: Option<u32>) -> Result<Option<Snapshot>> {
+        let candidate = self
+            .candidate
+            .as_ref()
+            .filter(|candidate| candidate.id == id && self.active_id() == previous)
+            .ok_or("The project change is no longer active.")?;
+        if let CandidateOrigin::Nested { id, relative } = &candidate.origin {
+            self.active(*id)?
+                .verify_nested_candidate(relative, &candidate.workspace)
+                .map_err(|error| error.to_string())?;
+        }
+        candidate
+            .workspace
+            .toolchain_pin()
+            .map_err(|error| error.to_string())?;
+        if let CandidateOrigin::LeanFile(selection) = &candidate.origin {
+            return selection
+                .snapshot_in(&candidate.workspace)
+                .map(Some)
+                .map_err(|error| error.to_string());
+        }
+        Ok(None)
+    }
 }
 
 #[derive(Default)]
 struct Workspaces(Arc<Mutex<Projects>>);
 
+async fn pick_lean_file(window: &WebviewWindow) -> Result<Option<PathBuf>> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let owner = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let Some(main) = MainThreadMarker::new() else {
+                let _ = reply.send(Err("The file picker requires the main thread.".into()));
+                return;
+            };
+            let Ok(raw) = owner.ns_window() else {
+                let _ = reply.send(Err(
+                    "The file picker's workbench window is unavailable.".into()
+                ));
+                return;
+            };
+            // Tauri supplies a live NSWindow for this webview on the main thread.
+            let native = unsafe { &*raw.cast::<NSWindow>() };
+            let panel = NSOpenPanel::openPanel(main);
+            panel.setMessage(Some(&NSString::from_str("Open Lean File")));
+            panel.setCanChooseDirectories(false);
+            panel.setCanChooseFiles(true);
+            panel.setCanCreateDirectories(false);
+            panel.setAllowsMultipleSelection(false);
+            panel.setResolvesAliases(false);
+            if cfg!(feature = "e2e") {
+                if let Ok(path) = env::var("IRON_LEAN_TEST_FILE_PICKER_DIRECTORY") {
+                    let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&path), true);
+                    panel.setDirectoryURL(Some(&url));
+                }
+            }
+            // Use an extension filter for .lean even if the system has no registered type for it.
+            #[allow(deprecated)]
+            panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[NSString::from_str(
+                "lean",
+            )])));
+            let picked = panel.clone();
+            let reply = Cell::new(Some(reply));
+            let complete = RcBlock::new(move |response: NSModalResponse| {
+                let result = match response {
+                    response if response == NSModalResponseCancel => Ok(None),
+                    response if response == NSModalResponseOK => picked
+                        .URL()
+                        .and_then(|url| url.path())
+                        .map(|path| Some(PathBuf::from(path.to_string())))
+                        .ok_or_else(|| "The file picker did not return a local file.".into()),
+                    _ => Err("Cannot open the Lean file picker.".into()),
+                };
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(result);
+                }
+            });
+            panel.beginSheetModalForWindow_completionHandler(native, &complete);
+        })
+        .map_err(|error| error.to_string())?;
+    result.await.map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 async fn prepare_workspace(
     window: WebviewWindow,
-    path: Option<PathBuf>,
+    mut path: Option<PathBuf>,
+    selection: Option<WorkspaceSelection>,
     workspaces: State<'_, Workspaces>,
-) -> Result<Option<Project>> {
+) -> Result<Option<WorkspaceOpening>> {
     require_main_window(window.label())?;
+    if path.is_some() && !cfg!(feature = "e2e") {
+        return Err("Use the native picker to open a project or a file.".into());
+    }
+    if matches!(selection, Some(WorkspaceSelection::LeanFile)) && path.is_none() {
+        path = pick_lean_file(&window).await?;
+        if path.is_none() {
+            return Ok(None);
+        }
+    }
     let workspaces = Arc::clone(&workspaces.0);
     tauri::async_runtime::spawn_blocking(move || {
-        let selected = match path {
-            Some(path) if cfg!(feature = "e2e") => Some(path),
-            Some(_) => return Err("Use the native folder picker to open a project.".into()),
-            None => rfd::FileDialog::new()
-                .set_title("Open Lean Project")
-                .pick_folder(),
+        let (workspace, origin) = match selection {
+            Some(WorkspaceSelection::LeanFile) => {
+                let selection = LeanFileSelection::open(&path.ok_or("Select a Lean file.")?)
+                    .map_err(|error| error.to_string())?;
+                {
+                    let state = workspaces.lock().map_err(|error| error.to_string())?;
+                    if let Some((id, active)) = &state.active {
+                        if let Ok(snapshot) = selection.snapshot_in(active) {
+                            return Ok(Some(WorkspaceOpening::Reuse { id: *id, snapshot }));
+                        }
+                    }
+                }
+                let workspace = selection.admit().map_err(|error| error.to_string())?;
+                (workspace, CandidateOrigin::LeanFile(selection))
+            }
+            Some(WorkspaceSelection::Nested { id, relative }) if path.is_none() => {
+                let state = workspaces.lock().map_err(|error| error.to_string())?;
+                let workspace = state
+                    .active(id)?
+                    .open_nested_project(&relative)
+                    .map_err(|error| error.to_string())?;
+                (workspace, CandidateOrigin::Nested { id, relative })
+            }
+            Some(_) => return Err("Invalid project selection.".into()),
+            None => {
+                let selected = path.or_else(|| {
+                    rfd::FileDialog::new()
+                        .set_title("Open Lean Project")
+                        .pick_folder()
+                });
+                let Some(path) = selected else {
+                    return Ok(None);
+                };
+                let workspace =
+                    Workspace::open_nearest_project(&path).map_err(|error| error.to_string())?;
+                (workspace, CandidateOrigin::Folder)
+            }
         };
-        let Some(path) = selected else {
-            return Ok(None);
-        };
-        let workspace = Workspace::open(&path).map_err(|error| error.to_string())?;
-        let root = workspace.root();
-        let root_uri = Url::from_directory_path(root).map_err(|()| "Invalid project URI")?;
-        let path = root.to_path_buf();
-        workspace.declared().map_err(|error| error.to_string())?;
-        let files = workspace.files().map_err(|error| error.to_string())?;
-        let folders = workspace.folders().map_err(|error| error.to_string())?;
         let mut state = workspaces.lock().map_err(|error| error.to_string())?;
-        state.next_id += 1;
-        let id = state.next_id;
-        state.candidate = Some((id, workspace));
-        Ok(Some(Project {
-            id,
-            path,
-            root_uri: root_uri.into(),
-            files,
-            folders,
-        }))
+        state.prepare(workspace, origin).map(Some)
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn commit_workspace(
+async fn validate_workspace_candidate(
     window: WebviewWindow,
     id: u32,
     previous: Option<u32>,
-    workspaces: State<Workspaces>,
+    workspaces: State<'_, Workspaces>,
 ) -> Result<()> {
     require_main_window(window.label())?;
-    let mut state = workspaces.0.lock().map_err(|error| error.to_string())?;
-    let candidate = state
-        .candidate
-        .as_ref()
-        .filter(|(current, _)| {
-            *current == id && state.active.as_ref().map(|(active, _)| *active) == previous
-        })
-        .ok_or("The project change is no longer active.")?;
-    candidate
-        .1
-        .verify_root()
-        .map_err(|error| error.to_string())?;
-    state.active = state.candidate.take();
-    Ok(())
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        workspaces
+            .lock()
+            .map_err(|error| error.to_string())?
+            .validate_candidate(id, previous)
+            .map(|_| ())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn commit_workspace(
+    window: WebviewWindow,
+    id: u32,
+    previous: Option<u32>,
+    workspaces: State<'_, Workspaces>,
+) -> Result<Option<Snapshot>> {
+    require_main_window(window.label())?;
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut state = workspaces.lock().map_err(|error| error.to_string())?;
+        let snapshot = state.validate_candidate(id, previous)?;
+        state.active = state
+            .candidate
+            .take()
+            .map(|candidate| (candidate.id, candidate.workspace));
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[derive(Serialize)]
@@ -232,6 +421,29 @@ async fn read_workspace_file(
             .active(id)?
             .read(&relative)
             .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn verify_workspace_files(
+    window: WebviewWindow,
+    id: u32,
+    uris: Vec<String>,
+    workspaces: State<'_, Workspaces>,
+) -> Result<()> {
+    require_main_window(window.label())?;
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = workspaces.lock().map_err(|error| error.to_string())?;
+        let project = state.active(id)?;
+        for uri in uris {
+            project
+                .verify_file_scope(&uri)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     })
     .await
     .map_err(|error| error.to_string())?
@@ -316,11 +528,21 @@ async fn list_project_toolchains(
     env_path_extensions: Vec<String>,
 ) -> Result<Vec<String>> {
     require_main_window(window.label())?;
-    validate_server_options(&[], &env_path_extensions).map_err(|error| error.to_string())?;
-    let elan = find_elan(&env_path_extensions)?;
+    list_installed_toolchains(&env_path_extensions, None).await
+}
+
+async fn list_installed_toolchains(
+    env_path_extensions: &[String],
+    home: Option<&Path>,
+) -> Result<Vec<String>> {
+    validate_server_options(&[], env_path_extensions).map_err(|error| error.to_string())?;
+    let elan = find_elan(env_path_extensions)?;
     let mut command = tokio::process::Command::new(elan);
     command.args(["toolchain", "list"]);
-    if let Some(path) = extended_path(env::var_os("PATH").as_deref(), None, &env_path_extensions) {
+    if let Some(home) = home {
+        command.env("ELAN_HOME", home);
+    }
+    if let Some(path) = extended_path(env::var_os("PATH").as_deref(), None, env_path_extensions) {
         command.env("PATH", path);
     }
     let output = bounded_tool_output(
@@ -332,6 +554,165 @@ async fn list_project_toolchains(
     .await?;
     let text = std::str::from_utf8(&output).map_err(|error| error.to_string())?;
     Ok(installed_project_toolchains(text))
+}
+
+fn creation_elan_home() -> Result<PathBuf> {
+    env::var_os("ELAN_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".elan")))
+        .filter(|home| home.is_absolute() && home.is_dir())
+        .ok_or_else(|| "Could not locate the configured Elan home.".into())
+}
+
+#[derive(Serialize)]
+struct NewProjectVersion {
+    version: String,
+    mathlib: bool,
+}
+
+#[tauri::command]
+async fn list_new_project_versions(
+    window: WebviewWindow,
+    env_path_extensions: Vec<String>,
+) -> Result<Vec<NewProjectVersion>> {
+    require_main_window(window.label())?;
+    let home = creation_elan_home()?;
+    Ok(list_installed_toolchains(&env_path_extensions, Some(&home))
+        .await?
+        .into_iter()
+        .filter(|version| ProjectTemplate::Lean.supports(version))
+        .map(|version| NewProjectVersion {
+            mathlib: ProjectTemplate::Mathlib.supports(&version),
+            version,
+        })
+        .collect())
+}
+
+fn executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
+}
+
+async fn find_creation_git() -> Result<PathBuf> {
+    let mut command = tokio::process::Command::new("/usr/bin/xcode-select");
+    command.arg("-p");
+    let developer = bounded_tool_output(
+        command,
+        4096,
+        Duration::from_secs(4),
+        "Finding Git in the macOS developer tools",
+    )
+    .await
+    .map_err(|_| "Git requires the macOS Command Line Tools or Xcode.")?;
+    let root = Path::new(
+        std::str::from_utf8(&developer)
+            .map_err(|error| error.to_string())?
+            .trim_end_matches(['\r', '\n']),
+    );
+    let git = root.join("usr/bin/git");
+    if !git.is_absolute() || !executable(&git) {
+        return Err("The selected macOS developer tools do not provide Git.".into());
+    }
+    Ok(git)
+}
+
+fn creation_recovery(stage: &ProjectStage, attempted: &Path) -> String {
+    match stage.recovery_path() {
+        Ok(path) => format!("Generated files are at {}.", path.display()),
+        Err(_) => format!("Attempted path (unverified): {}.", attempted.display()),
+    }
+}
+
+#[tauri::command]
+async fn create_lean_project(
+    window: WebviewWindow,
+    request: NewProject,
+    parent: Option<PathBuf>,
+    previous: Option<u32>,
+    env_path_extensions: Vec<String>,
+    workspaces: State<'_, Workspaces>,
+) -> Result<Option<WorkspaceOpening>> {
+    require_main_window(window.label())?;
+    request.validate().map_err(|error| error.to_string())?;
+    if parent.is_some() && !cfg!(feature = "e2e") {
+        return Err("Use the native folder picker to choose a project location.".into());
+    }
+    let version = request.version.clone();
+    let destination = tauri::async_runtime::spawn_blocking(move || {
+        parent
+            .or_else(|| {
+                rfd::FileDialog::new()
+                    .set_title("Choose the Parent Folder for the New Lean Project")
+                    .pick_folder()
+            })
+            .map(|path| ProjectDestination::open(&path, request).map_err(|error| error.to_string()))
+            .transpose()
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let Some(destination) = destination else {
+        return Ok(None);
+    };
+
+    let home = creation_elan_home()?;
+    let installed = list_installed_toolchains(&env_path_extensions, Some(&home)).await?;
+    if !installed.contains(&version) {
+        return Err(format!("{version} is not installed. Install the exact Lean version with Elan before creating the project."));
+    }
+    // Elan encodes '/' as '--' and ':' as '---' for its local installed directory.
+    let sysroot = home
+        .join("toolchains")
+        .join(version.replace('/', "--").replace(':', "---"));
+    if !executable(&sysroot.join("bin/lean")) || !executable(&sysroot.join("bin/lake")) {
+        return Err(format!(
+            "The installed Lean version {version} is missing Lean or Lake."
+        ));
+    }
+    let git = find_creation_git().await?;
+    let path = destination.path();
+    let current = move |state: &Projects| {
+        (state.active_id() == previous)
+            .then_some(())
+            .ok_or("The workbench changed during project creation.")
+    };
+    let stage = {
+        let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+        current(&state)?;
+        destination.stage().map_err(|error| error.to_string())?
+    };
+    stage.scaffold(&sysroot, &git).await.map_err(|error| {
+        format!(
+            "Project creation stopped: {error} {}",
+            creation_recovery(&stage, stage.path())
+        )
+    })?;
+
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let incomplete = |error: &dyn std::fmt::Display| {
+            format!(
+                "Project creation stopped: {error} {}",
+                creation_recovery(&stage, stage.path())
+            )
+        };
+        let mut state = workspaces.lock().map_err(|error| incomplete(&error))?;
+        current(&state).map_err(|error| incomplete(&error))?;
+        stage.publish().map_err(|error| incomplete(&error))?;
+        let created = |error: &dyn std::fmt::Display| {
+            format!(
+                "Could not open the new project: {error} {}",
+                creation_recovery(&stage, &path)
+            )
+        };
+        let workspace = stage.admit().map_err(|error| created(&error))?;
+        state
+            .prepare(workspace, CandidateOrigin::Folder)
+            .map(Some)
+            .map_err(|error| created(&error))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -408,7 +789,12 @@ async fn bounded_tool_output(
     .map_err(|_| format!("{operation} timed out."))?
 }
 
-fn preflight(elan: &Path, root: &Path, env_path_extensions: &[String]) -> Result<Toolchain> {
+fn preflight(
+    elan: &Path,
+    root: &Path,
+    pin: Option<&ToolchainPin>,
+    env_path_extensions: &[String],
+) -> Result<Toolchain> {
     let mut command = Command::new(elan);
     command.args(["dump-state", "--no-net"]).current_dir(root);
     if let Some(path) = extended_path(env::var_os("PATH").as_deref(), None, env_path_extensions) {
@@ -428,7 +814,18 @@ fn preflight(elan: &Path, root: &Path, env_path_extensions: &[String]) -> Result
     }
     let state = serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("Invalid elan state: {error}"))?;
+    if !elan_selection_matches(&state, pin.map(|pin| pin.path.as_path())) {
+        return Err("Elan did not resolve the expected lean-toolchain context. Reopen the workspace and try again.".into());
+    }
     Ok(effective_toolchain(&state))
+}
+
+fn verify_launch_pin(project: &Workspace, expected: Option<&ToolchainPin>) -> Result<()> {
+    let current = project.toolchain_pin().map_err(|error| error.to_string())?;
+    if current.as_ref() != expected {
+        return Err("The workspace's lean-toolchain changed during preflight. Try again.".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -443,11 +840,20 @@ async fn install_toolchain(
     validate_server_options(&[], &env_path_extensions).map_err(|error| error.to_string())?;
     let workspaces = Arc::clone(&workspaces.0);
     tauri::async_runtime::spawn_blocking(move || {
-        let root = project_path(&workspaces, id)?;
+        let (root, pin) = {
+            let state = workspaces.lock().map_err(|error| error.to_string())?;
+            let project = state.active(id)?;
+            (
+                project.root().to_path_buf(),
+                project.toolchain_pin().map_err(|error| error.to_string())?,
+            )
+        };
         let elan = find_elan(&env_path_extensions)?;
-        if preflight(&elan, &root, &env_path_extensions)? != Toolchain::Missing(expected.clone()) {
+        if preflight(&elan, &root, pin.as_ref(), &env_path_extensions)?
+            != Toolchain::Missing(expected.clone())
+        {
             return Err(
-                "The effective toolchain changed. Check the project again before installing."
+                "The effective toolchain changed. Check the workspace again before installing."
                     .into(),
             );
         }
@@ -460,7 +866,19 @@ async fn install_toolchain(
         {
             command.env("PATH", path);
         }
-        let output = command.output().map_err(|error| error.to_string())?;
+        let child = {
+            let state = workspaces.lock().map_err(|error| error.to_string())?;
+            verify_launch_pin(state.active(id)?, pin.as_ref())?;
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|error| error.to_string())?
+        };
+        let output = child
+            .wait_with_output()
+            .map_err(|error| error.to_string())?;
         if !output.status.success() {
             return Err(format!(
                 "Toolchain installation failed: {}",
@@ -471,13 +889,6 @@ async fn install_toolchain(
     })
     .await
     .map_err(|error| error.to_string())?
-}
-
-fn project_path(workspaces: &Mutex<Projects>, id: u32) -> Result<PathBuf> {
-    let state = workspaces.lock().map_err(|error| error.to_string())?;
-    let project = state.active(id)?;
-    project.verify_root().map_err(|error| error.to_string())?;
-    Ok(project.root().to_path_buf())
 }
 
 #[derive(Clone, Serialize)]
@@ -495,12 +906,12 @@ enum ServerEvent {
 enum StartResult {
     Started {
         name: String,
-        declared: String,
+        declared: Option<String>,
         version: Option<String>,
     },
     Missing {
         name: String,
-        declared: String,
+        declared: Option<String>,
     },
 }
 
@@ -512,6 +923,7 @@ struct Server {
     configuration: Mutex<Configuration>,
     initial_manifest: Arc<AtomicBool>,
     _watch: Option<RecommendedWatcher>,
+    _no_lake: Option<tempfile::TempDir>,
 }
 
 impl Drop for Server {
@@ -570,41 +982,46 @@ async fn start_lean(
     let workspaces_ref = Arc::clone(&workspaces.0);
     let extensions_for_prep = env_path_extensions.clone();
     let prepared = tauri::async_runtime::spawn_blocking(move || -> Result<_> {
-        let (root, baseline) = {
+        let (root, baseline, pin) = {
             let state = workspaces_ref.lock().map_err(|error| error.to_string())?;
             let project = state.active(id)?;
             (
                 project.root().to_path_buf(),
                 project.configuration().map_err(|error| error.to_string())?,
+                project.toolchain_pin().map_err(|error| error.to_string())?,
             )
         };
-        let declared = baseline
-            .declared()
-            .map_err(|error| error.to_string())?
-            .to_owned();
+        if !baseline.matches_pin(pin.as_ref()) {
+            return Err(
+                "The workspace's lean-toolchain changed during preflight. Try again.".into(),
+            );
+        }
+        let declared = pin.as_ref().map(|pin| pin.snapshot.text.trim().to_owned());
         let elan = find_elan(&extensions_for_prep)?;
-        let toolchain = preflight(&elan, &root, &extensions_for_prep)?;
+        let toolchain = preflight(&elan, &root, pin.as_ref(), &extensions_for_prep)?;
+        {
+            let state = workspaces_ref.lock().map_err(|error| error.to_string())?;
+            verify_launch_pin(state.active(id)?, pin.as_ref())?;
+        }
         let version = match &toolchain {
             Toolchain::Installed(_, sysroot) => probe_lean_short_version(sysroot),
             _ => None,
         };
-        Ok((root, elan, toolchain, version, baseline, declared))
+        Ok((elan, toolchain, version, baseline, declared, pin))
     })
     .await
     .map_err(|error| error.to_string())
     .and_then(|result| result);
     let mut slot = slot.0.lock().map_err(|error| error.to_string())?;
     match prepared {
-        Ok((root, elan, Toolchain::Installed(name, sysroot), version, baseline, declared)) => {
+        Ok((elan, Toolchain::Installed(name, sysroot), version, baseline, declared, pin)) => {
             if !slot.launch(session, || {
                 let state = workspaces.0.lock().map_err(|error| error.to_string())?;
-                state
-                    .active(id)?
-                    .verify_root()
-                    .map_err(|error| error.to_string())?;
+                let workspace = state.active(id)?;
                 spawn_lean(
                     id,
-                    &root,
+                    workspace,
+                    pin.as_ref(),
                     &elan,
                     &name,
                     &sysroot,
@@ -612,6 +1029,7 @@ async fn start_lean(
                     &env_path_extensions,
                     baseline,
                     events,
+                    Arc::clone(&workspaces.0),
                 )
             })? {
                 return Err("The Lean start was cancelled.".into());
@@ -622,13 +1040,13 @@ async fn start_lean(
                 version,
             })
         }
-        Ok((_, _, Toolchain::Missing(name), _, _, declared)) => {
+        Ok((_, Toolchain::Missing(name), _, _, declared, _)) => {
             slot.stop(session);
             Ok(StartResult::Missing { name, declared })
         }
-        Ok((_, _, Toolchain::Unverified, _, _, _)) => {
+        Ok((_, Toolchain::Unverified, _, _, _, _)) => {
             slot.stop(session);
-            Err("Cannot verify the effective toolchain without network access. Use a pinned project toolchain.".into())
+            Err("Cannot verify the effective toolchain without network access. Select an exact Lean version in Elan or in lean-toolchain.".into())
         }
         Err(error) => {
             slot.stop(session);
@@ -640,7 +1058,8 @@ async fn start_lean(
 #[allow(clippy::too_many_arguments)]
 fn spawn_lean(
     project_id: u32,
-    root: &Path,
+    workspace: &Workspace,
+    pin: Option<&ToolchainPin>,
     elan: &Path,
     name: &str,
     sysroot: &Path,
@@ -648,14 +1067,31 @@ fn spawn_lean(
     env_path_extensions: &[String],
     baseline: Configuration,
     events: Channel<ServerEvent>,
+    workspaces: Arc<Mutex<Projects>>,
 ) -> Result<Server> {
-    let mut launch = lake_command(sysroot, root, server_args, env_path_extensions)
-        .map_err(|error| format!("Cannot run Lake from {name}: {error}"))?;
-    let extra_args = if server_args.is_empty() {
-        String::new()
-    } else {
-        format!(" {}", server_args.join(" "))
+    let root = workspace.root();
+    let lake_project = workspace.is_lake_project();
+    let launch_error = |error| {
+        format!(
+            "Cannot run {} from {name}: {error}",
+            if lake_project { "Lake" } else { "Lean" }
+        )
     };
+    let (mut launch, no_lake) = if lake_project {
+        (
+            lake_command(sysroot, root, server_args, env_path_extensions).map_err(launch_error)?,
+            None,
+        )
+    } else {
+        let (command, helper) = lean_file_command(sysroot, root, server_args, env_path_extensions)
+            .map_err(launch_error)?;
+        (command, Some(helper))
+    };
+    let args = launch
+        .get_args()
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
     let path_note = if env_path_extensions.is_empty() {
         String::new()
     } else {
@@ -672,32 +1108,32 @@ fn spawn_lean(
             .collect();
         format!("\nPATH extensions: {}", resolved.join(", "))
     };
-    let _ = events.send(ServerEvent::Output {
-        line: format!(
-            "Elan: {}\n{} serve -- {}{}{}",
-            elan.display(),
-            launch.get_program().to_string_lossy(),
-            root.display(),
-            extra_args,
-            path_note
-        ),
-    });
-    let watch = match watch_configuration(root, events.clone()) {
+    let watch = match watch_configuration(root, pin.map(|pin| pin.path.as_path()), events.clone()) {
         Ok(watch) => Some(watch),
         Err(error) => {
             let _ = events.send(ServerEvent::Output {
-                line: format!("Cannot watch project configuration: {error}"),
+                line: format!("Cannot watch workspace configuration: {error}"),
             });
             None
         }
     };
+    verify_launch_pin(workspace, pin)?;
     let child = launch
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("Cannot run Lake from {name}: {error}"))?;
+        .map_err(launch_error)?;
+    let _ = events.send(ServerEvent::Output {
+        line: format!(
+            "Elan: {}\n{} {}{}",
+            elan.display(),
+            launch.get_program().to_string_lossy(),
+            args,
+            path_note
+        ),
+    });
     let mut server = Server {
         project_id,
         child,
@@ -709,10 +1145,14 @@ fn spawn_lean(
         configuration: Mutex::new(baseline),
         initial_manifest: Arc::new(AtomicBool::new(false)),
         _watch: watch,
+        _no_lake: no_lake,
     };
     server.input = Some(
-        LeanInput::new(server.child.stdin.take().expect("piped stdin"))
-            .map_err(|error| format!("Cannot open Lean input: {error}"))?,
+        LeanInput::with_message_check(
+            server.child.stdin.take().expect("piped stdin"),
+            workspace_document_check(workspaces, project_id),
+        )
+        .map_err(|error| format!("Cannot open Lean input: {error}"))?,
     );
     let output = server.child.stdout.take().expect("piped stdout");
     let stderr = server.child.stderr.take().expect("piped stderr");
@@ -721,8 +1161,8 @@ fn spawn_lean(
     let hold_startup_logs =
         cfg!(feature = "e2e") && env::var_os("IRON_LEAN_DELAY_STARTUP_LOG").is_some();
     let start_logs = read_startup_log(stderr.into(), hold_startup_logs, move |line| {
-        let failed = lake_reported_fallback(&line);
-        if line.contains("no previous manifest, creating one from scratch") {
+        let failed = lake_project && lake_reported_fallback(&line);
+        if lake_project && line.contains("no previous manifest, creating one from scratch") {
             initial_manifest.store(true, Ordering::Relaxed);
         }
         let _ = logs.send(ServerEvent::Output { line });
@@ -757,11 +1197,79 @@ fn spawn_lean(
     Ok(server)
 }
 
+fn workspace_document_check(
+    workspaces: Arc<Mutex<Projects>>,
+    project_id: u32,
+) -> impl FnMut(&Message) -> io::Result<()> {
+    let mut opened = HashSet::new();
+    let mut retired = false;
+    move |message| {
+        let Message::Notification(notification) = message else {
+            return Ok(());
+        };
+        let uri = notification
+            .params
+            .pointer("/textDocument/uri")
+            .and_then(|value| value.as_str());
+        let method = notification.method.as_str();
+        if method == "textDocument/didClose" {
+            if let Some(uri) = uri {
+                opened.remove(uri);
+            }
+            return Ok(());
+        }
+        let changing = method == "textDocument/didChange";
+        if !changing && method != "textDocument/didOpen" {
+            return Ok(());
+        }
+        if retired {
+            return Err(io::Error::other(
+                "Lean document synchronization is no longer active. Reopen the project.",
+            ));
+        }
+        let check = || -> io::Result<&str> {
+            let uri = uri
+                .filter(|uri| uri.ends_with(".lean"))
+                .ok_or_else(|| io::Error::other("Expected an editable Lean document URI."))?;
+            if changing && !opened.contains(uri) {
+                return Err(io::Error::other(
+                    "Lean has not opened this document in the current session.",
+                ));
+            }
+            let state = workspaces
+                .lock()
+                .map_err(|_| io::Error::other("Project state is unavailable."))?;
+            state
+                .active(project_id)
+                .map_err(io::Error::other)?
+                .verify_file_scope(uri)?;
+            Ok(uri)
+        };
+        match check() {
+            Ok(uri) => {
+                if !changing {
+                    opened.insert(uri.to_owned());
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if changing {
+                    retired = true;
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
 fn watch_configuration(
     root: &Path,
+    pin: Option<&Path>,
     events: Channel<ServerEvent>,
 ) -> notify::Result<RecommendedWatcher> {
     let watched_root = root.to_path_buf();
+    let enclosing = pin.and_then(Path::parent).filter(|parent| *parent != root);
+    let watched_enclosing = enclosing.map(Path::to_path_buf);
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
         let relevant = match result {
             Err(_) => true,
@@ -769,15 +1277,10 @@ fn watch_configuration(
                 !matches!(event.kind, EventKind::Access(_))
                     && (event.need_rescan()
                         || event.paths.iter().any(|path| {
-                            path == &watched_root
-                                || (path.parent() == Some(&watched_root)
-                                    && path.file_name().and_then(|name| name.to_str()).is_some_and(
-                                        |name| {
-                                            CONFIGURATION_FILES
-                                                .iter()
-                                                .any(|expected| expected.eq_ignore_ascii_case(name))
-                                        },
-                                    ))
+                            configuration_path(path, &watched_root, &CONFIGURATION_FILES)
+                                || watched_enclosing.as_ref().is_some_and(|parent| {
+                                    configuration_path(path, parent, &CONFIGURATION_FILES[..1])
+                                })
                         }))
             }
         };
@@ -786,7 +1289,23 @@ fn watch_configuration(
         }
     })?;
     watcher.watch(root, RecursiveMode::NonRecursive)?;
+    if let Some(enclosing) = enclosing {
+        watcher.watch(enclosing, RecursiveMode::NonRecursive)?;
+    }
     Ok(watcher)
+}
+
+fn configuration_path(path: &Path, root: &Path, names: &[&str]) -> bool {
+    path == root
+        || (path.parent() == Some(root)
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    names
+                        .iter()
+                        .any(|expected| expected.eq_ignore_ascii_case(name))
+                }))
 }
 
 #[tauri::command]
@@ -851,9 +1370,17 @@ async fn read_definition_file(
         .ok_or("The Lean session is no longer active for this project.")?;
     let state = workspaces.0.lock().map_err(|error| error.to_string())?;
     let workspace = state.active(id)?;
-    let (snapshot, read_only) = if path.starts_with(workspace.root().join(".lake/packages")) {
+    let relative =
+        if workspace.is_lake_project() || workspace.standalone_file().as_ref() == Some(&path) {
+            path.strip_prefix(workspace.root()).ok()
+        } else {
+            None
+        };
+    let (snapshot, read_only) = if workspace.is_lake_project()
+        && path.starts_with(workspace.root().join(".lake/packages"))
+    {
         (workspace.read_dependency(&path), true)
-    } else if let Ok(relative) = path.strip_prefix(workspace.root()) {
+    } else if let Some(relative) = relative {
         (
             workspace.read(
                 relative
@@ -1086,7 +1613,9 @@ fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
     }
     match id {
         "quit-iron-lean" | "file-close-window" => close_main_window(app),
-        "file-open-project"
+        "file-new-lean-project"
+        | "file-open-project"
+        | "file-open-lean-file"
         | "project-select-toolchain"
         | "file-save"
         | "file-save-all"
@@ -1223,11 +1752,19 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     }
     append(
         file,
+        "file-new-lean-project",
+        "New Lean Project…",
+        None,
+        false,
+    )?;
+    append(
+        file,
         "file-open-project",
         "Open Project…",
         Some("Cmd+O"),
         false,
     )?;
+    append(file, "file-open-lean-file", "Open Lean File…", None, false)?;
     append(
         file,
         "project-select-toolchain",
@@ -1500,15 +2037,19 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             prepare_workspace,
+            validate_workspace_candidate,
             load_preferences,
             save_preferences,
             commit_workspace,
             read_project_toolchain,
             set_project_toolchain,
             list_project_toolchains,
+            list_new_project_versions,
+            create_lean_project,
             list_published_toolchains,
             change_workspace_file,
             read_workspace_file,
+            verify_workspace_files,
             save_workspace_file,
             read_definition_file,
             copy_module_name,

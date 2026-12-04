@@ -14,8 +14,13 @@ use std::{
 use tauri::Url;
 
 mod file_changes;
+mod lean_file;
+mod project_creation;
 mod project_toolchain;
 pub use file_changes::{FileChange, FileOutcome};
+pub use lean_file::LeanFileSelection;
+use lean_file::Standalone;
+pub use project_creation::{NewProject, ProjectDestination, ProjectStage, ProjectTemplate};
 pub use project_toolchain::{ProjectToolchainChange, ProjectToolchainSnapshot};
 
 type Identity = (u64, u64);
@@ -26,6 +31,8 @@ pub const CONFIGURATION_FILES: [&str; 4] = [
     "lakefile.toml",
     "lake-manifest.json",
 ];
+const PROJECT_ROOT_REQUIRED: &str =
+    "Select a Lake project root containing a Lake file and lean-toolchain.";
 
 pub struct Configuration([Option<Vec<u8>>; 4]);
 
@@ -44,6 +51,10 @@ impl Configuration {
             .enumerate()
             .filter_map(|(index, name)| (self.0[index] != current.0[index]).then_some(name))
             .collect()
+    }
+
+    pub fn matches_pin(&self, pin: Option<&ToolchainPin>) -> bool {
+        self.0[0].as_deref() == pin.map(|pin| pin.snapshot.text.as_bytes())
     }
 
     pub fn adopt_initial_manifest(&mut self, current: &Self, lake_reported_creation: bool) {
@@ -98,6 +109,37 @@ fn open_at(parent: &File, name: &str, flags: i32) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+fn marker_exists(directory: &File, name: &str) -> io::Result<bool> {
+    let name = CString::new(name)?;
+    let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            info.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::NotFound {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+fn has_lean_boundary(directory: &File) -> io::Result<bool> {
+    for name in &CONFIGURATION_FILES[..3] {
+        if marker_exists(directory, name)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn parts(relative: &str) -> io::Result<Vec<&str>> {
     let parts: Vec<_> = relative.split('/').collect();
     if parts
@@ -110,9 +152,10 @@ fn parts(relative: &str) -> io::Result<Vec<&str>> {
 }
 
 fn excluded(name: &str) -> bool {
-    name.eq_ignore_ascii_case(".git")
-        || name.eq_ignore_ascii_case(".lake")
-        || name.to_ascii_lowercase().starts_with(".iron-lean-trash-")
+    let name = name.to_lowercase();
+    matches!(name.as_str(), ".git" | ".lake")
+        || name.starts_with(".iron-lean-trash-")
+        || name.starts_with(project_creation::STAGE_PREFIX)
 }
 
 fn editable_file_name(name: &str) -> bool {
@@ -131,11 +174,18 @@ fn regular(file: &File) -> io::Result<Metadata> {
     Ok(info)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    File,
+    Directory,
+    NestedProject,
+}
+
 #[derive(Clone)]
 struct Entry {
     parents: Vec<Identity>,
     file: Identity,
-    directory: bool,
+    kind: EntryKind,
 }
 
 #[derive(Serialize)]
@@ -151,6 +201,13 @@ pub struct Workspace {
     anchor: File,
     root_identity: Identity,
     entries: Mutex<HashMap<String, Entry>>,
+    standalone: Option<Standalone>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ToolchainPin {
+    pub path: PathBuf,
+    pub snapshot: ProjectToolchainSnapshot,
 }
 
 pub struct ReadOnlyRoot {
@@ -226,30 +283,81 @@ impl ReadOnlyRoot {
 impl Workspace {
     pub fn open(path: &Path) -> io::Result<Self> {
         let root = path.canonicalize()?;
+        project_creation::refuse_staging_path(&root)?;
         let anchor = Self::open_root(&root)?;
-        let root_identity = identity(&anchor.metadata()?);
-        if !anchor.metadata()?.is_dir()
-            || !open_at(&anchor, "lean-toolchain", libc::O_NONBLOCK)
-                .is_ok_and(|file| file.metadata().is_ok_and(|metadata| metadata.is_file()))
-            || !["lakefile.toml", "lakefile.lean"].iter().any(|name| {
-                open_at(&anchor, name, libc::O_NONBLOCK)
-                    .is_ok_and(|file| file.metadata().is_ok_and(|metadata| metadata.is_file()))
-            })
-        {
-            return Err(invalid(
-                "Select a Lake project root containing a Lake file and lean-toolchain.",
-            ));
+        Self::open_anchored_project(root, anchor)
+    }
+
+    pub fn open_nearest_project(path: &Path) -> io::Result<Self> {
+        let directory = path.canonicalize()?;
+        project_creation::refuse_staging_path(&directory)?;
+        let (root, anchor) = Self::nearest_lean_boundary(&directory)?
+            .ok_or_else(|| invalid(PROJECT_ROOT_REQUIRED))?;
+        Self::open_anchored_project(root, anchor)
+    }
+
+    fn nearest_lean_boundary(directory: &Path) -> io::Result<Option<(PathBuf, File)>> {
+        for root in directory.ancestors() {
+            let anchor = Self::open_root(root)?;
+            if has_lean_boundary(&anchor)? {
+                return Ok(Some((root.to_path_buf(), anchor)));
+            }
         }
-        let mut entries = HashMap::new();
-        Self::scan(&root, &anchor, "", &[], &mut entries)?;
-        let workspace = Self {
+        Ok(None)
+    }
+
+    fn open_anchored_project(root: PathBuf, anchor: File) -> io::Result<Self> {
+        let root_identity = identity(&anchor.metadata()?);
+        let mut workspace = Self {
             root,
             anchor,
             root_identity,
-            entries: Mutex::new(entries),
+            entries: Mutex::default(),
+            standalone: None,
         };
+        workspace.launch_pin()?;
+        let mut entries = HashMap::new();
+        Self::scan(&workspace.root, &workspace.anchor, "", &[], &mut entries)?;
+        workspace.entries = Mutex::new(entries);
         workspace.verify_root()?;
         Ok(workspace)
+    }
+
+    fn nested_anchor(&self, relative: &str) -> io::Result<(PathBuf, File)> {
+        self.require_lake_project()?;
+        let entry = self
+            .entries
+            .lock()
+            .map_err(|_| invalid("Project state is unavailable."))?
+            .get(relative)
+            .filter(|entry| entry.kind == EntryKind::NestedProject)
+            .cloned()
+            .ok_or_else(|| {
+                invalid("The nested project was not admitted. Reopen the outer project.")
+            })?;
+        let (parent, parents, name) = self.resolve_parent(relative)?;
+        let anchor = open_at(&parent, name, libc::O_DIRECTORY)?;
+        if entry.parents != parents || identity(&anchor.metadata()?) != entry.file {
+            return Err(invalid(
+                "The nested project directory was replaced. Reopen the outer project.",
+            ));
+        }
+        Ok((self.root.join(relative), anchor))
+    }
+
+    pub fn open_nested_project(&self, relative: &str) -> io::Result<Self> {
+        let (root, anchor) = self.nested_anchor(relative)?;
+        Self::open_anchored_project(root, anchor)
+    }
+
+    pub fn verify_nested_candidate(&self, relative: &str, candidate: &Self) -> io::Result<()> {
+        let (root, anchor) = self.nested_anchor(relative)?;
+        if root != candidate.root || identity(&anchor.metadata()?) != candidate.root_identity {
+            return Err(invalid(
+                "The selected nested project changed before opening.",
+            ));
+        }
+        Ok(())
     }
 
     fn open_root(path: &Path) -> io::Result<File> {
@@ -290,14 +398,22 @@ impl Workspace {
                 let child = open_at(directory, &name, libc::O_DIRECTORY)?;
                 let mut ancestors = parents.to_vec();
                 let id = identity(&child.metadata()?);
+                let nested = has_lean_boundary(&child)?;
                 entries.insert(
                     relative.clone(),
                     Entry {
                         parents: parents.to_vec(),
                         file: id,
-                        directory: true,
+                        kind: if nested {
+                            EntryKind::NestedProject
+                        } else {
+                            EntryKind::Directory
+                        },
                     },
                 );
+                if nested {
+                    continue;
+                }
                 ancestors.push(id);
                 Self::scan(
                     &item.path(),
@@ -314,7 +430,7 @@ impl Workspace {
                         Entry {
                             parents: parents.to_vec(),
                             file: identity(&info),
-                            directory: false,
+                            kind: EntryKind::File,
                         },
                     );
                 }
@@ -332,7 +448,19 @@ impl Workspace {
         &self.root
     }
 
+    pub fn is_lake_project(&self) -> bool {
+        self.standalone.is_none()
+    }
+
+    fn require_lake_project(&self) -> io::Result<()> {
+        if !self.is_lake_project() {
+            return Err(invalid("This operation requires a Lake project."));
+        }
+        Ok(())
+    }
+
     pub fn read_dependency(&self, path: &Path) -> io::Result<Snapshot> {
+        self.require_lake_project()?;
         self.verify_root()?;
         let lake = open_at(&self.anchor, ".lake", libc::O_DIRECTORY)?;
         let packages = open_at(&lake, "packages", libc::O_DIRECTORY)?;
@@ -343,20 +471,46 @@ impl Workspace {
     }
 
     pub fn declared(&self) -> io::Result<String> {
-        self.verify_root()?;
-        let file = open_at(&self.anchor, "lean-toolchain", libc::O_NONBLOCK)?;
-        if !file.metadata()?.is_file() {
+        Ok(self.launch_pin()?.text.trim().to_owned())
+    }
+
+    pub fn launch_pin(&self) -> io::Result<ProjectToolchainSnapshot> {
+        self.require_lake_project()?;
+        let lakefile =
+            selected_lakefile(&self.anchor)?.ok_or_else(|| invalid(PROJECT_ROOT_REQUIRED))?;
+        open_at(&self.anchor, lakefile, libc::O_NONBLOCK)
+            .and_then(|file| regular(&file))
+            .map_err(|error| invalid(&format!("Cannot use {lakefile}: {error}")))?;
+        let pin = self.project_toolchain().map_err(|error| {
+            invalid(&format!(
+                "Cannot read the project's lean-toolchain: {error}"
+            ))
+        })?;
+        if pin.text.trim().is_empty() {
             return Err(invalid("Invalid lean-toolchain file."));
         }
-        let mut text = String::new();
-        file.take(4097).read_to_string(&mut text)?;
-        if text.len() > 4096 || text.trim().is_empty() {
-            return Err(invalid("Invalid lean-toolchain file."));
+        Ok(pin)
+    }
+
+    pub fn toolchain_pin(&self) -> io::Result<Option<ToolchainPin>> {
+        if let Some(file) = self.standalone_file() {
+            let uri = Url::from_file_path(file).map_err(|_| invalid("Invalid document URI."))?;
+            self.verify_file_scope(uri.as_str())?;
+            return self.standalone_pin();
         }
-        Ok(text.trim().to_owned())
+        Ok(Some(ToolchainPin {
+            path: self.root.join(CONFIGURATION_FILES[0]),
+            snapshot: self.launch_pin()?,
+        }))
     }
 
     pub fn configuration(&self) -> io::Result<Configuration> {
+        if !self.is_lake_project() {
+            let pin = self
+                .standalone_pin()?
+                .map(|pin| pin.snapshot.text.into_bytes());
+            return Ok(Configuration([pin, None, None, None]));
+        }
         self.verify_root()?;
         let mut contents = [const { None }; 4];
         for (index, name) in CONFIGURATION_FILES.into_iter().enumerate() {
@@ -381,7 +535,11 @@ impl Workspace {
     }
 
     pub fn verify_root(&self) -> io::Result<()> {
-        if identity(&Self::open_root(&self.root)?.metadata()?) != self.root_identity {
+        Self::verify_anchor(&self.root, self.root_identity)
+    }
+
+    fn verify_anchor(path: &Path, expected: Identity) -> io::Result<()> {
+        if identity(&Self::open_root(path)?.metadata()?) != expected {
             return Err(invalid(
                 "The project root has been replaced. Reopen it to continue.",
             ));
@@ -390,20 +548,24 @@ impl Workspace {
     }
 
     pub fn files(&self) -> io::Result<Vec<String>> {
-        self.list_paths(false)
+        self.list_paths(EntryKind::File)
     }
 
     pub fn folders(&self) -> io::Result<Vec<String>> {
-        self.list_paths(true)
+        self.list_paths(EntryKind::Directory)
     }
 
-    fn list_paths(&self, directory: bool) -> io::Result<Vec<String>> {
+    pub fn nested_projects(&self) -> io::Result<Vec<String>> {
+        self.list_paths(EntryKind::NestedProject)
+    }
+
+    fn list_paths(&self, kind: EntryKind) -> io::Result<Vec<String>> {
         let mut files: Vec<_> = self
             .entries
             .lock()
             .map_err(|_| invalid("Project state is unavailable."))?
             .iter()
-            .filter(|(_, entry)| entry.directory == directory)
+            .filter(|(_, entry)| entry.kind == kind)
             .map(|(path, _)| path.clone())
             .collect();
         files.sort();
@@ -416,11 +578,22 @@ impl Workspace {
     ) -> io::Result<(File, Vec<Identity>, &'path str)> {
         self.verify_root()?;
         let parts = parts(relative)?;
+        if let Some(standalone) = &self.standalone {
+            if relative != standalone.relative {
+                return Err(invalid(
+                    "The path was not admitted by the active workspace.",
+                ));
+            }
+            self.verify_standalone_boundary(standalone)?;
+        }
         let (leaf, parents) = parts.split_last().unwrap();
         let mut dir = self.anchor.try_clone()?;
         let mut identities = Vec::new();
         for parent in parents {
             dir = open_at(&dir, parent, libc::O_DIRECTORY)?;
+            if has_lean_boundary(&dir)? {
+                return Err(invalid("This path crosses a nested Lean project boundary. Reopen or switch projects to continue."));
+            }
             identities.push(identity(&dir.metadata()?));
         }
         Ok((dir, identities, leaf))
@@ -432,6 +605,35 @@ impl Workspace {
         Ok((dir, identities, file))
     }
 
+    pub fn verify_file_scope(&self, uri: &str) -> io::Result<()> {
+        let invalid_uri = || invalid("The document was not admitted by the active workspace.");
+        let url = Url::parse(uri).map_err(|_| invalid_uri())?;
+        if url.host_str().is_some() || url.query().is_some() || url.fragment().is_some() {
+            return Err(invalid_uri());
+        }
+        let path = url.to_file_path().map_err(|_| invalid_uri())?;
+        if !Url::from_file_path(&path).is_ok_and(|canonical| canonical.as_str() == uri) {
+            return Err(invalid_uri());
+        }
+        let relative = path
+            .strip_prefix(&self.root)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or_else(invalid_uri)?;
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| invalid("Project state is unavailable."))?;
+        let (_, parents, file) = self.resolve(relative)?;
+        let file_identity = identity(&regular(&file)?);
+        if !entries.get(relative).is_some_and(|entry| {
+            entry.kind == EntryKind::File && entry.parents == parents && entry.file == file_identity
+        }) {
+            return Err(invalid_uri());
+        }
+        Ok(())
+    }
+
     pub fn read(&self, relative: &str) -> io::Result<Snapshot> {
         let entries = self
             .entries
@@ -439,14 +641,7 @@ impl Workspace {
             .map_err(|_| invalid("Project state is unavailable."))?;
         let (_, parents, file) = self.resolve(relative)?;
         let info = regular(&file)?;
-        let (canonical, _) = entries
-            .iter()
-            .find(|(_, entry)| {
-                !entry.directory && entry.file == identity(&info) && entry.parents == parents
-            })
-            .ok_or_else(|| {
-                invalid("The file was not admitted or was replaced. Reopen the project.")
-            })?;
+        let canonical = admitted_file_path(&entries, &parents, &info)?;
         let expected = revision(&info);
         let mut text = String::new();
         file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text)?;
@@ -512,6 +707,32 @@ impl Workspace {
         entry.file = identity(&committed);
         Ok(revision(&committed))
     }
+}
+
+fn selected_lakefile(directory: &File) -> io::Result<Option<&'static str>> {
+    // Lake prefers the Lean configuration when both names exist.
+    for name in ["lakefile.lean", "lakefile.toml"] {
+        if marker_exists(directory, name)? {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+fn admitted_file_path<'a>(
+    entries: &'a HashMap<String, Entry>,
+    parents: &[Identity],
+    info: &Metadata,
+) -> io::Result<&'a String> {
+    entries
+        .iter()
+        .find_map(|(path, entry)| {
+            (entry.kind == EntryKind::File
+                && entry.parents == parents
+                && entry.file == identity(info))
+            .then_some(path)
+        })
+        .ok_or_else(|| invalid("The file was not admitted or was replaced. Reopen the workspace."))
 }
 
 // Adapted from Iron Go's SaveStage. Cleanup and rename use the held parent descriptor.

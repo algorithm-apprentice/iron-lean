@@ -451,6 +451,7 @@ if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
     markers: () =>
       monaco.editor.getModelMarkers({ resource: model.uri, owner: 'lean' }),
     openProject: (path) => runAction(() => openProject(path)),
+    openLeanFile: (path) => runAction(() => openLeanFile(path)),
   };
 }
 const context = new ProofContext();
@@ -625,7 +626,7 @@ const {
     return request(lease.run.connection, method, params, signal);
   },
   run: runAction,
-  applyEdit(lease, reply, rename) {
+  async applyEdit(lease, reply, rename) {
     if (!lease.current())
       throw new Error('The Lean action is no longer current.');
     const targets = workspaceEditTargets(reply);
@@ -642,6 +643,9 @@ const {
     if (targets.length !== 1 || targets[0].uri !== lease.uri) {
       return applyWorkspaceEdit(lease, targets, rename);
     }
+    await verifyWorkspaceFiles(lease.id, [lease.uri]);
+    if (!lease.current())
+      throw new Error('The Lean action is no longer current.');
     const edits = currentDocumentEdits(reply, lease.uri, lease.version, model);
     const trimAutoWhitespace = model.getOptions().trimAutoWhitespace;
     unicodeInput.withoutTracking(() => {
@@ -861,6 +865,7 @@ function refreshConfigurationNotice(run = active) {
       changedFiles: run.changedConfigFiles ?? [],
       configCheckError: run.configCheckError ?? '',
       changedServerPreferences: changedServerPreferenceLabels(run),
+      standalone: run.standalone,
     }),
   );
 }
@@ -1552,6 +1557,11 @@ async function revealDefinition(lease, uri, range, { exact, onActivate } = {}) {
       if (!lease.current()) return false;
       tab = documents.get(snapshot.uri);
     }
+    if (!(tab ?? snapshot).readOnly) {
+      await verifyWorkspaceFiles(lease.id, [(tab ?? snapshot).uri]);
+      if (!lease.current() || (tab && documents.get(tab.uri) !== tab))
+        return false;
+    }
     if (exact) {
       // Use Monaco's own BOM and line-ending handling for an unopened file.
       const buffer = tab ? undefined : createTextBuffer(snapshot.text, 1);
@@ -2005,6 +2015,29 @@ function renderTree() {
     fileLabel(leaf, name);
     parentOf(relative).append(leaf);
   }
+  const outer = project;
+  for (const relative of outer.nestedProjects) {
+    const name = relative.split('/').at(-1);
+    const leaf = button(
+      `${name} · Project`,
+      `Open nested project ${relative}`,
+      () => {
+        if (project === outer)
+          return openProject(undefined, {
+            kind: 'nested',
+            id: outer.id,
+            relative,
+          });
+      },
+    );
+    leaf.dataset.nestedProject = relative;
+    leaf.title = relative;
+    const label = document.createElement('span');
+    label.className = 'file-label';
+    label.textContent = `${name} · Project`;
+    leaf.replaceChildren(codicon('folder'), label);
+    parentOf(relative).append(leaf);
+  }
   updateExplorerSelection();
 }
 
@@ -2077,6 +2110,10 @@ function workspaceTab(relative) {
     .find((tab) => !tab.readOnly && tab.relative === relative);
 }
 
+function verifyWorkspaceFiles(id, uris) {
+  return invoke('verify_workspace_files', { id, uris });
+}
+
 async function openFile(relative, selection) {
   const owner = project;
   const listing = owner?.files;
@@ -2103,16 +2140,25 @@ async function openFile(relative, selection) {
   };
   const existing = workspaceTab(relative);
   if (existing) {
+    await verifyWorkspaceFiles(owner.id, [existing.uri]);
+    if (
+      !current() ||
+      activation !== fileActivation ||
+      documents.get(existing.uri) !== existing
+    )
+      return false;
     if (selection?.validate && !selection.validate(existing)) return false;
     activate(existing);
     return true;
   }
   pendingFileRead = activation;
   try {
-    const snapshot = await invoke('read_workspace_file', {
-      id: owner.id,
-      relative,
-    });
+    const snapshot =
+      selection?.snapshot ??
+      (await invoke('read_workspace_file', {
+        id: owner.id,
+        relative,
+      }));
     if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
       await window.ironLeanTest.beforeFileActivation?.(relative);
     }
@@ -2124,7 +2170,28 @@ async function openFile(relative, selection) {
     if (activation === fileActivation) {
       activate(tab);
     } else renderTabs();
-    if (active?.ready && !active.broken) await openLeanDocument(active, tab);
+    const run = active;
+    if (run?.ready && !run.broken) {
+      const opening = openLeanDocument(run, tab);
+      if (selection?.snapshot) {
+        // The native selection is complete once the tab is active. A slow
+        // Lean write must not hold the workbench transition.
+        const opened = run.open.get(tab);
+        const currentOpen = () =>
+          active === run &&
+          documents.get(tab.uri) === tab &&
+          run.open.get(tab) === opened;
+        void opening
+          .then(() => {
+            if (currentOpen() && selected === tab) sendCursor(true);
+          })
+          .catch((error) => {
+            if (currentOpen()) displayOperationError(error);
+          });
+        return true;
+      }
+      await opening;
+    }
     if (selected === tab) sendCursor(true);
     return true;
   } finally {
@@ -2547,6 +2614,10 @@ function applyWorkspaceEdit(lease, reply, rename) {
         if (decision !== 'apply') return;
       }
       await recheckWorkspaceEditDisk(targets);
+      await verifyWorkspaceFiles(
+        lease.id,
+        targets.map(({ uri }) => uri),
+      );
       verify(targets);
       await commitWorkspaceEdit(lease.run, targets);
       return true;
@@ -2608,35 +2679,152 @@ async function projectTransition(operation) {
   }
 }
 
-async function openProject(path) {
+async function openProject(path, selection) {
   if (installing) return;
-  return projectTransition(async () => {
-    if (!path) await focusMainWindow();
-    const candidate = await invoke('prepare_workspace', { path });
-    if (!candidate || !(await resolveUnsaved(documents.all()))) return;
-    editor.updateOptions({ readOnly: true });
-    const hadLean = Boolean(active || stopping);
-    await stop();
-    if (hadLean) setStatus('Lean is not running.');
-    await invoke('commit_workspace', {
-      id: candidate.id,
-      previous: project?.id,
-    });
-    selectTab(undefined);
-    for (const tab of documents.all()) {
-      documents.close(tab);
-      tab.model.dispose();
+  return projectTransition(async (owner) => {
+    if (!path && selection?.kind !== 'nested') await focusMainWindow();
+    const opening = await invoke('prepare_workspace', { path, selection });
+    if (!opening) return;
+    if (opening.kind === 'reuse') {
+      if (project?.id === opening.id)
+        await openPickedFile(opening.snapshot, owner);
+      return;
     }
-    project = candidate;
-    comparePath = undefined;
-    renderTabs();
-    renderTree();
-    element('project').textContent = project.path.split('/').at(-1);
-    element('project').title = project.path;
-    element('welcome').hidden = true;
-    missingToolchain = undefined;
-    setStatus('Project opened. Choose a file to begin.');
+    if (!(await resolveUnsaved(documents.all()))) return;
+    await replaceWorkspace(opening.project, owner);
   });
+}
+
+function openPickedFile(snapshot, owner) {
+  return openFile(snapshot.relative, {
+    snapshot,
+    current: () => transition === owner,
+  });
+}
+
+async function replaceWorkspace(candidate, owner) {
+  editor.updateOptions({ readOnly: true });
+  const change = { id: candidate.id, previous: project?.id };
+  await invoke('validate_workspace_candidate', change);
+  const hadLean = Boolean(active || stopping);
+  await stop();
+  if (hadLean) setStatus('Lean is not running.');
+  const snapshot = await invoke('commit_workspace', change);
+  selectTab(undefined);
+  for (const tab of documents.all()) {
+    documents.close(tab);
+    tab.model.dispose();
+  }
+  project = candidate;
+  comparePath = undefined;
+  renderTabs();
+  renderTree();
+  const titlePath = project.standaloneFile ?? project.path;
+  element('project').textContent = titlePath.split('/').at(-1);
+  element('project').title = titlePath;
+  element('welcome').hidden = true;
+  missingToolchain = undefined;
+  if (snapshot) {
+    setStatus(project.standaloneFile ? 'Lean file opened.' : 'Project opened.');
+    await openPickedFile(snapshot, owner);
+  } else setStatus('Project opened. Choose a file to begin.');
+}
+
+async function newProjectDetails(owner, envPathExtensions) {
+  const dialog = element('new-lean-project');
+  const name = element('new-project-name');
+  const template = element('new-project-template');
+  const version = element('new-project-version');
+  const message = element('new-project-message');
+  const create = dialog.querySelector('button[value=create]');
+  name.value = '';
+  template.value = 'lean';
+  version.replaceChildren(new Option('Choose an installed version', ''));
+  version.disabled = true;
+  create.disabled = true;
+  message.textContent = 'Reading installed Lean versions…';
+  let versions;
+  const refresh = () => {
+    if (!versions) return;
+    const previous = version.value;
+    const choices = versions.filter(
+      ({ mathlib }) => template.value === 'lean' || mathlib,
+    );
+    version.replaceChildren(
+      new Option('Choose an installed version', ''),
+      ...choices.map(({ version }) => new Option(version, version)),
+    );
+    if (choices.some(({ version }) => version === previous))
+      version.value = previous;
+    version.disabled = choices.length === 0;
+    create.disabled = version.disabled;
+    message.textContent = choices.length
+      ? 'Creates a new folder and an initial Git commit.'
+      : template.value === 'mathlib'
+        ? 'Install a stable Lean release from 4.26 or later to create a Mathlib starter.'
+        : 'Install a stable Lean release from 4.23 or later to create a Lean starter.';
+  };
+  const current = () => transition === owner && dialog.open;
+  template.addEventListener('change', refresh);
+  try {
+    const decision = await dialogDecision(dialog, () => {
+      void invoke('list_new_project_versions', { envPathExtensions })
+        .then((listed) => {
+          if (!current()) return;
+          versions = listed;
+          refresh();
+        })
+        .catch((error) => {
+          if (current()) message.textContent = String(error);
+        });
+    });
+    if (decision === 'create')
+      return {
+        name: name.value,
+        template: template.value,
+        version: version.value,
+      };
+  } finally {
+    template.removeEventListener('change', refresh);
+  }
+}
+
+function newLeanProject() {
+  if (installing || toolsBusy()) return;
+  return projectTransition(async (owner) => {
+    const envPathExtensions = [...serverPreferences.envPathExtensions];
+    const request = await newProjectDetails(owner, envPathExtensions);
+    if (!request || !(await resolveUnsaved(documents.all()))) return;
+    editor.updateOptions({ readOnly: true });
+    const previousStatus = element('status').textContent;
+    const creating = 'Creating Lean project…';
+    setStatus(creating);
+    try {
+      const opening = await invoke('create_lean_project', {
+        request,
+        previous: project?.id,
+        envPathExtensions,
+        parent:
+          import.meta.env.VITE_IRON_LEAN_E2E === '1'
+            ? window.ironLeanTest.newProjectParent
+            : undefined,
+      });
+      if (!opening) return;
+      try {
+        await replaceWorkspace(opening.project, owner);
+      } catch (error) {
+        throw new Error(
+          `Could not open the new project: ${error} Attempted workspace path (unverified): ${opening.project.path}`,
+        );
+      }
+    } finally {
+      if (element('status').textContent === creating) setStatus(previousStatus);
+    }
+  });
+}
+
+function openLeanFile(path) {
+  return openProject(path, { kind: 'leanFile' });
 }
 
 async function closeTab(tab) {
@@ -2752,7 +2940,7 @@ function projectToolchainPicks(installed, published, query) {
 }
 
 function selectProjectToolchain() {
-  if (!project || transition || toolsBusy()) return;
+  if (!hasLakeProject() || transition || toolsBusy()) return;
   const workspace = project;
   return projectTransition(async (owner) => {
     const current = () => project === workspace && transition === owner;
@@ -2924,7 +3112,7 @@ async function reviseExplorer(kind, source, folder, current) {
 }
 
 function explorerActions(target) {
-  if (!project || transition) return;
+  if (!hasLakeProject() || transition) return;
   const workspace = project;
   const source =
     target?.dataset.file ??
@@ -2990,6 +3178,7 @@ async function startLean() {
   const run = {
     session: context.restart(),
     projectId: owner.id,
+    standalone: Boolean(owner.standaloneFile),
     ready: false,
     broken: false,
     open: new Map(),
@@ -3039,7 +3228,7 @@ async function startLean() {
     receiveInlayRefresh(run),
   );
   run.connection.listen();
-  setStatus('Checking the project toolchain…');
+  setStatus('Checking the Lean toolchain…');
   try {
     const result = await invoke('start_lean', {
       id: owner.id,
@@ -3048,13 +3237,14 @@ async function startLean() {
       events: run.events,
     });
     if (active !== run) return;
+    const declaration = result.declared
+      ? ` (${run.standalone ? 'lean-toolchain declares' : 'project declares'} ${result.declared})`
+      : '';
     if (result.kind === 'missing') {
       await stop();
       if (project !== owner) return;
       missingToolchain = result.name;
-      setStatus(
-        `Toolchain required: ${result.name} (project declares ${result.declared})`,
-      );
+      setStatus(`Toolchain required: ${result.name}${declaration}`);
       return;
     }
     run.toolchain = result.name;
@@ -3063,15 +3253,15 @@ async function startLean() {
       window.ironLeanTest.leanVersion !== undefined
         ? window.ironLeanTest.leanVersion
         : result.version;
-    if (supportsDependencyBuildMode(run.leanVersion) === false) {
+    if (
+      !run.standalone &&
+      supportsDependencyBuildMode(run.leanVersion) === false
+    ) {
       writeOutput(
         `Lean ${run.leanVersion} is older than 4.2.0; automatically building dependencies is always enabled by the server regardless of the preference.`,
       );
     }
-    if (!run.broken)
-      setStatus(
-        `Starting ${result.name} (project declares ${result.declared})…`,
-      );
+    if (!run.broken) setStatus(`Starting ${result.name}${declaration}…`);
     if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
       await window.ironLeanTest.beforeInitialize?.();
     const initialized = await request(
@@ -3191,40 +3381,51 @@ async function openLeanDocument(run, tab, dependencyBuildMode) {
     opening: true,
   };
   run.open.set(tab, opened);
-  const mode = serverPreferences.automaticallyBuildDependencies
-    ? 'always'
-    : (dependencyBuildMode ?? 'never');
-  if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
-    window.ironLeanTest.didOpenModes.push({
-      uri: tab.uri,
-      dependencyBuildMode: mode,
-    });
-  }
-  opened.pending = notify(run, 'textDocument/didOpen', {
+  const params = {
     textDocument: {
       uri: tab.uri,
       languageId: 'lean4',
       version: tab.wireVersion,
       text: tab.model.getValue(),
     },
-    dependencyBuildMode: mode,
-  }).then(async () => {
-    if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
-      await window.ironLeanTest.beforeDocumentOpen?.(tab.uri);
-    }
-    if (active !== run || run.broken || run.open.get(tab) !== opened) return;
-    opened.opening = false;
-    if (synchronizedLeanDocument(run, tab))
-      semantics.complete(tab, opened.version);
-    updateControls();
-    if (
-      selected === tab &&
-      (run.capabilities?.foldingRangeProvider ||
-        run.capabilities?.documentSymbolProvider)
-    )
-      refreshStickyScroll();
-  });
-  await opened.pending;
+  };
+  if (!run.standalone) {
+    params.dependencyBuildMode =
+      serverPreferences.automaticallyBuildDependencies
+        ? 'always'
+        : (dependencyBuildMode ?? 'never');
+  }
+  if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
+    window.ironLeanTest.didOpenModes.push({
+      uri: tab.uri,
+      dependencyBuildMode: params.dependencyBuildMode,
+    });
+  }
+  opened.pending = notify(run, 'textDocument/didOpen', params).then(
+    async () => {
+      if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
+        await window.ironLeanTest.beforeDocumentOpen?.(tab.uri);
+      }
+      if (active !== run || run.broken || run.open.get(tab) !== opened) return;
+      opened.opening = false;
+      if (synchronizedLeanDocument(run, tab))
+        semantics.complete(tab, opened.version);
+      updateControls();
+      if (
+        selected === tab &&
+        (run.capabilities?.foldingRangeProvider ||
+          run.capabilities?.documentSymbolProvider)
+      )
+        refreshStickyScroll();
+    },
+  );
+  try {
+    await opened.pending;
+  } catch (error) {
+    if (active === run && run.open.get(tab) === opened)
+      fail(run, String(error));
+    throw error;
+  }
 }
 
 function infoviewEditFrames() {
@@ -3390,7 +3591,7 @@ function hideProjectSearch() {
 
 async function showProjectSearch() {
   const workspace = project;
-  if (!workspace || transition) return;
+  if (!hasLakeProject() || transition) return;
   const intent = ++bottomIntent;
   const paths = workspace.files;
   const epoch = transitionEpoch;
@@ -3428,7 +3629,11 @@ function captureSearchFiles({ paths, id }) {
   return {
     paths,
     async read(relative) {
-      if (open.has(relative)) return open.get(relative);
+      const buffer = open.get(relative);
+      if (buffer) {
+        await verifyWorkspaceFiles(id, [buffer.uri]);
+        return buffer;
+      }
       const read = () => invoke('read_workspace_file', { id, relative });
       const snapshot = await read();
       if (snapshot.relative !== relative)
@@ -3553,6 +3758,10 @@ function replaceSearchHits(hits, replacement, current) {
       )
         return;
       await recheckWorkspaceEditDisk(changed);
+      await verifyWorkspaceFiles(
+        id,
+        changed.map(({ uri }) => uri),
+      );
       verify();
       await commitWorkspaceEdit(active, changed, 'Project replacement');
     } finally {
@@ -3849,7 +4058,8 @@ function updateControls() {
   element('welcome-open').disabled = !enabled.includes('file-open-project');
   element('problems-button').disabled = !enabled.includes('view-problems');
   element('output-button').disabled = !enabled.includes('view-lean-output');
-  element('explorer-actions-button').disabled = transition || !project;
+  element('explorer-actions-button').disabled =
+    Boolean(transition) || !hasLakeProject();
   renderLeanContext();
 }
 
@@ -4017,9 +4227,24 @@ async function requestLean() {
   if (!owner || transition || toolsBusy() || !canRequestLean()) return;
   if (owner.trust === 'trusted') return withTools(startLean);
   owner.trust = 'offered';
-  setStatus('Project trust required to check proofs.');
-  element('trust-project-name').textContent = owner.path.split('/').at(-1);
-  element('trust-project-path').textContent = owner.path;
+  const file = owner.standaloneFile;
+  const path = file ?? owner.path;
+  setStatus(
+    file
+      ? 'File trust required to check proofs.'
+      : 'Project trust required to check proofs.',
+  );
+  element('trust-question').textContent = file
+    ? 'Trust this Lean file?'
+    : 'Trust the authors of this project?';
+  element('trust-project-name').textContent = path.split('/').at(-1);
+  element('trust-project-path').textContent = path;
+  element('trust-explanation').textContent = file
+    ? 'Lean can execute code in this file. Trust the file to start Lean, or continue editing and saving without running Lean.'
+    : 'Lake can run project and dependency code. Trust this project to start Lean, or continue editing and saving without running Lean.';
+  element('trust-project').textContent = file
+    ? 'Trust File and Start Lean'
+    : 'Trust Project and Start Lean';
   const decision = await projectTransition(() =>
     dialogDecision(element('trust-dialog')),
   );
@@ -4075,7 +4300,9 @@ function leanContextCard() {
     };
   if (project.leanFailure)
     return {
-      title: 'Lean could not check this project',
+      title: project.standaloneFile
+        ? 'Lean could not check this file'
+        : 'Lean could not check this project',
       copy: project.leanFailure,
       action: { id: 'retry-lean', label: 'Retry Lean' },
     };
@@ -4167,6 +4394,7 @@ function permitsWorkbench(owner = false) {
 }
 const workbenchCommand = (run, when = () => true) => ({ run, when });
 const hasProject = () => Boolean(project);
+const hasLakeProject = () => Boolean(project && !project.standaloneFile);
 const hasTab = () => Boolean(selected);
 const hasFindQuery = ({ find }) =>
   selected && find?.isRevealed && find.searchString;
@@ -4189,9 +4417,17 @@ const commands = {
     () => openProject(),
     () => !installing,
   ),
+  'file-new-lean-project': workbenchCommand(
+    newLeanProject,
+    () => !installing && !toolsBusy(),
+  ),
+  'file-open-lean-file': workbenchCommand(
+    () => openLeanFile(),
+    () => !installing,
+  ),
   'project-select-toolchain': workbenchCommand(
     selectProjectToolchain,
-    () => project && !toolsBusy(),
+    () => hasLakeProject() && !toolsBusy(),
   ),
   'file-save': workbenchCommand(
     () => saveTab(selected),
@@ -4205,7 +4441,7 @@ const commands = {
   'file-close-window': workbenchCommand(undefined, () => !installing),
   'quit-iron-lean': workbenchCommand(undefined, () => !installing),
   'edit-find': workbenchCommand(() => editorAction('actions.find'), hasTab),
-  'edit-find-files': workbenchCommand(showProjectSearch, hasProject),
+  'edit-find-files': workbenchCommand(showProjectSearch, hasLakeProject),
   'edit-find-next': workbenchCommand(
     () => editorAction('editor.action.nextMatchFindAction'),
     hasFindQuery,

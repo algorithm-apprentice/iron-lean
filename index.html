@@ -16,7 +16,7 @@
           <h2 id="project">Explorer</h2>
           <button type="button" id="explorer-actions-button" aria-label="Explorer Actions" title="Explorer Actions" disabled>…</button>
         </div>
-        <nav id="files" aria-label="Project files"></nav>
+        <nav id="files" aria-label="Workspace files"></nav>
         <details id="outline" hidden>
           <summary>Outline</summary>
           <div id="outline-symbols" aria-label="Document symbols"></div>
@@ -31,7 +31,7 @@
         </div>
       </section>
       <aside id="proof-pane" aria-label="Lean InfoView">
-        <section id="lean-context" aria-label="Lean project status" hidden></section>
+        <section id="lean-context" aria-label="Lean status" hidden></section>
         <div id="infoview" hidden></div>
       </aside>
     </main>
@@ -60,6 +60,19 @@
         <p id="install-question"></p>
         <button value="install">Install</button>
         <button value="cancel" autofocus>Cancel</button>
+      </form>
+    </dialog>
+    <dialog id="new-lean-project" aria-labelledby="new-lean-project-title">
+      <form method="dialog">
+        <h2 id="new-lean-project-title">New Lean Project</h2>
+        <label>Project name <input id="new-project-name" type="text" spellcheck="false" maxlength="64" required autofocus></label>
+        <label>Starter <select id="new-project-template"><option value="lean">Lean</option><option value="mathlib">Mathlib</option></select></label>
+        <label>Installed Lean version <select id="new-project-version" required></select></label>
+        <p id="new-project-message" role="status"></p>
+        <div class="settings-actions">
+          <button value="create" disabled>Create and Open…</button>
+          <button value="cancel" formnovalidate>Cancel</button>
+        </div>
       </form>
     </dialog>
     <dialog id="unicode-settings" aria-labelledby="unicode-settings-heading">
@@ -276,7 +289,7 @@
       </section>
     </div>
     <footer id="status-bar" aria-label="Workbench status">
-      <span id="status" role="status">Choose File → Open Project… to open a Lake project.</span>
+      <span id="status" role="status">Choose File → Open Project… or Open Lean File… to begin.</span>
       <span id="pending-shortcut" role="status" hidden></span>
       <span id="cursor-position" hidden></span>
       <div id="operation-notification" role="group" aria-label="Operation error" hidden>
