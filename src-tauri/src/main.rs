@@ -8,6 +8,10 @@ use infoview_window::{
     send_to_infoview_window, window_destroyed, InfoviewWindowState, TestTheme,
 };
 use iron_lean::{
+    download_job::{
+        collect_git_proxy_env, validate_clone_url, validate_clone_url_with_file_root,
+        validate_download_folder_name, CloneUrl, DownloadSlot,
+    },
     effective_toolchain, elan_selection_matches, extended_path, find_elan_in, ipc_message,
     lake_command, lake_reported_fallback, lean_file_command,
     preferences::Preferences,
@@ -19,9 +23,10 @@ use iron_lean::{
     startup_log::read_startup_log,
     validate_server_options,
     workspace::{
-        Configuration, FileChange, FileOutcome, LeanFileSelection, NewProject, ProjectDestination,
-        ProjectStage, ProjectTemplate, ProjectToolchainChange, ProjectToolchainSnapshot,
-        ReadOnlyRoot, Snapshot, ToolchainPin, Workspace, CONFIGURATION_FILES,
+        CloneError, CloneProject, Configuration, FileChange, FileOutcome, LeanFileSelection,
+        NewProject, ProjectDestination, ProjectStage, ProjectTemplate, ProjectToolchainChange,
+        ProjectToolchainSnapshot, ReadOnlyRoot, Snapshot, ToolchainPin, Workspace,
+        CONFIGURATION_FILES,
     },
     LeanInput, ServerLifecycle, Toolchain,
 };
@@ -208,6 +213,9 @@ impl Projects {
 
 #[derive(Default)]
 struct Workspaces(Arc<Mutex<Projects>>);
+
+#[derive(Default)]
+struct DownloadState(DownloadSlot);
 
 async fn pick_lean_file(window: &WebviewWindow) -> Result<Option<PathBuf>> {
     let (reply, result) = tokio::sync::oneshot::channel();
@@ -622,6 +630,243 @@ fn creation_recovery(stage: &ProjectStage, attempted: &Path) -> String {
         Ok(path) => format!("Generated files are at {}.", path.display()),
         Err(_) => format!("Attempted path (unverified): {}.", attempted.display()),
     }
+}
+
+fn download_recovery(stage: &ProjectStage, attempted: &Path) -> String {
+    match stage.recovery_path() {
+        Ok(path) => format!("Downloaded files are at {}.", path.display()),
+        Err(_) => format!("Attempted path (unverified): {}.", attempted.display()),
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum DownloadEvent {
+    Started { destination: PathBuf },
+    Progress { line: String },
+    Publishing,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum DownloadOutcome {
+    Dismissed,
+    Cancelled,
+    Ready { project: Project },
+}
+
+async fn find_download_git() -> Result<PathBuf> {
+    if cfg!(feature = "e2e") {
+        if let Some(path) = env::var_os("IRON_LEAN_TEST_GIT").filter(|v| !v.is_empty()) {
+            let path = PathBuf::from(path);
+            if path.is_absolute() && executable(&path) {
+                return Ok(path);
+            }
+            return Err("Configured test Git wrapper is unavailable.".into());
+        }
+    }
+    find_creation_git().await
+}
+
+fn cleanup_download_stage(stage: &ProjectStage, context: &str) -> Result<()> {
+    stage.cleanup().map_err(|clean_err| {
+        format!(
+            "{context} (cleanup stopped: {clean_err}) {}",
+            download_recovery(stage, stage.path())
+        )
+    })
+}
+
+#[tauri::command]
+fn cancel_download_project(
+    window: WebviewWindow,
+    job: u32,
+    downloads: State<'_, DownloadState>,
+) -> Result<()> {
+    require_main_window(window.label())?;
+    downloads.0.cancel(job);
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn download_lean_project(
+    window: WebviewWindow,
+    job: u32,
+    request: CloneProject,
+    parent: Option<PathBuf>,
+    previous: Option<u32>,
+    events: Channel<DownloadEvent>,
+    workspaces: State<'_, Workspaces>,
+    downloads: State<'_, DownloadState>,
+) -> Result<DownloadOutcome> {
+    require_main_window(window.label())?;
+    if parent.is_some() && !cfg!(feature = "e2e") {
+        return Err("Use the native folder picker to choose a project location.".into());
+    }
+    validate_download_folder_name(&request.name).map_err(|error| error.to_string())?;
+    let url = if cfg!(feature = "e2e") {
+        let allowed = env::var_os("IRON_LEAN_ALLOW_FILE_CLONE_ROOT")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        validate_clone_url_with_file_root(&request.url, allowed.as_deref())
+            .map_err(|error| error.to_string())?
+    } else {
+        validate_clone_url(&request.url)
+            .map(CloneUrl::Https)
+            .map_err(|error| error.to_string())?
+    };
+    let proxy_env = if url.is_file() {
+        Vec::new()
+    } else {
+        collect_git_proxy_env(|key| env::var_os(key)).map_err(|error| error.to_string())?
+    };
+
+    let lease = downloads.0.reserve(job).map_err(str::to_owned)?;
+    let folder_name = request.name.clone();
+    let destination = tauri::async_runtime::spawn_blocking(move || {
+        parent
+            .or_else(|| {
+                rfd::FileDialog::new()
+                    .set_title("Choose the Parent Folder for the Downloaded Lean Project")
+                    .pick_folder()
+            })
+            .map(|path| {
+                ProjectDestination::open_for_download(&path, folder_name)
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let Some(destination) = destination else {
+        return Ok(DownloadOutcome::Dismissed);
+    };
+    if lease.is_cancelled() {
+        return Ok(DownloadOutcome::Cancelled);
+    }
+
+    let path = destination.path();
+    let _ = events.send(DownloadEvent::Started {
+        destination: path.clone(),
+    });
+    let git = find_download_git().await?;
+    if lease.is_cancelled() {
+        return Ok(DownloadOutcome::Cancelled);
+    }
+
+    let current = move |state: &Projects| {
+        (state.active_id() == previous)
+            .then_some(())
+            .ok_or("The workbench changed during project download.")
+    };
+    let stage = {
+        let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+        current(&state)?;
+        if lease.is_cancelled() {
+            return Ok(DownloadOutcome::Cancelled);
+        }
+        destination.stage().map_err(|error| error.to_string())?
+    };
+    if lease.is_cancelled() {
+        cleanup_download_stage(&stage, "Download cancelled")?;
+        return Ok(DownloadOutcome::Cancelled);
+    }
+
+    let progress_events = events.clone();
+    if let Err(error) = stage
+        .clone_repository(
+            &url,
+            &git,
+            &proxy_env,
+            &lease,
+            Duration::from_secs(15 * 60),
+            move |line| {
+                let _ = progress_events.send(DownloadEvent::Progress { line });
+            },
+        )
+        .await
+    {
+        return match error {
+            CloneError::Cancelled => {
+                cleanup_download_stage(&stage, "Download cancelled")?;
+                Ok(DownloadOutcome::Cancelled)
+            }
+            CloneError::TimedOut | CloneError::Failed(_) => {
+                let message = format!("Project download failed: {error}");
+                cleanup_download_stage(&stage, &message)?;
+                Err(message)
+            }
+        };
+    }
+
+    // Step (1): cancellation recheck.
+    if lease.is_cancelled() {
+        cleanup_download_stage(&stage, "Download cancelled")?;
+        return Ok(DownloadOutcome::Cancelled);
+    }
+    // Step (2): Lake-root validation directly on the held descriptor (before path checks).
+    if let Err(error) = stage.verify_cloned_project() {
+        let message = format!("Project download failed: {error}");
+        cleanup_download_stage(&stage, &message)?;
+        return Err(message);
+    }
+
+    // Step (3): lock Workspaces before DownloadSlot, check ownership & cancel, publish exclusively.
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut state = workspaces.lock().map_err(|error| {
+            format!(
+                "Project download stopped: {error} {}",
+                download_recovery(&stage, stage.path())
+            )
+        })?;
+        if lease.is_cancelled() {
+            drop(state);
+            cleanup_download_stage(&stage, "Download cancelled")?;
+            return Ok(DownloadOutcome::Cancelled);
+        }
+        if let Err(error) = current(&state) {
+            return Err(format!(
+                "Project download stopped: {error} {}",
+                download_recovery(&stage, stage.path())
+            ));
+        }
+        if let Err(error) = stage.verify_ready_to_publish() {
+            return Err(format!(
+                "Project download stopped: {error} {}",
+                download_recovery(&stage, stage.path())
+            ));
+        }
+        if !lease.begin_publish() {
+            drop(state);
+            cleanup_download_stage(&stage, "Download cancelled")?;
+            return Ok(DownloadOutcome::Cancelled);
+        }
+        let _ = events.send(DownloadEvent::Publishing);
+        if let Err(error) = stage.publish_download() {
+            return Err(format!(
+                "Project download stopped: {error} {}",
+                download_recovery(&stage, stage.path())
+            ));
+        }
+        let downloaded = |error: &dyn std::fmt::Display| {
+            format!(
+                "Could not open the downloaded project: {error} {}",
+                download_recovery(&stage, &path)
+            )
+        };
+        let workspace = stage.admit().map_err(|error| downloaded(&error))?;
+        match state
+            .prepare(workspace, CandidateOrigin::Folder)
+            .map_err(|error| downloaded(&error))?
+        {
+            WorkspaceOpening::Replace { project } => Ok(DownloadOutcome::Ready { project }),
+            WorkspaceOpening::Reuse { .. } => unreachable!(),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1614,6 +1859,7 @@ fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
     match id {
         "quit-iron-lean" | "file-close-window" => close_main_window(app),
         "file-new-lean-project"
+        | "file-download-lean-project"
         | "file-open-project"
         | "file-open-lean-file"
         | "project-select-toolchain"
@@ -1754,6 +2000,13 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         file,
         "file-new-lean-project",
         "New Lean Project…",
+        None,
+        false,
+    )?;
+    append(
+        file,
+        "file-download-lean-project",
+        "Download Lean Project…",
         None,
         false,
     )?;
@@ -2028,6 +2281,7 @@ fn main() {
     builder
         .manage(ServerSlot::default())
         .manage(Workspaces::default())
+        .manage(DownloadState::default())
         .manage(FileMenu::default())
         .manage(InfoviewWindowState::default())
         .manage(TestTheme::default())
@@ -2046,6 +2300,8 @@ fn main() {
             list_project_toolchains,
             list_new_project_versions,
             create_lean_project,
+            download_lean_project,
+            cancel_download_project,
             list_published_toolchains,
             change_workspace_file,
             read_workspace_file,
@@ -2084,6 +2340,7 @@ fn main() {
             }
             tauri::RunEvent::Exit => {
                 let _ = destroy_infoview(app);
+                app.state::<DownloadState>().0.close();
                 if let Ok(mut slot) = app.state::<ServerSlot>().0.lock() {
                     slot.close();
                 }

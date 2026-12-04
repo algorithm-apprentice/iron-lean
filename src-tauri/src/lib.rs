@@ -1,4 +1,5 @@
 use lsp_server::Message;
+pub mod download_job;
 pub mod preferences;
 pub mod project_toolchain;
 pub mod startup_log;

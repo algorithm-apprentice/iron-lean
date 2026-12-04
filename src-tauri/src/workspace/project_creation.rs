@@ -2,10 +2,13 @@ use super::{
     excluded,
     file_changes::{descriptor_path, mkdir, move_exclusively},
     identity, invalid, marker_exists, open_at,
+    project_download::DOWNLOAD_STAGE_PREFIX,
     project_toolchain::read_toolchain_at,
     regular, Workspace,
 };
-use crate::project_toolchain::canonical_project_toolchain;
+use crate::{
+    download_job::validate_download_folder_name, project_toolchain::canonical_project_toolchain,
+};
 use serde::Deserialize;
 use std::{
     env,
@@ -24,7 +27,7 @@ use std::{
 use tokio::io::AsyncReadExt;
 
 pub(super) const STAGE_PREFIX: &str = ".iron-lean-create-";
-const STAGED_PROJECT: &str = "project";
+pub(super) const STAGED_PROJECT: &str = "project";
 const STEP_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_STEP_OUTPUT: usize = 32 * 1024;
 
@@ -99,12 +102,13 @@ impl NewProject {
 
 pub(super) fn refuse_staging_path(path: &Path) -> io::Result<()> {
     if path.components().any(|part| {
-        part.as_os_str()
-            .to_str()
-            .is_some_and(|part| part.to_ascii_lowercase().starts_with(STAGE_PREFIX))
+        part.as_os_str().to_str().is_some_and(|part| {
+            let lower = part.to_ascii_lowercase();
+            lower.starts_with(STAGE_PREFIX) || lower.starts_with(DOWNLOAD_STAGE_PREFIX)
+        })
     }) {
         return Err(invalid(
-            "Open the completed project, not its private creation directory.",
+            "Open the completed project, not its private staging directory.",
         ));
     }
     Ok(())
@@ -136,27 +140,44 @@ fn open_picked_directory(
     Ok((verified_descriptor_path(&picked)?, picked))
 }
 
-struct StagingNamespace {
-    path: PathBuf,
-    directory: File,
+pub(super) struct StagingNamespace {
+    pub(super) path: PathBuf,
+    pub(super) directory: File,
 }
 
 impl StagingNamespace {
-    fn verify(&self) -> io::Result<()> {
+    pub(super) fn verify(&self) -> io::Result<()> {
         Workspace::verify_anchor(&self.path, identity(&self.directory.metadata()?))?;
         verify_controlled_directory(&self.directory)
     }
 }
 
 pub struct ProjectDestination {
-    parent: File,
-    directory: PathBuf,
-    request: NewProject,
+    pub(super) parent: File,
+    pub(super) directory: PathBuf,
+    pub(super) folder_name: String,
+    stage_prefix: &'static str,
+    request: Option<NewProject>,
 }
 
 impl ProjectDestination {
     pub fn open(path: &Path, request: NewProject) -> io::Result<Self> {
         request.validate()?;
+        let folder_name = request.name.clone();
+        Self::open_inner(path, folder_name, STAGE_PREFIX, Some(request))
+    }
+
+    pub fn open_for_download(path: &Path, name: String) -> io::Result<Self> {
+        validate_download_folder_name(&name)?;
+        Self::open_inner(path, name, DOWNLOAD_STAGE_PREFIX, None)
+    }
+
+    fn open_inner(
+        path: &Path,
+        folder_name: String,
+        stage_prefix: &'static str,
+        request: Option<NewProject>,
+    ) -> io::Result<Self> {
         let (directory, parent) = open_picked_directory(path, || Ok(()))?;
         if [path, &directory].iter().any(|path| {
             path.components()
@@ -169,6 +190,8 @@ impl ProjectDestination {
         let destination = Self {
             parent,
             directory,
+            folder_name,
+            stage_prefix,
             request,
         };
         destination.verify_available()?;
@@ -176,18 +199,18 @@ impl ProjectDestination {
     }
 
     pub fn path(&self) -> PathBuf {
-        self.directory.join(&self.request.name)
+        self.directory.join(&self.folder_name)
     }
 
-    fn verify_available(&self) -> io::Result<()> {
+    pub(super) fn verify_available(&self) -> io::Result<()> {
         Workspace::verify_anchor(&self.directory, identity(&self.parent.metadata()?))?;
-        if marker_exists(&self.parent, &self.request.name)? {
+        if marker_exists(&self.parent, &self.folder_name)? {
             return Err(self.already_exists());
         }
         Ok(())
     }
 
-    fn already_exists(&self) -> io::Error {
+    pub(super) fn already_exists(&self) -> io::Error {
         io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -206,7 +229,7 @@ impl ProjectDestination {
         let namespace = self.staging_namespace(fallback)?;
         namespace.verify()?;
         let temporary = tempfile::Builder::new()
-            .prefix(STAGE_PREFIX)
+            .prefix(self.stage_prefix)
             .disable_cleanup(true)
             .make_in(&namespace.path, |path| {
                 let name = path.file_name().unwrap().to_str().unwrap();
@@ -260,11 +283,11 @@ impl ProjectDestination {
 }
 
 pub struct ProjectStage {
-    destination: ProjectDestination,
-    namespace: StagingNamespace,
-    path: PathBuf,
-    container: File,
-    project: File,
+    pub(super) destination: ProjectDestination,
+    pub(super) namespace: StagingNamespace,
+    pub(super) path: PathBuf,
+    pub(super) container: File,
+    pub(super) project: File,
 }
 
 impl ProjectStage {
@@ -312,7 +335,11 @@ impl ProjectStage {
             "Git initialization",
         )
         .await?;
-        let request = &self.destination.request;
+        let request = self
+            .destination
+            .request
+            .as_ref()
+            .ok_or_else(|| invalid("Missing new project details."))?;
         let mut lake = base(&sysroot.join("bin/lake"));
         lake.env("LEAN_SYSROOT", sysroot)
             .env("ELAN_TOOLCHAIN", &request.version)
@@ -350,7 +377,7 @@ impl ProjectStage {
             .map_err(|error| invalid(&format!("{operation} failed: {error}")))
     }
 
-    fn verify_stage(&self) -> io::Result<()> {
+    pub(super) fn verify_stage(&self) -> io::Result<()> {
         self.namespace.verify()?;
         Workspace::verify_anchor(
             self.path.parent().unwrap(),
@@ -361,10 +388,15 @@ impl ProjectStage {
     }
 
     fn verify_starter(&self) -> io::Result<()> {
+        let request = self
+            .destination
+            .request
+            .as_ref()
+            .ok_or_else(|| invalid("Missing new project details."))?;
         open_at(&self.project, "lakefile.toml", libc::O_NONBLOCK)
             .and_then(|file| regular(&file))?;
         let (pin, _) = read_toolchain_at(&self.path, &self.project)?;
-        if pin.text != format!("{}\n", self.destination.request.version) {
+        if pin.text != format!("{}\n", request.version) {
             return Err(invalid(
                 "Lake did not generate the selected lean-toolchain pin.",
             ));
@@ -380,7 +412,7 @@ impl ProjectStage {
             &self.container,
             STAGED_PROJECT,
             &self.destination.parent,
-            &self.destination.request.name,
+            &self.destination.folder_name,
         )
         .map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {

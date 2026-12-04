@@ -26,6 +26,10 @@ import {
   verifyProjectCreation,
 } from './create-projects.mjs';
 import {
+  createDownloadFixture,
+  verifyProjectDownload,
+} from './download-projects.mjs';
+import {
   createIndexedNavigationFixture,
   verifyIndexedNavigation,
   verifyModuleNavigation,
@@ -64,6 +68,11 @@ const nestedProjectsOnly = process.argv.includes('--nested-projects');
 const createProjectsOnly =
   process.argv.includes('--create-projects') ||
   process.argv.includes('--create-project-picker-ax');
+const liveDownloadProject = process.argv.includes('--download-project-live');
+const downloadProjectsOnly =
+  liveDownloadProject ||
+  process.argv.includes('--download-projects') ||
+  process.argv.includes('--download-project-picker-ax');
 const standaloneFilesOnly =
   process.argv.includes('--standalone-files') ||
   process.argv.includes('--standalone-picker-ax');
@@ -77,7 +86,8 @@ const isolatedToolchainCase =
   publishedReleasesOnly ||
   nestedProjectsOnly ||
   standaloneFilesOnly ||
-  createProjectsOnly;
+  createProjectsOnly ||
+  downloadProjectsOnly;
 const liveAnnotations = process.argv.includes('--annotations-live');
 const annotationsOnly =
   liveAnnotations || process.argv.includes('--annotations');
@@ -149,6 +159,7 @@ const project =
     'Proof workspace é with a deliberately long path to test the minimum workbench width',
   );
 let lakeTestTrap;
+let downloadFixture;
 if (!mathlib) {
   await mkdir(project);
   for (const file of ['lean-toolchain', 'lakefile.toml', 'Proof.lean']) {
@@ -157,6 +168,16 @@ if (!mathlib) {
   if (nestedProjectsOnly) await createNestedProjectFixture(project);
   if (standaloneFilesOnly)
     lakeTestTrap = await createStandaloneFixture(project, sandbox);
+  if (downloadProjectsOnly) {
+    if (liveDownloadProject) {
+      await mkdir(join(sandbox, 'Download Parent'));
+    } else {
+      downloadFixture = await createDownloadFixture(
+        sandbox,
+        await readFile(join(project, 'Proof.lean'), 'utf8'),
+      );
+    }
+  }
   if (sourceJumpsOnly) {
     await writeFile(join(project, 'Proof.lean'), jumpSource);
     await writeFile(
@@ -620,6 +641,12 @@ const app = spawn(binary, {
             localElan,
             'toolchains/leanprover--lean4---v4.36.0',
           ),
+        }
+      : {}),
+    ...(downloadFixture
+      ? {
+          IRON_LEAN_ALLOW_FILE_CLONE_ROOT: downloadFixture.sources,
+          IRON_LEAN_TEST_GIT: downloadFixture.wrapper,
         }
       : {}),
   },
@@ -1321,6 +1348,23 @@ try {
       clickFile,
       elanHome,
       appPid: app.pid,
+    });
+  } else if (downloadProjectsOnly) {
+    await verifyProjectDownload({
+      js,
+      menu,
+      dispatch,
+      eventually,
+      project,
+      start,
+      state,
+      hasGoals,
+      source,
+      clickFile,
+      elanHome,
+      appPid: app.pid,
+      processes,
+      live: liveDownloadProject,
     });
   } else if (standaloneFilesOnly) {
     await verifyStandaloneFiles({

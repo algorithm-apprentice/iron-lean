@@ -16,11 +16,13 @@ use tauri::Url;
 mod file_changes;
 mod lean_file;
 mod project_creation;
+mod project_download;
 mod project_toolchain;
 pub use file_changes::{FileChange, FileOutcome};
 pub use lean_file::LeanFileSelection;
 use lean_file::Standalone;
 pub use project_creation::{NewProject, ProjectDestination, ProjectStage, ProjectTemplate};
+pub use project_download::{CloneError, CloneProject};
 pub use project_toolchain::{ProjectToolchainChange, ProjectToolchainSnapshot};
 
 type Identity = (u64, u64);
@@ -156,6 +158,7 @@ fn excluded(name: &str) -> bool {
     matches!(name.as_str(), ".git" | ".lake")
         || name.starts_with(".iron-lean-trash-")
         || name.starts_with(project_creation::STAGE_PREFIX)
+        || name.starts_with(project_download::DOWNLOAD_STAGE_PREFIX)
 }
 
 fn editable_file_name(name: &str) -> bool {

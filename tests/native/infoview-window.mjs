@@ -788,16 +788,18 @@ async function verifyWindowIsolation(js, eventually) {
       invoke('test_file_menu', {action: 'lean-stop'}),
       invoke('start_lean', {id: 1, session: 100, options: {serverArgs: [], envPathExtensions: []}, events: '__CHANNEL__:0'}),
       invoke('list_published_toolchains'),
+      invoke('download_lean_project', {job: 1, request: {url: 'https://github.com/leanprover-community/mathlib4', name: 'mathlib4'}, previous: 1, events: '__CHANNEL__:0'}),
+      invoke('cancel_download_project', {job: 1}),
       invoke('plugin:event|emit', {event: 'file-command', payload: 'lean-stop'}),
       invoke('plugin:event|emit_to', {target: {kind: 'Window', label: 'main'}, event: 'file-command', payload: 'lean-stop'}),
       invoke('plugin:event|unlisten', {event: 'unused-detached-test-event', eventId: 4294967295}),
       call('insertText', ['unrequested', 'above']),
     ].map(request => request.then(() => null, error => String(error))));`);
-  assert.equal(errors.length, 9);
-  for (const error of errors.slice(0, 5))
+  assert.equal(errors.length, 11);
+  for (const error of errors.slice(0, 7))
     assert.match(error, /only available in the main window/);
-  for (const error of errors.slice(5, 8)) assert.match(error, /not allowed/);
-  assert.match(errors[8], /Unsupported InfoView action/);
+  for (const error of errors.slice(7, 10)) assert.match(error, /not allowed/);
+  assert.match(errors[10], /Unsupported InfoView action/);
   await js(`window.blockedScripts = [];
     document.addEventListener('securitypolicyviolation', event => {
       if (event.violatedDirective.startsWith('script-src')) window.blockedScripts.push(event.blockedURI);

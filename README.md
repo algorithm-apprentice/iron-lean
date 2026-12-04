@@ -4,7 +4,7 @@ Iron Lean is a macOS workbench for writing Lean 4 proofs in Lake projects and st
 
 Choose **File → Open Project…** (`Command-O`) to open a Lake project. Nested projects appear as separate entries in Explorer. Use **File → Open Lean File…** to open a `.lean` file in its owning project, or by itself when it has no Lake project. Grant trust to start Lean. Editing, syntax highlighting, and **File → Save** (`Command-S`) remain available without a running Lean session. **Dark Modern** and **Light Modern** follow the macOS appearance.
 
-Use **File → New Lean Project…** to create a Lean or Mathlib starter with an installed stable Lean version and an initial Git commit. Dependencies, builds, and caches are separate from creation.
+Use **File → New Lean Project…** to create a Lean or Mathlib starter with an installed stable Lean version and an initial Git commit, or **File → Download Lean Project…** to clone an HTTPS Git repository (including the Mathlib and Mathematics in Lean presets) without running Lake or Lean until you grant trust. Dependencies, builds, and caches are separate from project acquisition.
 
 ## Build on macOS
 

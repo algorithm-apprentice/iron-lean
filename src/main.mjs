@@ -4,7 +4,7 @@ import {
   renderInfoview,
   TaggedText_stripTags,
 } from '@leanprover/infoview';
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { createTextBuffer } from 'monaco-editor/editor/common/model/textModel.js';
 import { FindController } from 'monaco-editor/editor/contrib/find/browser/findController.js';
@@ -96,6 +96,10 @@ import { workspaceSymbols } from './lean-symbols.mjs';
 import { bindLeanUnicodeInput } from './lean-unicode-input.mjs';
 import { bindNavigationResults } from './navigation-results.mjs';
 import { bindProblemsPanel } from './problems-panel.mjs';
+import {
+  DOWNLOAD_PRESETS,
+  suggestDownloadFolderName,
+} from './project-download.mjs';
 import { filePicks } from './project-paths.mjs';
 import { bindProjectSearch } from './project-search.mjs';
 import {
@@ -2823,6 +2827,160 @@ function newLeanProject() {
   });
 }
 
+let downloadJobId = 0;
+
+async function downloadProjectDetails() {
+  const dialog = element('download-lean-project');
+  const preset = element('download-project-preset');
+  const url = element('download-project-url');
+  const name = element('download-project-name');
+  const message = element('download-project-message');
+  const byId = new Map(DOWNLOAD_PRESETS.map((entry) => [entry.id, entry]));
+  preset.value = 'custom';
+  url.value = '';
+  name.value = '';
+  message.textContent =
+    'Clones an HTTPS Git repository without running Lake or Lean until you trust it.';
+  let manualName = false;
+  const onPreset = () => {
+    const selectedPreset = byId.get(preset.value);
+    if (!selectedPreset) {
+      message.textContent =
+        'Clones an HTTPS Git repository without running Lake or Lean until you trust it.';
+      return;
+    }
+    url.value = selectedPreset.url;
+    name.value = selectedPreset.folder;
+    manualName = false;
+    message.textContent = selectedPreset.description;
+  };
+  const onUrl = () => {
+    const match = DOWNLOAD_PRESETS.find(
+      (entry) => entry.url === url.value.trim(),
+    );
+    preset.value = match ? match.id : 'custom';
+    message.textContent = match
+      ? match.description
+      : 'Clones an HTTPS Git repository without running Lake or Lean until you trust it.';
+    if (!manualName) {
+      name.value = suggestDownloadFolderName(url.value);
+    }
+  };
+  const onName = () => {
+    manualName = true;
+  };
+  preset.addEventListener('change', onPreset);
+  url.addEventListener('input', onUrl);
+  name.addEventListener('input', onName);
+  try {
+    const decision = await dialogDecision(dialog);
+    if (decision === 'download') {
+      return { url: url.value, name: name.value };
+    }
+  } finally {
+    preset.removeEventListener('change', onPreset);
+    url.removeEventListener('input', onUrl);
+    name.removeEventListener('input', onName);
+  }
+}
+
+function downloadLeanProject() {
+  if (installing || toolsBusy()) return;
+  return projectTransition(async (owner) => {
+    const request = await downloadProjectDetails();
+    if (!request || !(await resolveUnsaved(documents.all()))) return;
+    editor.updateOptions({ readOnly: true });
+    const previousStatus = element('status').textContent;
+    const downloading = 'Downloading Lean project…';
+    setStatus(downloading);
+    const job = ++downloadJobId;
+    if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
+      window.ironLeanTest.lastDownloadJob = job;
+    }
+    const progressDialog = element('download-progress');
+    const progressTarget = element('download-progress-target');
+    const progressStatus = element('download-progress-status');
+    const cancelButton = element('cancel-download');
+    let cancelling = false;
+    let publishing = false;
+    let settled = false;
+    let lastOutputPhase = '';
+    const requestCancel = () => {
+      if (cancelling || publishing || settled) return;
+      cancelling = true;
+      cancelButton.disabled = true;
+      progressStatus.textContent = 'Cancelling download…';
+      void invoke('cancel_download_project', { job }).catch(() => {});
+    };
+    const onCancel = (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      requestCancel();
+    };
+    const onKeyDown = (event) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      requestCancel();
+    };
+    progressDialog.addEventListener('cancel', onCancel);
+    progressDialog.addEventListener('keydown', onKeyDown);
+    cancelButton.addEventListener('click', requestCancel);
+    const events = new Channel((event) => {
+      if (settled) return;
+      if (event.kind === 'started') {
+        progressTarget.textContent = event.destination;
+        progressStatus.textContent = 'Cloning repository…';
+        cancelButton.disabled = false;
+        if (!progressDialog.open) progressDialog.showModal();
+        cancelButton.focus();
+      } else if (event.kind === 'progress') {
+        if (!cancelling && !publishing) {
+          progressStatus.textContent = event.line;
+        }
+        const phase = event.line.split(':', 1)[0];
+        if (phase !== lastOutputPhase) {
+          lastOutputPhase = phase;
+          writeOutput(`Download: ${event.line}`);
+        }
+      } else if (event.kind === 'publishing') {
+        publishing = true;
+        cancelButton.disabled = true;
+        progressStatus.textContent = 'Opening downloaded project…';
+      }
+    });
+    let outcome;
+    try {
+      outcome = await invoke('download_lean_project', {
+        job,
+        request,
+        previous: project?.id,
+        events,
+        parent:
+          import.meta.env.VITE_IRON_LEAN_E2E === '1'
+            ? window.ironLeanTest.downloadProjectParent
+            : undefined,
+      });
+    } finally {
+      settled = true;
+      progressDialog.removeEventListener('cancel', onCancel);
+      progressDialog.removeEventListener('keydown', onKeyDown);
+      cancelButton.removeEventListener('click', requestCancel);
+      if (progressDialog.open) progressDialog.close();
+      if (element('status').textContent === downloading)
+        setStatus(previousStatus);
+    }
+    if (outcome?.kind !== 'ready') return;
+    try {
+      await replaceWorkspace(outcome.project, owner);
+    } catch (error) {
+      throw new Error(
+        `Could not open the downloaded project: ${error} Attempted workspace path (unverified): ${outcome.project.path}`,
+      );
+    }
+  });
+}
+
 function openLeanFile(path) {
   return openProject(path, { kind: 'leanFile' });
 }
@@ -4419,6 +4577,10 @@ const commands = {
   ),
   'file-new-lean-project': workbenchCommand(
     newLeanProject,
+    () => !installing && !toolsBusy(),
+  ),
+  'file-download-lean-project': workbenchCommand(
+    downloadLeanProject,
     () => !installing && !toolsBusy(),
   ),
   'file-open-lean-file': workbenchCommand(

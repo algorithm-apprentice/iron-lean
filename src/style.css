@@ -425,7 +425,9 @@ summary {
   #explorer-actions,
   #file-operation,
   #file-comparison,
-  #new-lean-project
+  #new-lean-project,
+  #download-lean-project,
+  #download-progress
 ) {
   box-sizing: border-box;
   width: min(38rem, calc(100vw - 32px));
@@ -439,7 +441,9 @@ summary {
     #explorer-actions,
     #file-operation,
     #file-comparison,
-    #new-lean-project
+    #new-lean-project,
+    #download-lean-project,
+    #download-progress
   )
   form {
   display: grid;
@@ -450,7 +454,9 @@ summary {
     #explorer-actions,
     #file-operation,
     #file-comparison,
-    #new-lean-project
+    #new-lean-project,
+    #download-lean-project,
+    #download-progress
   )
   :is(h2, p) {
   margin: 0;
@@ -459,9 +465,12 @@ summary {
   box-sizing: border-box;
   width: 100%;
 }
-#new-lean-project label {
+:is(#new-lean-project, #download-lean-project) label {
   display: grid;
   gap: 4px;
+}
+:is(#download-progress-target, #download-progress-status) {
+  overflow-wrap: anywhere;
 }
 .explorer-action-list {
   display: grid;

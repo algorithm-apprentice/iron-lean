@@ -75,6 +75,35 @@
         </div>
       </form>
     </dialog>
+    <dialog id="download-lean-project" aria-labelledby="download-lean-project-title">
+      <form method="dialog">
+        <h2 id="download-lean-project-title">Download Lean Project</h2>
+        <label>Project
+          <select id="download-project-preset">
+            <option value="custom">Custom HTTPS Git repository</option>
+            <option value="mathlib">Mathlib</option>
+            <option value="mathematics-in-lean">Mathematics in Lean</option>
+          </select>
+        </label>
+        <label>Repository URL <input id="download-project-url" type="text" spellcheck="false" maxlength="2048" placeholder="https://github.com/org/repo" required autofocus></label>
+        <label>Folder name <input id="download-project-name" type="text" spellcheck="false" maxlength="64" required></label>
+        <p id="download-project-message" role="status"></p>
+        <div class="settings-actions">
+          <button value="download">Download and Open…</button>
+          <button value="cancel" formnovalidate>Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="download-progress" aria-labelledby="download-progress-title">
+      <form method="dialog">
+        <h2 id="download-progress-title">Downloading Lean Project</h2>
+        <p id="download-progress-target"></p>
+        <p id="download-progress-status" role="status">Preparing download…</p>
+        <div class="settings-actions">
+          <button type="button" id="cancel-download">Cancel</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="unicode-settings" aria-labelledby="unicode-settings-heading">
       <form method="dialog">
         <h2 id="unicode-settings-heading">Lean Settings</h2>
