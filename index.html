@@ -104,6 +104,36 @@
         </div>
       </form>
     </dialog>
+    <dialog id="lake-confirm" aria-labelledby="lake-confirm-title">
+      <form method="dialog">
+        <h2 id="lake-confirm-title"></h2>
+        <p id="lake-confirm-message"></p>
+        <div class="settings-actions">
+          <button id="lake-confirm-accept" value="confirm">Proceed</button>
+          <button id="lake-confirm-cancel" value="cancel" autofocus>Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="cache-files-picker" aria-labelledby="cache-files-title">
+      <form method="dialog">
+        <h2 id="cache-files-title">Fetch Mathlib Cache for Open Files</h2>
+        <div id="cache-files-list" aria-label="Open Lean files"></div>
+        <div class="settings-actions">
+          <button id="cache-files-fetch" value="fetch">Fetch Cache</button>
+          <button value="cancel" formnovalidate>Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="lake-job-progress" aria-labelledby="lake-job-progress-title">
+      <form method="dialog">
+        <h2 id="lake-job-progress-title">Running Lake</h2>
+        <p id="lake-job-progress-step"></p>
+        <p id="lake-job-progress-status" role="status">Preparing…</p>
+        <div class="settings-actions">
+          <button type="button" id="cancel-lake-job">Cancel</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="unicode-settings" aria-labelledby="unicode-settings-heading">
       <form method="dialog">
         <h2 id="unicode-settings-heading">Lean Settings</h2>

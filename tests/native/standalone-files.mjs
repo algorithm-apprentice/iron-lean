@@ -307,6 +307,16 @@ export async function verifyStandaloneFiles({
   const fileControls = await menu();
   assert.equal(fileControls['project-select-toolchain'], false);
   assert.equal(fileControls['edit-find-files'], false);
+  for (const lakeCmd of [
+    'project-build',
+    'project-clean',
+    'project-fetch-cache',
+    'project-fetch-file-cache',
+    'project-fetch-all-open-file-caches',
+    'project-fetch-open-file-caches',
+  ]) {
+    assert.equal(fileControls[lakeCmd], false);
+  }
   assert.equal(
     await js(
       'return document.querySelector("#explorer-actions-button").disabled;',

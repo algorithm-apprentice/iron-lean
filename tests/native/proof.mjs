@@ -35,6 +35,10 @@ import {
   verifyModuleNavigation,
 } from './indexed-navigation.mjs';
 import { verifyDetachedInfoview } from './infoview-window.mjs';
+import {
+  createLakeWorkflowFixture,
+  verifyLakeWorkflows,
+} from './lake-workflows.mjs';
 import { jumpSource, verifySourceJumps } from './navigation.mjs';
 import {
   createNestedProjectFixture,
@@ -73,6 +77,7 @@ const downloadProjectsOnly =
   liveDownloadProject ||
   process.argv.includes('--download-projects') ||
   process.argv.includes('--download-project-picker-ax');
+const lakeWorkflowsOnly = process.argv.includes('--lake-workflows');
 const standaloneFilesOnly =
   process.argv.includes('--standalone-files') ||
   process.argv.includes('--standalone-picker-ax');
@@ -87,7 +92,8 @@ const isolatedToolchainCase =
   nestedProjectsOnly ||
   standaloneFilesOnly ||
   createProjectsOnly ||
-  downloadProjectsOnly;
+  downloadProjectsOnly ||
+  lakeWorkflowsOnly;
 const liveAnnotations = process.argv.includes('--annotations-live');
 const annotationsOnly =
   liveAnnotations || process.argv.includes('--annotations');
@@ -558,8 +564,17 @@ if (isolatedToolchainCase) {
   }
   const sysroot = join(localElan, 'toolchains', installed);
   const testToolchain = join(elanHome, 'toolchains', installed);
+  let lakeWorkflowFixture;
   if (createProjectsOnly)
     await createScaffoldFixture(sandbox, sysroot, testToolchain);
+  else if (lakeWorkflowsOnly)
+    lakeWorkflowFixture = await createLakeWorkflowFixture(
+      project,
+      sandbox,
+      sysroot,
+      testToolchain,
+      elanHome,
+    );
   else await symlink(sysroot, testToolchain);
   if (publishedReleasesOnly && !livePublishedReleases) {
     await symlink(
@@ -567,9 +582,10 @@ if (isolatedToolchainCase) {
       join(elanHome, 'toolchains', 'leanprover--lean4---v4.35.0-rc1'),
     );
   }
-  await writeFile(
-    join(elanHome, 'bin/elan'),
-    `#!/bin/sh
+  if (!lakeWorkflowsOnly) {
+    await writeFile(
+      join(elanHome, 'bin/elan'),
+      `#!/bin/sh
 printf '%s|%s\n' "$PWD" "$*" >> "$ELAN_HOME/commands"
 if [ "$*" = 'toolchain list' ] && [ -f "$ELAN_HOME/fail-listing" ]; then exit 1; fi
 if [ "$*" = 'dump-state --no-net' ] && [ -f "$ELAN_HOME/hold-preflight" ]; then
@@ -595,8 +611,12 @@ if [ "$1" = 'toolchain' ] && [ "$2" = 'install' ]; then
 fi
 exec "$IRON_LEAN_REAL_ELAN" "$@"
 `,
-    { mode: 0o700 },
-  );
+      { mode: 0o700 },
+    );
+  }
+  if (lakeWorkflowFixture) {
+    downloadFixture = { sources: lakeWorkflowFixture.sources };
+  }
 }
 const listener = createServer();
 await new Promise((resolve) => listener.listen(0, '127.0.0.1', resolve));
@@ -646,7 +666,9 @@ const app = spawn(binary, {
     ...(downloadFixture
       ? {
           IRON_LEAN_ALLOW_FILE_CLONE_ROOT: downloadFixture.sources,
-          IRON_LEAN_TEST_GIT: downloadFixture.wrapper,
+          ...(downloadFixture.wrapper
+            ? { IRON_LEAN_TEST_GIT: downloadFixture.wrapper }
+            : {}),
         }
       : {}),
   },
@@ -1365,6 +1387,21 @@ try {
       appPid: app.pid,
       processes,
       live: liveDownloadProject,
+    });
+  } else if (lakeWorkflowsOnly) {
+    await verifyLakeWorkflows({
+      js,
+      menu,
+      dispatch,
+      eventually,
+      project,
+      start,
+      state,
+      hasGoals,
+      source,
+      clickFile,
+      elanHome,
+      processes,
     });
   } else if (standaloneFilesOnly) {
     await verifyStandaloneFiles({
@@ -4768,7 +4805,18 @@ try {
         await js('return window.ironLeanTest.serverSession() ?? null;'),
         null,
       );
-      assert.equal((await menu())['lean-start'], false);
+      const stoppedMenu = await menu();
+      assert.equal(stoppedMenu['lean-start'], false);
+      for (const lakeCmd of [
+        'project-build',
+        'project-clean',
+        'project-fetch-cache',
+        'project-fetch-file-cache',
+        'project-fetch-all-open-file-caches',
+        'project-fetch-open-file-caches',
+      ]) {
+        assert.equal(stoppedMenu[lakeCmd], false);
+      }
       await js('void window.ironLeanTest.quit();');
       await eventually(
         'Closing remains available after the stop error',

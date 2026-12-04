@@ -451,6 +451,10 @@ impl Workspace {
         &self.root
     }
 
+    pub fn anchor_clone(&self) -> io::Result<File> {
+        self.anchor.try_clone()
+    }
+
     pub fn is_lake_project(&self) -> bool {
         self.standalone.is_none()
     }

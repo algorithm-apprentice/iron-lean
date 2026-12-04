@@ -82,6 +82,7 @@ import {
   leanModelDefaults,
 } from './lean-language-configuration.mjs';
 import 'monaco-editor/editor/contrib/comment/browser/comment.js';
+import { nextPendingSetup, openCacheFilePicks } from './lake-workflows.mjs';
 import {
   callHierarchy,
   hasModuleHierarchy,
@@ -2816,6 +2817,9 @@ function newLeanProject() {
       if (!opening) return;
       try {
         await replaceWorkspace(opening.project, owner);
+        if (request.template === 'mathlib' && project === opening.project) {
+          project.pendingAcquireSetup = 'created-mathlib';
+        }
       } catch (error) {
         throw new Error(
           `Could not open the new project: ${error} Attempted workspace path (unverified): ${opening.project.path}`,
@@ -2973,12 +2977,637 @@ function downloadLeanProject() {
     if (outcome?.kind !== 'ready') return;
     try {
       await replaceWorkspace(outcome.project, owner);
+      if (project === outcome.project) {
+        project.pendingAcquireSetup = 'downloaded';
+      }
     } catch (error) {
       throw new Error(
         `Could not open the downloaded project: ${error} Attempted workspace path (unverified): ${outcome.project.path}`,
       );
     }
   });
+}
+
+let lakeJobId = 0;
+
+function confirmLakeAction(
+  title,
+  message,
+  acceptLabel,
+  cancelLabel = 'Cancel',
+) {
+  element('lake-confirm-title').textContent = title;
+  element('lake-confirm-message').textContent = message;
+  element('lake-confirm-accept').textContent = acceptLabel;
+  element('lake-confirm-cancel').textContent = cancelLabel;
+  return dialogDecision(element('lake-confirm'));
+}
+
+async function pickOpenCacheFiles(tabs, activeTab) {
+  const picks = openCacheFilePicks(tabs, activeTab);
+  if (!picks.length) return [];
+  const dialog = element('cache-files-picker');
+  const list = element('cache-files-list');
+  const fetchButton = element('cache-files-fetch');
+  const boxes = picks.map((tab) => {
+    const label = document.createElement('label');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = true;
+    box.value = tab.uri;
+    box.dataset.relative = tab.relative;
+    label.append(box, document.createTextNode(tab.relative));
+    return box;
+  });
+  const syncButton = () => {
+    fetchButton.disabled = !boxes.some((box) => box.checked);
+  };
+  list.replaceChildren(...boxes.map((box) => box.parentElement));
+  for (const box of boxes) box.addEventListener('change', syncButton);
+  syncButton();
+  try {
+    const decision = await dialogDecision(dialog);
+    if (decision !== 'fetch') return undefined;
+    return boxes.filter((box) => box.checked).map((box) => box.value);
+  } finally {
+    for (const box of boxes) box.removeEventListener('change', syncButton);
+    list.replaceChildren();
+  }
+}
+
+async function withLakeProgressDialog(title, runner) {
+  const dialog = element('lake-job-progress');
+  const heading = element('lake-job-progress-title');
+  const stepLabel = element('lake-job-progress-step');
+  const statusLabel = element('lake-job-progress-status');
+  const cancelButton = element('cancel-lake-job');
+  heading.textContent = title;
+  stepLabel.textContent = '';
+  statusLabel.textContent = 'Preparing…';
+  cancelButton.disabled = false;
+
+  let cancelling = false;
+  let activeJob;
+  const requestCancel = () => {
+    if (cancelling) return;
+    cancelling = true;
+    cancelButton.disabled = true;
+    statusLabel.textContent = 'Cancelling…';
+    if (activeJob !== undefined) {
+      void invoke('cancel_lake_job', { job: activeJob }).catch(() => {});
+    }
+  };
+  const onCancel = (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    requestCancel();
+  };
+  const onKeyDown = (event) => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    requestCancel();
+  };
+  dialog.addEventListener('cancel', onCancel);
+  dialog.addEventListener('keydown', onKeyDown);
+  cancelButton.addEventListener('click', requestCancel);
+  if (!dialog.open) dialog.showModal();
+  cancelButton.focus();
+
+  const runStep = async (workspaceId, label, operation, envPathExtensions) => {
+    if (cancelling) return { kind: 'cancelled' };
+    const job = ++lakeJobId;
+    activeJob = job;
+    stepLabel.textContent = label;
+    if (!cancelling) statusLabel.textContent = `${label}…`;
+    let settled = false;
+    const events = new Channel((event) => {
+      if (settled) return;
+      if (event.kind === 'progress') {
+        if (!cancelling) statusLabel.textContent = event.line;
+      } else if (event.kind === 'output') {
+        writeOutput(event.line);
+      }
+    });
+    try {
+      const outcome = await invoke('run_lake_job', {
+        id: workspaceId,
+        job,
+        operation,
+        envPathExtensions,
+        events,
+      });
+      return cancelling ? { kind: 'cancelled' } : outcome;
+    } catch (error) {
+      if (cancelling) return { kind: 'cancelled' };
+      throw error;
+    } finally {
+      settled = true;
+      if (activeJob === job) activeJob = undefined;
+    }
+  };
+
+  try {
+    return await runner({ runStep, isCancelled: () => cancelling });
+  } finally {
+    dialog.removeEventListener('cancel', onCancel);
+    dialog.removeEventListener('keydown', onKeyDown);
+    cancelButton.removeEventListener('click', requestCancel);
+    if (dialog.open) dialog.close();
+  }
+}
+
+function populateTrustDialog(owner) {
+  const file = owner.standaloneFile;
+  const path = file ?? owner.path;
+  setStatus(
+    file
+      ? 'File trust required to check proofs.'
+      : 'Project trust required to check proofs.',
+  );
+  element('trust-question').textContent = file
+    ? 'Trust this Lean file?'
+    : 'Trust the authors of this project?';
+  element('trust-project-name').textContent = path.split('/').at(-1);
+  element('trust-project-path').textContent = path;
+  element('trust-explanation').textContent = file
+    ? 'Lean can execute code in this file. Trust the file to start Lean, or continue editing and saving without running Lean.'
+    : 'Lake can run project and dependency code. Trust this project to start Lean, or continue editing and saving without running Lean.';
+  element('trust-project').textContent = file
+    ? 'Trust File and Start Lean'
+    : 'Trust Project and Start Lean';
+}
+
+async function runPendingAcquireSetup(owner) {
+  if (!owner || owner !== project || !owner.pendingAcquireSetup || stopFailure)
+    return;
+  const envPathExtensions = [...serverPreferences.envPathExtensions];
+  let shouldStart = false;
+  let deferredError;
+  await projectTransition(async () => {
+    if (project !== owner || owner.trust !== 'trusted') return;
+    const preflight = await invoke('preflight_lake_project', {
+      id: owner.id,
+      envPathExtensions,
+    }).catch((error) => {
+      owner.leanFailure = String(error);
+      setStatus(owner.leanFailure);
+      deferredError = error;
+      return undefined;
+    });
+    if (!preflight) return;
+    if (preflight.kind === 'missing') {
+      missingToolchain = preflight.name;
+      setStatus(
+        `Toolchain required: ${preflight.name} (project declares ${preflight.declared})`,
+      );
+      return;
+    }
+    missingToolchain = undefined;
+    owner.leanFailure = undefined;
+    editor.updateOptions({ readOnly: true });
+    const mode = owner.pendingAcquireSetup;
+    try {
+      const result = await withLakeProgressDialog(
+        mode === 'created-mathlib'
+          ? 'Setting Up Mathlib Project'
+          : 'Setting Up Downloaded Project',
+        async ({ runStep, isCancelled }) => {
+          if (mode === 'created-mathlib') {
+            const updated = await runStep(
+              owner.id,
+              'Updating Mathlib dependencies',
+              { kind: 'updateAll' },
+              envPathExtensions,
+            );
+            if (updated.kind === 'cancelled' || isCancelled())
+              return 'cancelled';
+            const probe = await runStep(
+              owner.id,
+              'Checking Mathlib cache availability',
+              { kind: 'probeCache' },
+              envPathExtensions,
+            );
+            if (probe.kind === 'cancelled' || isCancelled()) return 'cancelled';
+            if (probe.kind !== 'cacheAvailable') {
+              throw new Error(
+                'Cannot fetch Mathlib build artifact cache: `lake exe cache` is not available.',
+              );
+            }
+            const fetched = await runStep(
+              owner.id,
+              'Fetching Mathlib build cache',
+              { kind: 'fetchProjectCache' },
+              envPathExtensions,
+            );
+            if (fetched.kind === 'cancelled' || isCancelled())
+              return 'cancelled';
+            const built = await runStep(
+              owner.id,
+              'Building Mathlib project',
+              { kind: 'build' },
+              envPathExtensions,
+            );
+            if (built.kind === 'cancelled' || isCancelled()) return 'cancelled';
+            return 'completed';
+          }
+          const resolved = await runStep(
+            owner.id,
+            'Resolving project dependencies',
+            { kind: 'resolveDeps' },
+            envPathExtensions,
+          );
+          if (resolved.kind === 'cancelled' || isCancelled())
+            return 'cancelled';
+          const probe = await runStep(
+            owner.id,
+            'Checking Mathlib cache availability',
+            { kind: 'probeCache' },
+            envPathExtensions,
+          );
+          if (probe.kind === 'cancelled' || isCancelled()) return 'cancelled';
+          if (probe.kind === 'cacheAvailable') {
+            const fetched = await runStep(
+              owner.id,
+              'Fetching Mathlib build cache',
+              { kind: 'fetchProjectCache' },
+              envPathExtensions,
+            );
+            if (fetched.kind === 'cancelled' || isCancelled())
+              return 'cancelled';
+          }
+          return 'completed';
+        },
+      );
+      if (result === 'completed') {
+        owner.pendingAcquireSetup = nextPendingSetup(
+          owner.pendingAcquireSetup,
+          'post-trust-setup',
+          'completed',
+        );
+        shouldStart = true;
+      } else {
+        setStatus('Project setup cancelled.');
+      }
+    } catch (error) {
+      setStatus('Project setup failed.');
+      deferredError = error;
+    }
+  });
+  if (deferredError) displayOperationError(deferredError);
+  if (
+    shouldStart &&
+    project === owner &&
+    owner.trust === 'trusted' &&
+    !stopFailure
+  ) {
+    return withTools(startLean);
+  }
+}
+
+async function runLakeWorkflow(kind) {
+  if (!hasLakeProject() || installing || toolsBusy() || stopFailure) return;
+  const workspace = project;
+  const envPathExtensions = [...serverPreferences.envPathExtensions];
+  let restartAfter = false;
+  let deferredError;
+
+  await projectTransition(async () => {
+    if (project !== workspace) return;
+    let targetUris;
+    if (kind === 'clean') {
+      const confirmed = await confirmLakeAction(
+        'Clean Project',
+        'Delete all build artifacts?',
+        'Clean',
+        'Cancel',
+      );
+      if (confirmed !== 'confirm') return;
+    } else if (kind === 'fetch-current-file-cache') {
+      if (!isEditableLeanSource(selected)) {
+        deferredError = new Error(
+          'Open an editable project Lean file before fetching its cache.',
+        );
+        return;
+      }
+      targetUris = [selected.uri];
+    } else if (kind === 'fetch-all-open-file-caches') {
+      targetUris = openCacheFilePicks(documents.all(), selected).map(
+        (tab) => tab.uri,
+      );
+      if (!targetUris.length) {
+        deferredError = new Error('No open Lean files in the current project.');
+        return;
+      }
+    } else if (kind === 'fetch-open-file-caches') {
+      targetUris = await pickOpenCacheFiles(documents.all(), selected);
+      if (!targetUris?.length) return;
+    }
+
+    if (workspace.trust !== 'trusted') {
+      const priorTrust = workspace.trust;
+      workspace.trust = 'offered';
+      populateTrustDialog(workspace);
+      const decision = await dialogDecision(element('trust-dialog'));
+      if (project !== workspace) return;
+      if (decision !== 'trust') {
+        workspace.trust = priorTrust ?? 'deferred';
+        setStatus('Lean is not running.');
+        return;
+      }
+      workspace.trust = 'trusted';
+    }
+
+    let preflight;
+    try {
+      preflight = await invoke('preflight_lake_project', {
+        id: workspace.id,
+        uris: targetUris,
+        envPathExtensions,
+      });
+    } catch (error) {
+      if (!active || active.broken) setStatus('Toolchain preflight failed.');
+      deferredError = error;
+      return;
+    }
+
+    if (preflight.kind === 'missing') {
+      if (!active || active.broken) {
+        missingToolchain = preflight.name;
+        setStatus(
+          `Toolchain required: ${preflight.name} (project declares ${preflight.declared})`,
+        );
+      }
+      element('install-question').textContent =
+        `Install ${preflight.name} with elan?`;
+      const decision = await dialogDecision(element('install-consent'));
+      if (decision !== 'install' || project !== workspace) return;
+      try {
+        installing = true;
+        updateControls();
+        setStatus(`Installing ${preflight.name}…`);
+        await invoke('install_toolchain', {
+          id: workspace.id,
+          expected: preflight.name,
+          envPathExtensions,
+        });
+      } catch (error) {
+        if (!active || active.broken)
+          setStatus('Toolchain installation failed.');
+        deferredError = error;
+        return;
+      } finally {
+        installing = false;
+        updateControls();
+      }
+      missingToolchain = undefined;
+      try {
+        const recheck = await invoke('preflight_lake_project', {
+          id: workspace.id,
+          uris: targetUris,
+          envPathExtensions,
+        });
+        if (recheck.kind !== 'installed') {
+          if (!active || active.broken) {
+            missingToolchain = recheck.name;
+            setStatus(
+              `Toolchain required: ${recheck.name} (project declares ${recheck.declared})`,
+            );
+          }
+          deferredError = new Error(
+            `Toolchain required: ${recheck.name} (project declares ${recheck.declared})`,
+          );
+          return;
+        }
+      } catch (error) {
+        if (!active || active.broken) setStatus('Toolchain preflight failed.');
+        deferredError = error;
+        return;
+      }
+    }
+
+    const wasRunning = Boolean(active && !active.broken);
+    let stoppedLean = false;
+    if (active || stopping) {
+      await stop();
+      stoppedLean = true;
+    }
+    editor.updateOptions({ readOnly: true });
+
+    const titles = {
+      build: 'Building Lean Project',
+      clean: 'Cleaning Lean Project',
+      'fetch-project-cache': 'Fetching Mathlib Cache',
+      'fetch-current-file-cache': 'Fetching Mathlib Cache for Current File',
+      'fetch-all-open-file-caches': 'Fetching Mathlib Cache for All Open Files',
+      'fetch-open-file-caches': 'Fetching Mathlib Cache for Open Files',
+    };
+
+    try {
+      if (kind === 'build') {
+        const result = await withLakeProgressDialog(
+          titles[kind],
+          async ({ runStep, isCancelled }) => {
+            const createdMathlib =
+              workspace.pendingAcquireSetup === 'created-mathlib';
+            const prep = await runStep(
+              workspace.id,
+              createdMathlib
+                ? 'Updating Mathlib dependencies'
+                : 'Resolving project dependencies',
+              { kind: createdMathlib ? 'updateAll' : 'resolveDeps' },
+              envPathExtensions,
+            );
+            if (prep.kind === 'cancelled' || isCancelled()) return 'cancelled';
+            const probe = await runStep(
+              workspace.id,
+              'Checking Mathlib cache availability',
+              { kind: 'probeCache' },
+              envPathExtensions,
+            );
+            if (probe.kind === 'cancelled' || isCancelled()) return 'cancelled';
+            if (probe.kind === 'cacheAvailable') {
+              const fetched = await runStep(
+                workspace.id,
+                'Fetching Mathlib build cache',
+                { kind: 'fetchProjectCache' },
+                envPathExtensions,
+              );
+              if (fetched.kind === 'cancelled' || isCancelled())
+                return 'cancelled';
+            } else if (createdMathlib) {
+              throw new Error(
+                'Cannot fetch Mathlib build artifact cache: `lake exe cache` is not available.',
+              );
+            }
+            const built = await runStep(
+              workspace.id,
+              'Building Lean project',
+              { kind: 'build' },
+              envPathExtensions,
+            );
+            if (built.kind === 'cancelled' || isCancelled()) return 'cancelled';
+            return 'completed';
+          },
+        );
+        if (result === 'completed') {
+          workspace.pendingAcquireSetup = nextPendingSetup(
+            workspace.pendingAcquireSetup,
+            'build',
+            'completed',
+          );
+          setStatus('Project built successfully.');
+        } else {
+          setStatus('Build cancelled.');
+        }
+      } else if (kind === 'clean') {
+        const cleaned = await withLakeProgressDialog(
+          titles[kind],
+          async ({ runStep, isCancelled }) => {
+            const outcome = await runStep(
+              workspace.id,
+              'Cleaning build artifacts',
+              { kind: 'clean' },
+              envPathExtensions,
+            );
+            return outcome.kind === 'cancelled' || isCancelled()
+              ? 'cancelled'
+              : 'completed';
+          },
+        );
+        if (cleaned !== 'completed') {
+          setStatus('Clean cancelled.');
+        } else {
+          const rebuild = await confirmLakeAction(
+            'Clean Project',
+            'Project cleaned successfully. Fetch the Mathlib cache (if available) and rebuild?',
+            'Fetch Cache & Rebuild',
+            'Not Now',
+          );
+          if (rebuild === 'confirm') {
+            const rebuilt = await withLakeProgressDialog(
+              'Rebuilding Lean Project',
+              async ({ runStep, isCancelled }) => {
+                const probe = await runStep(
+                  workspace.id,
+                  'Checking Mathlib cache availability',
+                  { kind: 'probeCache' },
+                  envPathExtensions,
+                );
+                if (probe.kind === 'cancelled' || isCancelled())
+                  return 'cancelled';
+                if (probe.kind === 'cacheAvailable') {
+                  const fetched = await runStep(
+                    workspace.id,
+                    'Fetching Mathlib build cache',
+                    { kind: 'fetchProjectCache' },
+                    envPathExtensions,
+                  );
+                  if (fetched.kind === 'cancelled' || isCancelled())
+                    return 'cancelled';
+                }
+                const built = await runStep(
+                  workspace.id,
+                  'Building Lean project',
+                  { kind: 'build' },
+                  envPathExtensions,
+                );
+                return built.kind === 'cancelled' || isCancelled()
+                  ? 'cancelled'
+                  : 'completed';
+              },
+            );
+            setStatus(
+              rebuilt === 'completed'
+                ? 'Project rebuilt successfully.'
+                : 'Rebuild cancelled.',
+            );
+          } else {
+            setStatus('Project cleaned successfully.');
+          }
+        }
+      } else {
+        const workflowName =
+          kind === 'fetch-project-cache'
+            ? 'fetch-project-cache'
+            : 'fetch-file-caches';
+        const result = await withLakeProgressDialog(
+          titles[kind],
+          async ({ runStep, isCancelled }) => {
+            if (workspace.pendingAcquireSetup === 'created-mathlib') {
+              const updated = await runStep(
+                workspace.id,
+                'Updating Mathlib dependencies',
+                { kind: 'updateAll' },
+                envPathExtensions,
+              );
+              if (updated.kind === 'cancelled' || isCancelled())
+                return 'cancelled';
+            } else if (workspace.pendingAcquireSetup === 'downloaded') {
+              const resolved = await runStep(
+                workspace.id,
+                'Resolving project dependencies',
+                { kind: 'resolveDeps' },
+                envPathExtensions,
+              );
+              if (resolved.kind === 'cancelled' || isCancelled())
+                return 'cancelled';
+            }
+            const probe = await runStep(
+              workspace.id,
+              'Checking Mathlib cache availability',
+              { kind: 'probeCache' },
+              envPathExtensions,
+            );
+            if (probe.kind === 'cancelled' || isCancelled()) return 'cancelled';
+            if (probe.kind !== 'cacheAvailable') {
+              throw new Error(
+                'This command cannot be used in non-Mathlib projects.',
+              );
+            }
+            const operation =
+              kind === 'fetch-project-cache'
+                ? { kind: 'fetchProjectCache' }
+                : { kind: 'fetchFileCaches', uris: targetUris };
+            const fetched = await runStep(
+              workspace.id,
+              'Fetching Mathlib build cache',
+              operation,
+              envPathExtensions,
+            );
+            return fetched.kind === 'cancelled' || isCancelled()
+              ? 'cancelled'
+              : 'completed';
+          },
+        );
+        if (result === 'completed') {
+          workspace.pendingAcquireSetup = nextPendingSetup(
+            workspace.pendingAcquireSetup,
+            workflowName,
+            'completed',
+          );
+          setStatus('Mathlib build cache fetched successfully.');
+        } else {
+          setStatus('Cache fetch cancelled.');
+        }
+      }
+    } catch (error) {
+      if (!wasRunning) setStatus('Lake command failed.');
+      deferredError = error;
+    } finally {
+      if (stoppedLean && wasRunning) restartAfter = true;
+    }
+  });
+
+  if (deferredError) displayOperationError(deferredError);
+  if (
+    restartAfter &&
+    project === workspace &&
+    workspace.trust === 'trusted' &&
+    !stopFailure
+  ) {
+    await withTools(startLean);
+  }
 }
 
 function openLeanFile(path) {
@@ -4383,26 +5012,13 @@ function maybeOfferTrust() {
 async function requestLean() {
   const owner = project;
   if (!owner || transition || toolsBusy() || !canRequestLean()) return;
-  if (owner.trust === 'trusted') return withTools(startLean);
+  if (owner.trust === 'trusted') {
+    return owner.pendingAcquireSetup
+      ? runPendingAcquireSetup(owner)
+      : withTools(startLean);
+  }
   owner.trust = 'offered';
-  const file = owner.standaloneFile;
-  const path = file ?? owner.path;
-  setStatus(
-    file
-      ? 'File trust required to check proofs.'
-      : 'Project trust required to check proofs.',
-  );
-  element('trust-question').textContent = file
-    ? 'Trust this Lean file?'
-    : 'Trust the authors of this project?';
-  element('trust-project-name').textContent = path.split('/').at(-1);
-  element('trust-project-path').textContent = path;
-  element('trust-explanation').textContent = file
-    ? 'Lean can execute code in this file. Trust the file to start Lean, or continue editing and saving without running Lean.'
-    : 'Lake can run project and dependency code. Trust this project to start Lean, or continue editing and saving without running Lean.';
-  element('trust-project').textContent = file
-    ? 'Trust File and Start Lean'
-    : 'Trust Project and Start Lean';
+  populateTrustDialog(owner);
   const decision = await projectTransition(() =>
     dialogDecision(element('trust-dialog')),
   );
@@ -4410,7 +5026,9 @@ async function requestLean() {
   if (selected) editor.focus();
   if (decision === 'trust') {
     owner.trust = 'trusted';
-    return withTools(startLean);
+    return owner.pendingAcquireSetup
+      ? runPendingAcquireSetup(owner)
+      : withTools(startLean);
   }
   owner.trust = 'deferred';
   setStatus('Lean is not running.');
@@ -4432,6 +5050,7 @@ async function installToolchain(owner) {
     dialogDecision(element('install-consent')),
   );
   if (decision !== 'install' || owner !== project) return;
+  let installedOk = false;
   await withTools(async () => {
     setStatus(`Installing ${expected}…`);
     await invoke('install_toolchain', {
@@ -4439,8 +5058,13 @@ async function installToolchain(owner) {
       expected,
       envPathExtensions: [...serverPreferences.envPathExtensions],
     });
-    if (project === owner) await startLean();
+    missingToolchain = undefined;
+    installedOk = true;
+    if (project === owner && !owner.pendingAcquireSetup) await startLean();
   }, true);
+  if (installedOk && project === owner && owner.pendingAcquireSetup) {
+    await runPendingAcquireSetup(owner);
+  }
 }
 
 function leanContextCard() {
@@ -4590,6 +5214,45 @@ const commands = {
   'project-select-toolchain': workbenchCommand(
     selectProjectToolchain,
     () => hasLakeProject() && !toolsBusy(),
+  ),
+  'project-build': workbenchCommand(
+    () => runLakeWorkflow('build'),
+    () => hasLakeProject() && !installing && !toolsBusy() && !stopFailure,
+  ),
+  'project-clean': workbenchCommand(
+    () => runLakeWorkflow('clean'),
+    () => hasLakeProject() && !installing && !toolsBusy() && !stopFailure,
+  ),
+  'project-fetch-cache': workbenchCommand(
+    () => runLakeWorkflow('fetch-project-cache'),
+    () => hasLakeProject() && !installing && !toolsBusy() && !stopFailure,
+  ),
+  'project-fetch-file-cache': workbenchCommand(
+    () => runLakeWorkflow('fetch-current-file-cache'),
+    () =>
+      hasLakeProject() &&
+      !installing &&
+      !toolsBusy() &&
+      !stopFailure &&
+      isEditableLeanSource(selected),
+  ),
+  'project-fetch-all-open-file-caches': workbenchCommand(
+    () => runLakeWorkflow('fetch-all-open-file-caches'),
+    () =>
+      hasLakeProject() &&
+      !installing &&
+      !toolsBusy() &&
+      !stopFailure &&
+      documents.all().some(isEditableLeanSource),
+  ),
+  'project-fetch-open-file-caches': workbenchCommand(
+    () => runLakeWorkflow('fetch-open-file-caches'),
+    () =>
+      hasLakeProject() &&
+      !installing &&
+      !toolsBusy() &&
+      !stopFailure &&
+      documents.all().some(isEditableLeanSource),
   ),
   'file-save': workbenchCommand(
     () => saveTab(selected),

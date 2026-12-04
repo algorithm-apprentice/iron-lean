@@ -10,10 +10,15 @@ use infoview_window::{
 use iron_lean::{
     download_job::{
         collect_git_proxy_env, validate_clone_url, validate_clone_url_with_file_root,
-        validate_download_folder_name, CloneUrl, DownloadSlot,
+        validate_download_folder_name, CloneUrl, DownloadSlot, ReserveError,
     },
     effective_toolchain, elan_selection_matches, extended_path, find_elan_in, ipc_message,
-    lake_command, lake_reported_fallback, lean_file_command,
+    lake_command,
+    lake_job::{
+        attach_lake_child, resolve_cache_file_paths, wait_attached_lake_child, LakeJobResult,
+        LakeOperation,
+    },
+    lake_reported_fallback, lean_file_command,
     preferences::Preferences,
     probe_lean_short_version,
     project_toolchain::{
@@ -216,6 +221,9 @@ struct Workspaces(Arc<Mutex<Projects>>);
 
 #[derive(Default)]
 struct DownloadState(DownloadSlot);
+
+#[derive(Default)]
+struct LakeJobState(DownloadSlot);
 
 async fn pick_lean_file(window: &WebviewWindow) -> Result<Option<PathBuf>> {
     let (reply, result) = tokio::sync::oneshot::channel();
@@ -675,6 +683,221 @@ fn cleanup_download_stage(stage: &ProjectStage, context: &str) -> Result<()> {
             download_recovery(stage, stage.path())
         )
     })
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum PreflightOutcome {
+    Installed { name: String, declared: String },
+    Missing { name: String, declared: String },
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum LakeJobEvent {
+    Progress { line: String },
+    Output { line: String },
+}
+
+#[tauri::command]
+async fn preflight_lake_project(
+    window: WebviewWindow,
+    id: u32,
+    uris: Option<Vec<String>>,
+    env_path_extensions: Vec<String>,
+    workspaces: State<'_, Workspaces>,
+) -> Result<PreflightOutcome> {
+    require_main_window(window.label())?;
+    validate_server_options(&[], &env_path_extensions).map_err(|error| error.to_string())?;
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (root, pin) = {
+            let state = workspaces.lock().map_err(|error| error.to_string())?;
+            let project = state.active(id)?;
+            if !project.is_lake_project() {
+                return Err("This operation requires a Lake project.".into());
+            }
+            if let Some(uris) = &uris {
+                resolve_cache_file_paths(project, uris).map_err(|error| error.to_string())?;
+            }
+            (
+                project.root().to_path_buf(),
+                project.toolchain_pin().map_err(|error| error.to_string())?,
+            )
+        };
+        let declared = pin
+            .as_ref()
+            .map(|p| p.snapshot.text.trim().to_owned())
+            .ok_or_else(|| "Invalid lean-toolchain file.".to_string())?;
+        let elan = find_elan(&env_path_extensions)?;
+        let toolchain = preflight(&elan, &root, pin.as_ref(), &env_path_extensions)?;
+        {
+            let state = workspaces.lock().map_err(|error| error.to_string())?;
+            let project = state.active(id)?;
+            verify_launch_pin(project, pin.as_ref())?;
+            if let Some(uris) = &uris {
+                resolve_cache_file_paths(project, uris).map_err(|error| error.to_string())?;
+            }
+        }
+        match toolchain {
+            Toolchain::Installed(name, _) => Ok(PreflightOutcome::Installed { name, declared }),
+            Toolchain::Missing(name) => Ok(PreflightOutcome::Missing { name, declared }),
+            Toolchain::Unverified => Err(
+                "Cannot verify the effective toolchain without network access. Select an exact Lean version in Elan or in lean-toolchain."
+                    .into(),
+            ),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn cancel_lake_job(
+    window: WebviewWindow,
+    job: u32,
+    lake_jobs: State<'_, LakeJobState>,
+) -> Result<()> {
+    require_main_window(window.label())?;
+    lake_jobs.0.cancel(job);
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn run_lake_job(
+    window: WebviewWindow,
+    id: u32,
+    job: u32,
+    operation: LakeOperation,
+    env_path_extensions: Vec<String>,
+    events: Channel<LakeJobEvent>,
+    workspaces: State<'_, Workspaces>,
+    lake_jobs: State<'_, LakeJobState>,
+) -> Result<LakeJobResult> {
+    require_main_window(window.label())?;
+    validate_server_options(&[], &env_path_extensions).map_err(|error| error.to_string())?;
+    let lease = match lake_jobs.0.reserve_checked(job) {
+        Ok(lease) => lease,
+        Err(ReserveError::Cancelled) => return Ok(LakeJobResult::Cancelled),
+        Err(error) => return Err(error.message().into()),
+    };
+
+    struct PreparedLakeJob {
+        pin: Option<ToolchainPin>,
+        sysroot: PathBuf,
+        lean_version: Option<String>,
+    }
+
+    let workspaces_for_prep = Arc::clone(&workspaces.0);
+    let op_for_prep = operation.clone();
+    let exts_for_prep = env_path_extensions.clone();
+    let lease_cancelled = lease.cancel_receiver();
+    let prep = tauri::async_runtime::spawn_blocking(
+        move || -> Result<Option<PreparedLakeJob>> {
+            let (root, pin) = {
+                let state = workspaces_for_prep
+                    .lock()
+                    .map_err(|error| error.to_string())?;
+                let project = state.active(id)?;
+                if !project.is_lake_project() {
+                    return Err("This operation requires a Lake project.".into());
+                }
+                if let LakeOperation::FetchFileCaches { uris } = &op_for_prep {
+                    resolve_cache_file_paths(project, uris).map_err(|error| error.to_string())?;
+                }
+                (
+                    project.root().to_path_buf(),
+                    project.toolchain_pin().map_err(|error| error.to_string())?,
+                )
+            };
+            if *lease_cancelled.borrow() {
+                return Ok(None);
+            }
+            let elan = find_elan(&exts_for_prep)?;
+            let toolchain = preflight(&elan, &root, pin.as_ref(), &exts_for_prep)?;
+            let sysroot = match toolchain {
+                Toolchain::Installed(_, sysroot) => sysroot,
+                Toolchain::Missing(name) => {
+                    return Err(format!(
+                        "Toolchain required: {name}. Install it before running Lake."
+                    ));
+                }
+                Toolchain::Unverified => {
+                    return Err(
+                        "Cannot verify the effective toolchain without network access. Select an exact Lean version in Elan or in lean-toolchain."
+                            .into(),
+                    );
+                }
+            };
+            let lean_version = probe_lean_short_version(&sysroot);
+            if *lease_cancelled.borrow() {
+                return Ok(None);
+            }
+            Ok(Some(PreparedLakeJob {
+                pin,
+                sysroot,
+                lean_version,
+            }))
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+
+    let prepared = match prep {
+        Ok(Some(prepared)) => prepared,
+        Ok(None) => return Ok(LakeJobResult::Cancelled),
+        Err(_) if lease.is_cancelled() => return Ok(LakeJobResult::Cancelled),
+        Err(error) => return Err(error),
+    };
+    let PreparedLakeJob {
+        pin,
+        sysroot,
+        lean_version,
+    } = prepared;
+
+    // Lock Workspaces -> JobSlot synchronously with no intermediate await so Child is
+    // immediately wrapped in AttachedLakeChild and attached to LakeJobState.
+    let attached = {
+        let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+        let project = state.active(id)?;
+        if lease.is_cancelled() {
+            None
+        } else {
+            verify_launch_pin(project, pin.as_ref())?;
+            attach_lake_child(
+                project,
+                &sysroot,
+                lean_version.as_deref(),
+                &operation,
+                &env_path_extensions,
+                &lease,
+            )?
+        }
+    };
+
+    let Some(attached) = attached else {
+        return Ok(LakeJobResult::Cancelled);
+    };
+
+    let deadline = if matches!(operation, LakeOperation::ProbeCache) {
+        Duration::from_secs(5 * 60)
+    } else {
+        Duration::from_secs(30 * 60)
+    };
+    let progress_events = events.clone();
+    wait_attached_lake_child(
+        attached,
+        &operation,
+        deadline,
+        move |line| {
+            let _ = progress_events.send(LakeJobEvent::Progress { line });
+        },
+        move |line| {
+            let _ = events.send(LakeJobEvent::Output { line });
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1891,6 +2114,12 @@ fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
         | "lean-stop"
         | "lean-restart-file"
         | "lean-show-setup-error"
+        | "project-build"
+        | "project-clean"
+        | "project-fetch-cache"
+        | "project-fetch-file-cache"
+        | "project-fetch-all-open-file-caches"
+        | "project-fetch-open-file-caches"
         | "lean-show-goal"
         | "lean-toggle-all-messages"
         | "lean-toggle-expected-type"
@@ -2170,6 +2399,37 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         false,
     )?;
     lean.append(&PredefinedMenuItem::separator(app)?)?;
+    append(&lean, "project-build", "Build Project", None, false)?;
+    append(&lean, "project-clean", "Clean Project…", None, false)?;
+    append(
+        &lean,
+        "project-fetch-cache",
+        "Fetch Mathlib Cache",
+        None,
+        false,
+    )?;
+    append(
+        &lean,
+        "project-fetch-file-cache",
+        "Fetch Mathlib Cache for Current File",
+        None,
+        false,
+    )?;
+    append(
+        &lean,
+        "project-fetch-all-open-file-caches",
+        "Fetch Mathlib Cache for All Open Files",
+        None,
+        false,
+    )?;
+    append(
+        &lean,
+        "project-fetch-open-file-caches",
+        "Fetch Mathlib Cache for Open Files…",
+        None,
+        false,
+    )?;
+    lean.append(&PredefinedMenuItem::separator(app)?)?;
     append(&lean, "lean-show-goal", "Show Goal", None, false)?;
     append(
         &lean,
@@ -2282,6 +2542,7 @@ fn main() {
         .manage(ServerSlot::default())
         .manage(Workspaces::default())
         .manage(DownloadState::default())
+        .manage(LakeJobState::default())
         .manage(FileMenu::default())
         .manage(InfoviewWindowState::default())
         .manage(TestTheme::default())
@@ -2302,6 +2563,9 @@ fn main() {
             create_lean_project,
             download_lean_project,
             cancel_download_project,
+            preflight_lake_project,
+            run_lake_job,
+            cancel_lake_job,
             list_published_toolchains,
             change_workspace_file,
             read_workspace_file,
@@ -2341,6 +2605,7 @@ fn main() {
             tauri::RunEvent::Exit => {
                 let _ = destroy_infoview(app);
                 app.state::<DownloadState>().0.close();
+                app.state::<LakeJobState>().0.close();
                 if let Ok(mut slot) = app.state::<ServerSlot>().0.lock() {
                     slot.close();
                 }

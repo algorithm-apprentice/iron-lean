@@ -1,5 +1,6 @@
 use crate::workspace::CONFIGURATION_FILES;
 use std::{
+    collections::HashSet,
     ffi::OsString,
     io,
     path::Path,
@@ -356,6 +357,12 @@ pub fn redact_credentials(raw: &str) -> String {
     out
 }
 
+pub fn sanitize_output_line(raw: &str) -> String {
+    let stripped = strip_terminal_sequences(raw);
+    let redacted = redact_credentials(&stripped);
+    redacted.trim_end().to_owned()
+}
+
 pub fn sanitize_progress_line(raw: &str) -> String {
     let stripped = strip_terminal_sequences(raw);
     let redacted = redact_credentials(&stripped);
@@ -431,7 +438,7 @@ impl ChildGroup {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let Some(mut child) = guard.take() else {
-            return Err(invalid("The download process was terminated."));
+            return Err(invalid("The process was terminated."));
         };
         let pid = child.id() as libc::pid_t;
         // Sweep any lingering grandchild while git is still unreaped and pins its PGID.
@@ -460,9 +467,33 @@ enum SlotPhase {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReserveError {
+    Cancelled,
+    Busy,
+    Stale,
+    Closed,
+}
+
+impl ReserveError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Cancelled => "The job was cancelled.",
+            Self::Busy => "Another job is already in progress.",
+            Self::Stale => "The job request is no longer active.",
+            Self::Closed => "Iron Lean is closing.",
+        }
+    }
+}
+
+struct SlotState {
+    phase: SlotPhase,
+    early_cancelled: HashSet<u32>,
+}
+
 #[derive(Clone)]
 pub struct DownloadSlot {
-    phase: Arc<Mutex<SlotPhase>>,
+    state: Arc<Mutex<SlotState>>,
 }
 
 impl Default for DownloadSlot {
@@ -474,19 +505,31 @@ impl Default for DownloadSlot {
 impl DownloadSlot {
     pub fn new() -> Self {
         Self {
-            phase: Arc::new(Mutex::new(SlotPhase::Idle { latest: 0 })),
+            state: Arc::new(Mutex::new(SlotState {
+                phase: SlotPhase::Idle { latest: 0 },
+                early_cancelled: HashSet::new(),
+            })),
         }
     }
 
-    pub fn reserve(&self, job: u32) -> Result<DownloadLease, &'static str> {
-        let mut phase = self
-            .phase
-            .lock()
-            .map_err(|_| "Download state is unavailable.")?;
-        match *phase {
-            SlotPhase::Idle { latest } if job > latest => {
+    pub fn reserve_checked(&self, job: u32) -> Result<DownloadLease, ReserveError> {
+        let mut state = self.state.lock().map_err(|_| ReserveError::Closed)?;
+        match state.phase {
+            SlotPhase::Closed => Err(ReserveError::Closed),
+            SlotPhase::Active { .. } => Err(ReserveError::Busy),
+            SlotPhase::Idle { latest } => {
+                if state.early_cancelled.remove(&job) {
+                    state.phase = SlotPhase::Idle {
+                        latest: latest.max(job),
+                    };
+                    return Err(ReserveError::Cancelled);
+                }
+                if job <= latest {
+                    return Err(ReserveError::Stale);
+                }
+                state.early_cancelled.retain(|&id| id > job);
                 let (cancel, _) = watch::channel(false);
-                *phase = SlotPhase::Active {
+                state.phase = SlotPhase::Active {
                     job,
                     cancelling: false,
                     published: false,
@@ -498,41 +541,57 @@ impl DownloadSlot {
                     job,
                 })
             }
-            SlotPhase::Closed => Err("Iron Lean is closing."),
-            SlotPhase::Active { .. } => {
-                Err("Another Lean project download is already in progress.")
-            }
-            SlotPhase::Idle { .. } => Err("The download request is no longer active."),
         }
     }
 
+    pub fn reserve(&self, job: u32) -> Result<DownloadLease, &'static str> {
+        self.reserve_checked(job).map_err(|error| match error {
+            ReserveError::Busy => "Another Lean project download is already in progress.",
+            ReserveError::Closed => "Iron Lean is closing.",
+            ReserveError::Cancelled | ReserveError::Stale => {
+                "The download request is no longer active."
+            }
+        })
+    }
+
     pub fn cancel(&self, job: u32) {
-        let Ok(mut phase) = self.phase.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return;
         };
-        match &mut *phase {
-            SlotPhase::Idle { latest } if job > *latest => *latest = job,
+        let mut record_early = false;
+        match &mut state.phase {
+            SlotPhase::Idle { latest } if job > *latest => {
+                *latest = job;
+                record_early = true;
+            }
             SlotPhase::Active {
                 job: current,
                 cancelling,
                 published,
                 cancel,
                 ..
-            } if *current == job && !*published => {
-                *cancelling = true;
-                let _ = cancel.send(true);
+            } => {
+                if *current == job && !*published {
+                    *cancelling = true;
+                    let _ = cancel.send(true);
+                } else if job > *current {
+                    record_early = true;
+                }
             }
             _ => {}
+        }
+        if record_early && state.early_cancelled.len() < 64 {
+            state.early_cancelled.insert(job);
         }
     }
 
     pub fn close(&self) {
         let child = {
-            let mut phase = self
-                .phase
+            let mut state = self
+                .state
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let taken = match &mut *phase {
+            let taken = match &mut state.phase {
                 SlotPhase::Active {
                     cancelling,
                     cancel,
@@ -545,7 +604,8 @@ impl DownloadSlot {
                 }
                 _ => None,
             };
-            *phase = SlotPhase::Closed;
+            state.phase = SlotPhase::Closed;
+            state.early_cancelled.clear();
             taken
         };
         if let Some(group) = child {
@@ -565,12 +625,12 @@ impl DownloadLease {
     }
 
     pub fn cancel_receiver(&self) -> watch::Receiver<bool> {
-        let phase = self
+        let state = self
             .slot
-            .phase
+            .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        match &*phase {
+        match &state.phase {
             SlotPhase::Active { job, cancel, .. } if *job == self.job => cancel.subscribe(),
             _ => {
                 let (_, receiver) = watch::channel(true);
@@ -580,12 +640,12 @@ impl DownloadLease {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        let phase = self
+        let state = self
             .slot
-            .phase
+            .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        match &*phase {
+        match &state.phase {
             SlotPhase::Active {
                 job, cancelling, ..
             } if *job == self.job => *cancelling,
@@ -594,12 +654,12 @@ impl DownloadLease {
     }
 
     pub fn attach(&self, group: Arc<ChildGroup>) -> bool {
-        let mut phase = self
+        let mut state = self
             .slot
-            .phase
+            .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        match &mut *phase {
+        match &mut state.phase {
             SlotPhase::Active {
                 job,
                 cancelling,
@@ -614,12 +674,12 @@ impl DownloadLease {
     }
 
     pub fn detach_child(&self) {
-        let mut phase = self
+        let mut state = self
             .slot
-            .phase
+            .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let SlotPhase::Active { job, child, .. } = &mut *phase {
+        if let SlotPhase::Active { job, child, .. } = &mut state.phase {
             if *job == self.job {
                 *child = None;
             }
@@ -627,12 +687,12 @@ impl DownloadLease {
     }
 
     pub fn begin_publish(&self) -> bool {
-        let mut phase = self
+        let mut state = self
             .slot
-            .phase
+            .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        match &mut *phase {
+        match &mut state.phase {
             SlotPhase::Active {
                 job,
                 cancelling,
@@ -650,12 +710,12 @@ impl DownloadLease {
 impl Drop for DownloadLease {
     fn drop(&mut self) {
         let child = {
-            let mut phase = self
+            let mut state = self
                 .slot
-                .phase
+                .state
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            match &mut *phase {
+            match &mut state.phase {
                 SlotPhase::Active { job, child, .. } if *job == self.job => child.take(),
                 _ => None,
             }
@@ -664,14 +724,14 @@ impl Drop for DownloadLease {
             let _ = group.kill_and_reap();
         }
         // Only release the slot to Idle after teardown finishes (and preserve Closed).
-        let mut phase = self
+        let mut state = self
             .slot
-            .phase
+            .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let SlotPhase::Active { job, .. } = &*phase {
+        if let SlotPhase::Active { job, .. } = &state.phase {
             if *job == self.job {
-                *phase = SlotPhase::Idle { latest: self.job };
+                state.phase = SlotPhase::Idle { latest: self.job };
             }
         }
     }

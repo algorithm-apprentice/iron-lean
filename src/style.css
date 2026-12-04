@@ -427,7 +427,10 @@ summary {
   #file-comparison,
   #new-lean-project,
   #download-lean-project,
-  #download-progress
+  #download-progress,
+  #lake-confirm,
+  #cache-files-picker,
+  #lake-job-progress
 ) {
   box-sizing: border-box;
   width: min(38rem, calc(100vw - 32px));
@@ -443,7 +446,10 @@ summary {
     #file-comparison,
     #new-lean-project,
     #download-lean-project,
-    #download-progress
+    #download-progress,
+    #lake-confirm,
+    #cache-files-picker,
+    #lake-job-progress
   )
   form {
   display: grid;
@@ -456,7 +462,10 @@ summary {
     #file-comparison,
     #new-lean-project,
     #download-lean-project,
-    #download-progress
+    #download-progress,
+    #lake-confirm,
+    #cache-files-picker,
+    #lake-job-progress
   )
   :is(h2, p) {
   margin: 0;
@@ -469,8 +478,24 @@ summary {
   display: grid;
   gap: 4px;
 }
-:is(#download-progress-target, #download-progress-status) {
+:is(
+  #download-progress-target,
+  #download-progress-status,
+  #lake-job-progress-step,
+  #lake-job-progress-status
+) {
   overflow-wrap: anywhere;
+}
+#cache-files-list {
+  display: grid;
+  gap: 4px;
+  max-height: 220px;
+  overflow: auto;
+}
+#cache-files-list label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 .explorer-action-list {
   display: grid;
