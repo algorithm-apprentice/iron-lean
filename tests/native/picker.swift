@@ -75,22 +75,78 @@ func typePath(_ path: String, to pid: pid_t) {
     }
 }
 
+func openPanel(_ app: AXUIElement) -> AXUIElement? {
+    let windows: [AXUIElement] = attribute(app, "AXWindows") ?? []
+    return windows.first { (attribute($0, "AXTitle") as String?) == "Open" }
+}
+
+func openPanelButton(_ title: String, in panel: AXUIElement) -> AXUIElement? {
+    var controls = [panel]
+    for _ in 0..<8 where !controls.isEmpty {
+        var children: [AXUIElement] = []
+        for control in controls {
+            let role = attribute(control, "AXRole") as String?
+            if role == "AXButton", (attribute(control, "AXTitle") as String?) == title { return control }
+            // Cancel and Open are outside the potentially large folder browser.
+            if ["AXBrowser", "AXScrollArea", "AXOutline", "AXTable"].contains(role ?? "") { continue }
+            children += attribute(control, "AXChildren") ?? [] as [AXUIElement]
+        }
+        controls = children
+    }
+    return nil
+}
+
 func goToPickerPath(_ path: String, in app: AXUIElement, to pid: pid_t) throws {
     _ = try eventually("The picker did not become the foreground application.") {
         NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? true : nil
     }
+    let panel = try eventually("The native Open panel was not available.") { openPanel(app) }
+    AXUIElementSetMessagingTimeout(panel, 0.5)
+    func sheets() -> [AXUIElement]? {
+        guard let children: [AXUIElement] = attribute(panel, "AXChildren") else { return nil }
+        var result: [AXUIElement] = []
+        for child in children {
+            guard let role: String = attribute(child, "AXRole") else { return nil }
+            if role == "AXSheet" { result.append(child) }
+        }
+        return result
+    }
     key(5, flags: [.maskCommand, .maskShift], to: pid)
-    RunLoop.current.run(until: Date().addingTimeInterval(0.25))
-    if let focus: AXUIElement = attribute(app, "AXFocusedUIElement"),
-       (attribute(focus, "AXRole") as String?) == "AXTextField",
-       AXUIElementSetAttributeValue(focus, kAXValueAttribute as CFString, path as CFString) == .success {
-        // The native Go to Folder field accepted the path directly.
-    } else {
+    let field = try eventually("The native Go to Folder sheet did not expose its path field.") {
+        guard let sheet = sheets()?.first else { return nil as AXUIElement? }
+        AXUIElementSetMessagingTimeout(sheet, 0.5)
+        let children: [AXUIElement] = attribute(sheet, "AXChildren") ?? []
+        return children.first { (attribute($0, "AXRole") as String?) == "AXTextField" }
+    }
+    AXUIElementSetMessagingTimeout(field, 0.5)
+    func pathFieldHasFocus() -> Bool {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+        if (attribute(field, "AXFocused") as Bool?) == true { return true }
+        guard let focused: AXUIElement = attribute(app, "AXFocusedUIElement") else { return false }
+        return CFEqual(focused, field)
+    }
+    func focusPathField() throws {
+        _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        _ = try eventually("The native Go to Folder path field did not gain keyboard focus.") {
+            pathFieldHasFocus() ? true : nil
+        }
+    }
+    let set = AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, path as CFString)
+    if set != .success || (attribute(field, "AXValue") as String?) != path {
+        try focusPathField()
+        key(0, flags: [.maskCommand], to: pid)
         typePath(path, to: pid)
     }
-    RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+    try focusPathField()
+    _ = try eventually("The focused Go to Folder field did not contain the requested fixture path.") {
+        (attribute(field, "AXValue") as String?) == path && pathFieldHasFocus() ? true : nil
+    }
     key(36, to: pid)
-    RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+    _ = try eventually("The native Go to Folder sheet did not confirm the requested fixture path.") {
+        if let current = sheets() { return current.isEmpty ? true : nil }
+        guard let windows: [AXUIElement] = attribute(app, "AXWindows") else { return nil }
+        return windows.contains { CFEqual($0, panel) } ? nil : true
+    }
 }
 
 func verifyPicker() throws {
@@ -104,6 +160,11 @@ func verifyPicker() throws {
     defer { try? FileManager.default.removeItem(at: temporary) }
     let project = temporary.appendingPathComponent("proof").resolvingSymlinksInPath()
     try FileManager.default.copyItem(at: fixture, to: project)
+    guard let resolved = realpath(project.path, nil) else {
+        throw CheckFailure(message: "Could not resolve the canonical fixture folder.")
+    }
+    let canonicalProject = String(cString: resolved)
+    free(resolved)
     let configuration = NSWorkspace.OpenConfiguration()
     configuration.createsNewApplicationInstance = true
     configuration.activates = true
@@ -118,6 +179,11 @@ func verifyPicker() throws {
     defer { if !running.isTerminated { running.terminate() } }
     let pid = running.processIdentifier
     let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.5)
+    let workbench = try eventually("The Iron Lean workbench window did not appear.") {
+        let windows: [AXUIElement] = attribute(app, "AXWindows") ?? []
+        return windows.first { (attribute($0, "AXTitle") as String?) == "Iron Lean" }
+    }
     let opener = try eventually("File → Open Project did not become available.") {
         find(app, title: "Open Project…", role: "AXMenuItem").flatMap {
             (attribute($0, "AXEnabled") as Bool?) == true ? $0 : nil
@@ -128,9 +194,11 @@ func verifyPicker() throws {
         throw CheckFailure(message: "Save was enabled for an empty workbench.")
     }
     try press(opener)
-    let cancel = try eventually("The native picker did not appear.") { find(app, title: "Cancel") }
+    let cancel = try eventually("The native picker did not appear.") {
+        openPanel(app).flatMap { openPanelButton("Cancel", in: $0) }
+    }
     try press(cancel)
-    _ = try eventually("The native picker did not dismiss.") { find(app, title: "Cancel") == nil ? true : nil }
+    _ = try eventually("The native picker did not dismiss.") { openPanel(app) == nil ? true : nil }
     _ = try eventually("Open Project did not re-enable after cancellation.") {
         find(app, title: "Open Project…", role: "AXMenuItem").flatMap {
             (attribute($0, "AXEnabled") as Bool?) == true ? $0 : nil
@@ -141,12 +209,13 @@ func verifyPicker() throws {
         NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? true : nil
     }
     key(31, flags: [.maskCommand], to: pid)
-    _ = try eventually("The second native picker did not appear.") { find(app, title: "Cancel") }
-    try goToPickerPath(project.path, in: app, to: pid)
+    _ = try eventually("The second native picker did not appear.") { openPanel(app) }
+    try goToPickerPath(canonicalProject, in: app, to: pid)
     let panelButton: AXUIElement?
     do { panelButton = try eventually("The picker did not confirm the project folder.") { () -> AXUIElement?? in
-        if find(app, title: "Open Proof.lean") != nil { return .some(nil) }
-        if let open = find(app, title: "Open", role: "AXButton") { return .some(open) }
+        if let panel = openPanel(app) {
+            if let open = openPanelButton("Open", in: panel), (attribute(open, "AXEnabled") as Bool?) == true { return .some(open) }
+        } else if find(workbench, title: "Open Proof.lean") != nil { return .some(nil) }
         return nil
     } } catch {
         let windows: [AXUIElement] = attribute(app, "AXWindows") ?? []
@@ -156,7 +225,7 @@ func verifyPicker() throws {
     if let panelButton { try press(panelButton) }
     let file: AXUIElement
     do {
-        file = try eventually("Selecting the Lake root did not populate the file tree.") { find(app, title: "Open Proof.lean") }
+        file = try eventually("Selecting the Lake root did not populate the file tree.") { find(workbench, title: "Open Proof.lean") }
     } catch {
         let windows: [AXUIElement] = attribute(app, "AXWindows") ?? []
         for window in windows { for line in snapshot(window) { fputs("\(line)\n", stderr) } }
@@ -164,6 +233,9 @@ func verifyPicker() throws {
     }
     try press(file)
     let deferTrust = try eventually("The first Lean editor did not show its trust choice.") { find(app, title: "Not Now", role: "AXButton") }
+    _ = try eventually("The trust dialog did not name the canonical fixture folder.") {
+        find(workbench, title: canonicalProject)
+    }
     try press(deferTrust)
     _ = try eventually("The trust dialog did not dismiss.") { find(app, title: "Not Now", role: "AXButton") == nil ? true : nil }
     _ = try eventually("The proof tab was not exposed after dismissing trust.") { find(app, title: "Close Proof.lean") }

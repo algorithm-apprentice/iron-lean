@@ -57,13 +57,10 @@ const stringPairs = [
   ['f!"', '"'],
   ['m!"', '"'],
 ];
-const brackets = [
-  ...asciiBrackets,
-  ...quotingBrackets,
-  ...unicodeBrackets,
-  ...stringPairs,
-];
-const autoClosing = [...brackets, ['/-', '-/']];
+const brackets = [...asciiBrackets, ...quotingBrackets, ...unicodeBrackets];
+// Let TextMate style string delimiters. Monaco treats shared quote closers as
+// unexpected structural brackets, including the opening quote of a string.
+const autoClosing = [...brackets, ...stringPairs, ['/-', '-/']];
 const surrounding = [
   ...asciiBrackets,
   ...unicodeBrackets,

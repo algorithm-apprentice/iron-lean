@@ -7146,6 +7146,25 @@ try {
       await type(open);
       assert.equal(await text(), open + close);
     }
+    for (const prefix of ['', 's!', 'f!', 'm!']) {
+      await replace(prefix, prefix.length + 1);
+      await type('"');
+      assert.equal(await text(), `${prefix}""`);
+      assert.equal(
+        (await js('return window.ironLeanTest.cursor();')).column,
+        prefix.length + 2,
+      );
+      await type('"');
+      assert.equal(await text(), `${prefix}""`);
+      assert.equal(
+        (await js('return window.ironLeanTest.cursor();')).column,
+        prefix.length + 3,
+      );
+    }
+    await replace('value');
+    await js('window.ironLeanTest.selectColumns(1, 6);');
+    await type('"');
+    assert.equal(await text(), '"value"');
     await replace('  · exact h', 12);
     await js('window.ironLeanTest.type("\\n");');
     await eventually(
@@ -9644,12 +9663,28 @@ try {
       eventually(
         `Monaco renders the expected ${mode} Lean tokens`,
         () =>
-          js(`return ['theorem', 'demo', 'still outer', '42', '"hello"'].map(fragment => {
-      const leaf = Array.from(document.querySelectorAll('.view-lines span')).find(span => span.childElementCount === 0 && span.textContent.replace(/\\u00a0/g, ' ').includes(fragment));
-      return leaf && getComputedStyle(leaf).color;
-    });`),
-        (colors) =>
-          colors?.every((color, index) => color === expected[mode][index]),
+          js(`const leaves = (root) => [...root.querySelectorAll('span')].filter(span => !span.children.length);
+              const tokens = leaves(document.querySelector('.view-lines'));
+              const colors = ['theorem', 'demo', 'still outer', '42'].map(fragment => {
+                const leaf = tokens.find(span => span.textContent.replace(/\\u00a0/g, ' ').includes(fragment));
+                return leaf && getComputedStyle(leaf).color;
+              });
+              const literal = '"hello"';
+              const line = [...document.querySelectorAll('.view-line')].find(el => el.textContent.includes(literal));
+              const start = line?.textContent.indexOf(literal);
+              const quoteColors = line && leaves(line).flatMap(span => {
+                const color = getComputedStyle(span).color;
+                const bracketError = Boolean(span.closest('.unexpected-closing-bracket'));
+                return span.textContent.split('').map(char => ({char, color, bracketError}));
+              }).slice(start, start + literal.length);
+              return { colors, quoteColors };`),
+        ({ colors, quoteColors }) =>
+          colors.every((color, index) => color === expected[mode][index]) &&
+          quoteColors?.map(({ char }) => char).join('') === '"hello"' &&
+          quoteColors.every(
+            ({ color, bracketError }) =>
+              color === expected[mode][4] && !bracketError,
+          ),
       );
     if (highlightFallback) {
       await eventually(
