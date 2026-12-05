@@ -7,9 +7,9 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [{ "title": "Iron Lean", "width": 1200, "height": 780, "minWidth": 840, "minHeight": 600 }],
+    "windows": [{ "title": "Iron Lean", "width": 1200, "height": 780, "minWidth": 840, "minHeight": 600, "create": false }],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self'; script-src 'self'; frame-src iron-lean-widget://localhost; object-src 'none'; base-uri 'none'"
     }
   },
   "bundle": {

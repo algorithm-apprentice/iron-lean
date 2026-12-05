@@ -8,6 +8,7 @@ import {
   captureCommentInsertion,
   createInfoviewHost,
   createInfoviewSink,
+  idleInfoview,
   replayInfoview,
 } from '../src/infoview-host.mjs';
 
@@ -121,6 +122,76 @@ test('detach waits for the current window and restores the live dock on every ex
   assert.equal(host.mode, 'docked-hidden');
   assert.equal(host.sink, docked);
   assert.deepEqual(calls.slice(-2), ['reset', 'dock']);
+});
+
+test('a detached shell receives no proof state until its current renderer is ready', async () => {
+  const docked = createInfoviewSink({}, {});
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const activations = [];
+  const replays = [];
+  const host = createInfoviewHost(docked, {
+    open() {},
+    close() {},
+    focus() {},
+    send() {},
+    reset() {},
+    suspendDocked() {},
+    changed() {},
+    activateRemote(_bridge, id) {
+      activations.push(id);
+      return id === 1 ? first.promise : second.promise;
+    },
+    replay(sink) {
+      replays.push(sink);
+    },
+    report(error) {
+      assert.fail(String(error));
+    },
+  });
+  const opening = host.detach();
+  host.receive(1, { kind: 'ready' });
+  await setImmediate();
+  assert.deepEqual(activations, [1]);
+  assert.equal(host.pending, true);
+  assert.deepEqual(replays, []);
+  const replacement = host.refreshRemote();
+  first.resolve();
+  await opening;
+  assert.deepEqual(replays, []);
+  second.resolve();
+  await replacement;
+  assert.deepEqual(replays, [host.sink]);
+  assert.equal(host.pending, false);
+});
+
+test('reattaching to a pending isolated dock never replays to the direct renderer', async () => {
+  const docked = createInfoviewSink({}, {});
+  const replays = [];
+  const host = createInfoviewHost(docked, {
+    open() {},
+    close() {},
+    focus() {},
+    send() {},
+    reset() {},
+    suspendDocked() {},
+    changed() {},
+    dockedSink: (mode) => (mode === 'reattaching' ? idleInfoview : docked),
+    replay(sink) {
+      replays.push(sink);
+    },
+    report(error) {
+      assert.fail(String(error));
+    },
+  });
+  const opening = host.detach();
+  host.receive(1, { kind: 'ready' });
+  await opening;
+  const reattaching = host.attach(true);
+  assert.equal(host.sink, idleInfoview);
+  await reattaching;
+  assert.equal(replays.length, 1);
+  assert.notEqual(replays[0], docked);
 });
 
 test('bridge orders sends, forwards cancellation, and preserves Lean errors', async () => {

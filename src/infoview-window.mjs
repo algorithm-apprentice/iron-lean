@@ -11,8 +11,10 @@ import { bindInfoviewContextMenu } from './infoview-context-menu.mjs';
 import {
   afterInfoviewFrames,
   captureCommentInsertion,
+  infoviewServerNotifications,
 } from './infoview-host.mjs';
 import { focusLeanContext, renderLeanContextCard } from './lean-context.mjs';
+import { openWidgetSandbox } from './widget-sandbox-host.mjs';
 
 const root = document.documentElement;
 const pane = document.getElementById('lean-context');
@@ -24,6 +26,10 @@ const epoch = Number(new URL(location.href).searchParams.get('epoch'));
 let presentation = {};
 let infoview;
 let contextMenu;
+let sandbox;
+let activation = 0;
+let initialized = false;
+let directActive = false;
 const comment = captureCommentInsertion();
 
 applyRootAppearance(root, matchMedia('(prefers-color-scheme: dark)').matches);
@@ -32,12 +38,16 @@ function updatePresentation(next) {
   const previous = presentation;
   presentation = next;
   if (previous.revision !== next.revision || !next.interactive)
-    contextMenu.dismiss();
+    contextMenu?.dismiss();
   if (previous.dark !== next.dark) applyRootAppearance(root, next.dark);
   if (JSON.stringify(previous.typography) !== JSON.stringify(next.typography)) {
     applyInfoviewTypography(root, next.typography);
   }
-  container.hidden = !next.showProof;
+  container.hidden = !next.showProof || !directActive;
+  if (sandbox) {
+    sandbox.frame.hidden = !next.showProof || !sandbox.sink;
+    if (sandbox.sink) void sandbox.notify('presentation', next);
+  }
   document.body.inert = next.blocked;
   empty.hidden = next.showProof || Boolean(next.card);
   empty.textContent = next.empty;
@@ -52,28 +62,61 @@ function updatePresentation(next) {
   }
 }
 
+function render(method, args) {
+  const [location] = args;
+  if (sandbox?.sink) {
+    return method === 'initialize'
+      ? sandbox.sink.cursor(location)
+      : sandbox.sink.api[method](...args);
+  }
+  if (!directActive) return;
+  if (method === 'initialize') {
+    if (initialized) return infoview.changedCursorLocation(location);
+    initialized = true;
+  }
+  if (
+    method === 'serverStopped' ||
+    method === 'serverRestarted' ||
+    (method === 'sentClientNotification' &&
+      location === 'textDocument/didClose')
+  )
+    return flushSync(() => infoview[method](...args));
+  return infoview[method](...args);
+}
+
 const send = (packet) => invoke('infoview_bridge_message', { epoch, packet });
 const bridge = createInfoviewBridge(send, {
-  initialize: ([location]) => infoview.initialize(location),
-  changedCursorLocation: ([location]) =>
-    infoview.changedCursorLocation(location),
-  serverStopped: ([reason]) => flushSync(() => infoview.serverStopped(reason)),
-  serverRestarted: ([result]) =>
-    flushSync(() => infoview.serverRestarted(result)),
-  changedInfoviewConfig: ([config]) => infoview.changedInfoviewConfig(config),
-  gotServerNotification: (args) => infoview.gotServerNotification(...args),
-  sentClientNotification: ([method, params]) =>
-    method === 'textDocument/didClose'
-      ? flushSync(() => infoview.sentClientNotification(method, params))
-      : infoview.sentClientNotification(method, params),
-  requestedAction: ([action]) => infoview.requestedAction(action),
-  copyToComment: () =>
-    comment.dispatch(() => infoview.requestedAction({ kind: 'copyToComment' })),
+  ...Object.fromEntries(
+    [
+      'initialize',
+      'changedCursorLocation',
+      'serverStopped',
+      'serverRestarted',
+      'changedInfoviewConfig',
+      'gotServerNotification',
+      'sentClientNotification',
+      'requestedAction',
+    ].map((method) => [method, (args) => render(method, args)]),
+  ),
+  activate,
+  copyToComment: (_args, signal) =>
+    sandbox?.sink
+      ? sandbox.call('copyToComment', [], signal)
+      : directActive
+        ? comment.dispatch(() =>
+            infoview.requestedAction({ kind: 'copyToComment' }),
+          )
+        : undefined,
   presentation: ([next]) => updatePresentation(next),
   focusSetup: () => {
     if (!pane.hidden && !presentation.blocked) focusLeanContext(pane);
   },
-  editFrames: (_args, signal) => afterInfoviewFrames(signal),
+  editFrames: (_args, signal) =>
+    sandbox
+      ? sandbox.sink &&
+        !sandbox.frame.hidden &&
+        sandbox.call('editFrames', [], signal)
+      : directActive && afterInfoviewFrames(signal),
 });
 
 async function reportError(error) {
@@ -101,10 +144,7 @@ function copy(text) {
 }
 
 const ready = Promise.withResolvers();
-const initialNotifications = new Set([
-  'textDocument/publishDiagnostics',
-  '$/lean/fileProgress',
-]);
+const initialNotifications = new Set(infoviewServerNotifications);
 const editorApi = {
   async sendClientRequest(uri, method, params, options) {
     const revision = presentation.revision;
@@ -124,16 +164,12 @@ const editorApi = {
   sendClientNotification: (...args) =>
     userAction('sendClientNotification', ...args),
   async subscribeServerNotifications(method) {
-    await bridge.call('subscribeServerNotifications', [method]);
     initialNotifications.delete(method);
     if (initialNotifications.size === 0) ready.resolve();
   },
-  unsubscribeServerNotifications: (method) =>
-    userAction('unsubscribeServerNotifications', method),
-  subscribeClientNotifications: (method) =>
-    bridge.call('subscribeClientNotifications', [method]),
-  unsubscribeClientNotifications: (method) =>
-    userAction('unsubscribeClientNotifications', method),
+  unsubscribeServerNotifications: async () => {},
+  subscribeClientNotifications: async () => {},
+  unsubscribeClientNotifications: async () => {},
   createRpcSession: (uri) => bridge.call('createRpcSession', [uri]),
   closeRpcSession: (id) => userAction('closeRpcSession', id),
   showDocument: (document) =>
@@ -159,32 +195,89 @@ const editorApi = {
   },
 };
 
+async function activate([id, widgets], signal) {
+  if (id <= activation)
+    throw new Error('The InfoView activation has been retired.');
+  activation = id;
+  sandbox?.close();
+  sandbox = undefined;
+  if (directActive) {
+    directActive = false;
+    contextMenu.dismiss();
+    flushSync(() =>
+      infoview.serverStopped({
+        message: 'InfoView is changing renderers',
+        reason: '',
+      }),
+    );
+    void infoview.changedCursorLocation(undefined);
+  }
+  updatePresentation(presentation);
+  if (widgets) {
+    const candidate = openWidgetSandbox(
+      pane,
+      (method, args, cancellation) =>
+        bridge.call('widgetAction', [id, method, args], cancellation),
+      (error) => void userAction('widgetFailed', id, error.message),
+    );
+    sandbox = candidate;
+    const cancel = () => candidate.close();
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      await candidate.ready;
+      signal.throwIfAborted();
+      if (sandbox !== candidate)
+        throw new Error('The InfoView activation has been retired.');
+      updatePresentation(presentation);
+      return true;
+    } catch (error) {
+      if (sandbox !== candidate) throw error;
+      sandbox = undefined;
+      signal.throwIfAborted();
+      void reportError(error);
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
+  }
+  if (!infoview) {
+    flushSync(() => {
+      infoview = renderInfoview(editorApi, container);
+    });
+    contextMenu = bindInfoviewContextMenu(
+      document.getElementById('infoview-context-menu'),
+      {
+        container,
+        captureLease() {
+          const revision = presentation.revision;
+          if (!directActive || !presentation.interactive) return undefined;
+          return {
+            current: () =>
+              directActive &&
+              presentation.interactive &&
+              presentation.revision === revision,
+          };
+        },
+        copy,
+        dispatch: (action) => infoview.clickedContextMenu(action),
+        reportError: (error) => {
+          void reportError(error);
+        },
+        focusFallback: () => container.focus(),
+      },
+    );
+  }
+  await ready.promise;
+  signal.throwIfAborted();
+  if (id !== activation)
+    throw new Error('The InfoView activation has been retired.');
+  directActive = true;
+  updatePresentation(presentation);
+  return false;
+}
+
 await appWindow.listen('infoview-to-detached', ({ payload }) => {
   if (payload.epoch === epoch) bridge.receive(payload.packet);
 });
-flushSync(() => {
-  infoview = renderInfoview(editorApi, container);
-});
-contextMenu = bindInfoviewContextMenu(
-  document.getElementById('infoview-context-menu'),
-  {
-    container,
-    captureLease() {
-      const revision = presentation.revision;
-      if (!presentation.interactive) return undefined;
-      return {
-        current: () =>
-          presentation.interactive && presentation.revision === revision,
-      };
-    },
-    copy,
-    dispatch: (action) => infoview.clickedContextMenu(action),
-    reportError: (error) => {
-      void reportError(error);
-    },
-    focusFallback: () => container.focus(),
-  },
-);
 window.addEventListener('keydown', (event) => {
   if (
     event.key === 'w' &&
@@ -198,7 +291,12 @@ window.addEventListener('keydown', (event) => {
   }
 });
 if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
-  window.ironLeanInfoviewTest = { invoke, call: bridge.call };
+  window.ironLeanInfoviewTest = {
+    invoke,
+    call: bridge.call,
+    widgetScript: (source, ...args) =>
+      sandbox?.sink &&
+      sandbox.call('testScript', [source, args], AbortSignal.timeout(2_000)),
+  };
 }
-await ready.promise;
 await send({ kind: 'ready' });

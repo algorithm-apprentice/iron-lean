@@ -1,12 +1,13 @@
 mod infoview_window;
 mod module_name;
 mod quit;
+mod widget_runtime;
 
 use block2::RcBlock;
 use infoview_window::{
-    close_focused_infoview, close_infoview_window, destroy_infoview, focus_infoview_window,
-    focus_main_window, infoview_bridge_message, open_infoview_window, require_main_window,
-    send_to_infoview_window, window_destroyed, InfoviewWindowState, TestTheme,
+    close_focused_infoview, close_infoview_window, copy_infoview_text, destroy_infoview,
+    focus_infoview_window, focus_main_window, infoview_bridge_message, open_infoview_window,
+    require_main_window, send_to_infoview_window, window_destroyed, InfoviewWindowState, TestTheme,
 };
 use iron_lean::{
     download_job::{
@@ -3697,6 +3698,9 @@ fn main() {
     };
 
     builder
+        .register_uri_scheme_protocol(widget_runtime::SCHEME, |_context, request| {
+            widget_runtime::respond(request)
+        })
         .manage(ServerSlot::default())
         .manage(Workspaces::default())
         .manage(DownloadState::default())
@@ -3708,6 +3712,10 @@ fn main() {
         .manage(InfoviewWindowState::default())
         .manage(TestTheme::default())
         .setup(|app| {
+            tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                .on_navigation(widget_runtime::allows_workbench_navigation)
+                .on_new_window(|_url, _features| tauri::webview::NewWindowResponse::Deny)
+                .build()?;
             quit::install(app.handle()).map_err(io::Error::other)?;
             Ok(())
         })
@@ -3727,7 +3735,7 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(widget_runtime::guard_ipc(tauri::generate_handler![
             prepare_workspace,
             grant_workspace_trust,
             begin_workspace_cutover,
@@ -3791,12 +3799,13 @@ fn main() {
             focus_main_window,
             send_to_infoview_window,
             infoview_bridge_message,
+            copy_infoview_text,
             test_window_appearance,
             test_window_size,
             test_file_menu,
             test_terminal_observation,
             test_appkit_quit
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("build Iron Lean")
         .run(|app, event| match event {

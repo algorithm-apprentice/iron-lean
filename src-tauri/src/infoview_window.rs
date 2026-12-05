@@ -1,8 +1,11 @@
 use std::{
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSPasteboard, NSPasteboardTypeString};
+use objc2_foundation::NSString;
 use serde_json::{json, Value};
 use tauri::{
     webview::NewWindowResponse, AppHandle, Emitter, EventTarget, Manager, State, Theme, WebviewUrl,
@@ -98,7 +101,8 @@ pub async fn open_infoview_window(
         let created = WebviewWindowBuilder::new(app, INFOVIEW, WebviewUrl::App(asset.into()))
             // The epoch owns a single renderer. A link or reload cannot replace it.
             .on_navigation(move |url| {
-                *url == renderer_url && first_navigation.swap(false, Ordering::Relaxed)
+                (*url == renderer_url && first_navigation.swap(false, Ordering::Relaxed))
+                    || crate::widget_runtime::allows_child_navigation(url)
             })
             .on_new_window(|_url, _features| NewWindowResponse::Deny)
             .title("Lean InfoView")
@@ -184,6 +188,41 @@ fn focus(window: &WebviewWindow) -> Result<()> {
 pub fn focus_main_window(window: WebviewWindow) -> Result<()> {
     require_main_window(window.label())?;
     focus(&window)
+}
+
+#[tauri::command]
+pub async fn copy_infoview_text(window: WebviewWindow, text: String) -> Result<()> {
+    require_main_window(window.label())?;
+    if text.len() > 1024 * 1024 {
+        return Err("The clipboard text exceeds the 1 MiB size limit.".into());
+    }
+    let timeout = Duration::from_secs(2);
+    let deadline = Instant::now() + timeout;
+    let app = window.app_handle().clone();
+    tokio::time::timeout(
+        timeout,
+        on_main_thread(&app, move |_| {
+            let mtm = MainThreadMarker::new().ok_or("The pasteboard is unavailable.")?;
+            if Instant::now() >= deadline
+                || !NSApplication::sharedApplication(mtm).isActive()
+                || !window.is_focused().map_err(|error| error.to_string())?
+            {
+                return Err("Copy requires the active Iron Lean workbench window.".into());
+            }
+            let pasteboard = NSPasteboard::generalPasteboard();
+            pasteboard.clearContents();
+            // SAFETY: AppKit exports this immutable pasteboard type constant.
+            if pasteboard.setString_forType(&NSString::from_str(&text), unsafe {
+                NSPasteboardTypeString
+            }) {
+                Ok(())
+            } else {
+                Err("Could not write to the macOS clipboard.".into())
+            }
+        }),
+    )
+    .await
+    .map_err(|_| "Copy to Clipboard timed out.".to_owned())?
 }
 
 #[tauri::command]

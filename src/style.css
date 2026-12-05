@@ -988,7 +988,8 @@ main:has(#proof-pane[hidden]) {
   overflow-wrap: anywhere;
   max-height: min(220px, 40dvh);
 }
-#proof-pane:has(#infoview[hidden]) #lean-context {
+#proof-pane:not(:has(> :is(#infoview, #infoview-sandbox):not([hidden])))
+  #lean-context {
   grid-row: 1 / -1;
   max-height: none;
   border-bottom: 0;
@@ -1032,6 +1033,29 @@ main:has(#proof-pane[hidden]) {
   overflow: auto;
   padding: 10px 12px;
   background: var(--canvas);
+}
+
+#infoview-sandbox {
+  grid-row: 2;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  border: 0;
+  background: var(--canvas);
+}
+
+#infoview-copy {
+  width: min(460px, calc(100vw - 48px));
+  color: var(--text);
+  background: var(--widget);
+  border: 1px solid var(--border);
+}
+#infoview-copy-preview {
+  max-height: 30dvh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 #infoview details[data-vscode-context] > summary {

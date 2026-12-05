@@ -25,7 +25,7 @@ function decodeError(error) {
 export function createInfoviewBridge(
   send,
   handlers = {},
-  { onFailure = () => {}, sendTimeout } = {},
+  { onFailure = () => {}, sendTimeout, requireCallId = false } = {},
 ) {
   let queue = Promise.resolve();
   let releaseDelivery;
@@ -79,7 +79,11 @@ export function createInfoviewBridge(
       return;
     const controller = new AbortController();
     try {
-      if (!Array.isArray(args) || !Object.hasOwn(handlers, method)) {
+      if (
+        !Array.isArray(args) ||
+        typeof method !== 'string' ||
+        !Object.hasOwn(handlers, method)
+      ) {
         throw new rpc.ResponseError(
           rpc.ErrorCodes.MethodNotFound,
           'Unsupported InfoView action.',
@@ -130,8 +134,9 @@ export function createInfoviewBridge(
     },
     receive(packet) {
       if (retired || !packet) return;
-      if (packet.kind === 'call') void handle(packet);
-      else if (packet.kind === 'cancel') running.get(packet.id)?.abort();
+      if (packet.kind === 'call') {
+        if (!requireCallId || packet.id !== undefined) void handle(packet);
+      } else if (packet.kind === 'cancel') running.get(packet.id)?.abort();
       else if (packet.kind === 'result') {
         const request = pending.get(packet.id);
         if (!request) return;

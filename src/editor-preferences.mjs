@@ -33,6 +33,7 @@ const infoviewLineSpacingFactors = {
 };
 const infoviewHostKeys = new Set([
   'autoOpen',
+  'enableWidgets',
   'fontFamily',
   'fontSize',
   'lineSpacing',
@@ -42,6 +43,7 @@ const isBoolean = (value) => typeof value === 'boolean';
 const infoviewValidators = new Map([
   ...infoviewGearFields.map((field) => [field, isBoolean]),
   ['autoOpen', isBoolean],
+  ['enableWidgets', isBoolean],
   [
     'fontFamily',
     (value) =>
@@ -80,6 +82,7 @@ const infoviewValidators = new Map([
 export function defaultInfoviewHostPreferences() {
   return {
     autoOpen: true,
+    enableWidgets: false,
     fontFamily: 'monospace',
     fontSize: 13,
     lineSpacing: 'default',

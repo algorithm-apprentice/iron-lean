@@ -820,16 +820,17 @@ async function verifyWindowIsolation(js, eventually) {
       invoke('search_loogle', {job: 1, query: 'Nat.add_comm'}),
       invoke('cancel_loogle_search', {job: 1}),
       invoke('open_loogle_doc', {module: 'Init.Data.Nat.Basic', name: 'Nat.add_comm'}),
+      invoke('copy_infoview_text', {text: 'not authorized'}),
       invoke('plugin:event|emit', {event: 'file-command', payload: 'lean-stop'}),
       invoke('plugin:event|emit_to', {target: {kind: 'Window', label: 'main'}, event: 'file-command', payload: 'lean-stop'}),
       invoke('plugin:event|unlisten', {event: 'unused-detached-test-event', eventId: 4294967295}),
       call('insertText', ['unrequested', 'above']),
     ].map(request => request.then(() => null, error => String(error))));`);
-  assert.equal(errors.length, 41);
-  for (const error of errors.slice(0, 37))
+  assert.equal(errors.length, 42);
+  for (const error of errors.slice(0, 38))
     assert.match(error, /only available in the main window/);
-  for (const error of errors.slice(37, 40)) assert.match(error, /not allowed/);
-  assert.match(errors[40], /Unsupported InfoView action/);
+  for (const error of errors.slice(38, 41)) assert.match(error, /not allowed/);
+  assert.match(errors[41], /Unsupported InfoView action/);
   await js(`window.blockedScripts = [];
     document.addEventListener('securitypolicyviolation', event => {
       if (event.violatedDirective.startsWith('script-src')) window.blockedScripts.push(event.blockedURI);

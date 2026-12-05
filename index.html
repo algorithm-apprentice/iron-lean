@@ -165,6 +165,7 @@
           </div>
           <h3 id="infoview-settings-heading">InfoView</h3>
           <label><input id="infoview-auto-open" type="checkbox"> Open InfoView automatically on launch</label>
+          <label><input id="infoview-enable-widgets" type="checkbox"> Enable ProofWidgets in an isolated view</label>
           <label>InfoView font family
             <select id="infoview-font-family">
               <option value="monospace">Monospace (default)</option>
@@ -241,6 +242,17 @@
           <button value="apply">Apply</button>
           <button value="reset" formnovalidate hidden>Reset Unsupported Preferences</button>
           <button value="cancel" formnovalidate autofocus>Cancel</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="infoview-copy" aria-labelledby="infoview-copy-title">
+      <form method="dialog">
+        <h2 id="infoview-copy-title">Copy from Lean InfoView?</h2>
+        <pre id="infoview-copy-preview"></pre>
+        <p id="infoview-copy-note" hidden></p>
+        <div class="settings-actions">
+          <button value="copy">Copy</button>
+          <button value="cancel" autofocus>Cancel</button>
         </div>
       </form>
     </dialog>
@@ -400,6 +412,7 @@
     <dialog id="workspace-edit-preview" aria-labelledby="workspace-edit-heading">
       <form method="dialog">
         <h2 id="workspace-edit-heading">Review Lean changes</h2>
+        <p id="widget-edit-note" hidden>A ProofWidget proposed these changes. Review them before applying.</p>
         <div id="workspace-edit-files" tabindex="0" aria-label="Affected files"></div>
         <p id="workspace-edit-scroll" hidden>Scroll to review all changes.</p>
         <div class="settings-actions">

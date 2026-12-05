@@ -15,6 +15,34 @@ const rendererEvents = [
   'requestedAction',
 ];
 
+export const infoviewServerNotifications = [
+  'textDocument/publishDiagnostics',
+  '$/lean/fileProgress',
+];
+export const infoviewClientNotifications = [
+  'textDocument/didChange',
+  'textDocument/didClose',
+];
+
+export const idleInfoview = bridgedInfoviewSink(
+  { notify() {} },
+  createInfoviewSubscriptions(),
+);
+
+export function bridgedInfoviewSink(bridge, subscriptions) {
+  return createInfoviewSink(
+    Object.fromEntries(
+      rendererEvents.map((method) => [
+        method,
+        (...args) => {
+          void bridge.notify(method, ...args);
+        },
+      ]),
+    ),
+    subscriptions,
+  );
+}
+
 export function createInfoviewSink(api, { server, client }) {
   let initialized = false;
   return {
@@ -85,6 +113,9 @@ export function afterInfoviewFrames(signal) {
 export function captureCommentInsertion() {
   let reservation;
   return {
+    get capturing() {
+      return reservation !== undefined;
+    },
     async dispatch(action) {
       const pending = {};
       reservation = pending;
@@ -109,9 +140,11 @@ export function createInfoviewHost(docked, host) {
   let mode = 'docked-visible';
   let visible = true;
   let epoch = 0;
+  let nextActivation = 0;
   let remote;
   let finishing;
   let frameOwner = new AbortController();
+  const dockedSink = () => host.dockedSink?.(mode) ?? docked;
 
   function changeRenderer() {
     frameOwner.abort();
@@ -139,6 +172,39 @@ export function createInfoviewHost(docked, host) {
     }
   }
 
+  async function activateRemote(candidate) {
+    if (!host.activateRemote) return host.replay(candidate.sink);
+    candidate.activation?.abort();
+    const activation = new AbortController();
+    candidate.activation = activation;
+    candidate.activating = true;
+    candidate.sink = idleInfoview;
+    host.changed();
+    const signal = AbortSignal.any([
+      activation.signal,
+      AbortSignal.timeout(7_000),
+    ]);
+    try {
+      await host.activateRemote(candidate.bridge, ++nextActivation, signal);
+      if (remote !== candidate || candidate.activation !== activation) return;
+      candidate.sink = bridgedInfoviewSink(candidate.bridge, {
+        server: {
+          has: (method) => infoviewServerNotifications.includes(method),
+        },
+        client: {
+          has: (method) => infoviewClientNotifications.includes(method),
+        },
+      });
+      candidate.activating = false;
+      host.changed();
+      await host.replay(candidate.sink);
+    } catch (error) {
+      if (remote !== candidate || candidate.activation !== activation) return;
+      host.report(error);
+      await attach(false);
+    }
+  }
+
   function cancelOpening(alreadyClosed = false) {
     if (mode !== 'detaching') return;
     const candidate = remote;
@@ -154,17 +220,19 @@ export function createInfoviewHost(docked, host) {
     if (mode !== 'detached') return;
     const candidate = remote;
     remote = undefined;
+    candidate.activation?.abort();
     candidate.bridge.retire();
     changeRenderer();
     change('reattaching', false);
     finishing = (async () => {
       const close = alreadyClosed ? undefined : closeWindow(candidate);
+      await close;
       try {
-        await host.replay(docked);
+        const sink = dockedSink();
+        if (sink !== idleInfoview) await host.replay(sink);
       } catch (error) {
         host.report(error);
       }
-      await close;
       showDocked(show);
       if (focus) await host.focusDocked?.(show);
     })().catch(host.report);
@@ -176,7 +244,11 @@ export function createInfoviewHost(docked, host) {
       return mode;
     },
     get pending() {
-      return mode === 'detaching' || mode === 'reattaching';
+      return (
+        mode === 'detaching' ||
+        mode === 'reattaching' ||
+        Boolean(remote?.activating)
+      );
     },
     get visible() {
       return visible;
@@ -185,7 +257,7 @@ export function createInfoviewHost(docked, host) {
       return mode === 'detached';
     },
     get sink() {
-      return mode === 'detached' ? remote.sink : docked;
+      return mode === 'detached' ? remote.sink : dockedSink();
     },
     get frameSignal() {
       return frameOwner.signal;
@@ -218,18 +290,8 @@ export function createInfoviewHost(docked, host) {
         },
       );
       candidate.bridge = bridge;
-      candidate.sink = createInfoviewSink(
-        Object.fromEntries(
-          rendererEvents.map((method) => [
-            method,
-            (...args) => {
-              // Renderer delivery must not enter the Lean synchronization or stop deadline.
-              void bridge.notify(method, ...args);
-            },
-          ]),
-        ),
-        subscriptions,
-      );
+      // Renderer delivery must not enter the Lean synchronization or stop deadline.
+      candidate.sink = bridgedInfoviewSink(bridge, subscriptions);
       remote = candidate;
       const priorVisibility = visible;
       change('detaching', visible);
@@ -246,9 +308,15 @@ export function createInfoviewHost(docked, host) {
           cancellation.promise,
         ]);
         if (remote !== candidate) return;
-        host.suspendDocked(docked);
+        host.suspendDocked(dockedSink());
         changeRenderer();
-        await change('detached', false, () => host.replay(candidate.sink));
+        if (host.activateRemote) {
+          mode = 'detached';
+          visible = false;
+          await activateRemote(candidate);
+        } else {
+          await change('detached', false, () => host.replay(candidate.sink));
+        }
         if (isActive()) await host.focus(candidate.epoch);
       } catch (error) {
         if (remote !== candidate) return;
@@ -276,6 +344,11 @@ export function createInfoviewHost(docked, host) {
     },
     notify(method, ...args) {
       return remote?.bridge.notify(method, ...args);
+    },
+    refreshRemote() {
+      if (mode !== 'detached') return;
+      changeRenderer();
+      return activateRemote(remote);
     },
     call(method, args, timeout) {
       return remote?.bridge.call(method, args, AbortSignal.timeout(timeout));

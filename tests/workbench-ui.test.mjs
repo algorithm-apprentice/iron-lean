@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
@@ -60,6 +61,40 @@ test('exposes labeled InfoView auto-open and typography controls in Lean Setting
     html,
     /<label>InfoView line spacing[\s\S]*?<select id="infoview-line-spacing">[\s\S]*?<option value="compact">Compact<\/option>[\s\S]*?<option value="default">Default<\/option>[\s\S]*?<option value="relaxed">Relaxed<\/option>/,
   );
+});
+
+test('offers opt-in widgets without opening the workbench script policy', async () => {
+  assert.match(
+    html,
+    /<label><input id="infoview-enable-widgets" type="checkbox"> Enable ProofWidgets in an isolated view<\/label>/,
+  );
+  const { app } = JSON.parse(
+    await readFile(
+      new URL('../src-tauri/tauri.conf.json', import.meta.url),
+      'utf8',
+    ),
+  );
+  const directives = app.security.csp.split(';').map((part) => part.trim());
+  assert.deepEqual(
+    directives.filter((directive) => directive.startsWith('script-src')),
+    ["script-src 'self'"],
+  );
+  assert.ok(directives.includes('frame-src iron-lean-widget://localhost'));
+});
+
+test('the widget import map is authorized by its exact CSP hash', async () => {
+  const [document, protocol] = await Promise.all([
+    readFile(new URL('../src/widget-sandbox.html', import.meta.url), 'utf8'),
+    readFile(
+      new URL('../src-tauri/src/widget_runtime.rs', import.meta.url),
+      'utf8',
+    ),
+  ]);
+  const [, imports] = document.match(
+    /<script type="importmap">([\s\S]*?)<\/script>/,
+  );
+  const hash = createHash('sha256').update(imports).digest('base64');
+  assert.ok(protocol.includes(`'sha256-${hash}'`));
 });
 
 test('exposes labeled Lean Server controls in Lean Settings', () => {

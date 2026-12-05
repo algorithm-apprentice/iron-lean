@@ -101,6 +101,7 @@ export function bindEditorSettings(
     const defaults = infoviewDefaults();
     const draft = {
       autoOpen: infoviewField('auto-open').checked,
+      enableWidgets: infoviewField('enable-widgets').checked,
       fontFamily: infoviewField('font-family').value,
       fontSize: infoviewField('font-size').valueAsNumber,
       lineSpacing: infoviewField('line-spacing').value,
@@ -307,6 +308,7 @@ export function bindEditorSettings(
         proof.unsolvedDarkColor ?? '';
       const infoview = { ...infoviewDefaults(), ...current.infoview };
       infoviewField('auto-open').checked = infoview.autoOpen;
+      infoviewField('enable-widgets').checked = infoview.enableWidgets;
       infoviewField('font-family').value = infoview.fontFamily;
       infoviewField('font-size').value = infoview.fontSize;
       infoviewField('line-spacing').value = infoview.lineSpacing;

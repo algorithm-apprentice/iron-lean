@@ -108,21 +108,140 @@ test('a background goal uses its own worker and cannot publish as the cursor goa
   }
 });
 
-async function connectedEditor(context, host) {
+async function connectedEditor(context, host, options) {
   const worker = {};
-  const editor = createEditorApi(context, {
-    workerForUri: () => worker,
-    isSynchronized: () => true,
-    isValidPosition: () => true,
-    ...host,
-    request: (method, params) =>
-      method === '$/lean/rpc/connect'
-        ? { sessionId: 'server-id' }
-        : host.request(method, params),
-  });
+  const editor = createEditorApi(
+    context,
+    {
+      workerForUri: () => worker,
+      isSynchronized: () => true,
+      isValidPosition: () => true,
+      ...host,
+      request: (method, params) =>
+        method === '$/lean/rpc/connect'
+          ? { sessionId: 'server-id' }
+          : host.request(method, params),
+    },
+    options,
+  );
   const sessionId = await editor.api.createRpcSession(uri);
   return { ...editor, sessionId };
 }
+
+test('only a current isolated renderer can request source and custom Lean RPC', async (t) => {
+  const context = new ProofContext();
+  const position = { line: 0, character: 0 };
+  const messagePosition = { uri, line: 8, character: 2 };
+  const hold = Promise.withResolvers();
+  let current = true;
+  let forwarded = 0;
+  let source = 'export default function Widget() {}';
+  const host = {
+    isValidPosition: (_, pos) => pos.line <= 8,
+    request: (_, params) => {
+      forwarded++;
+      assert.equal(params.sessionId, 'server-id');
+      if (params.method === 'Lean.Widget.getWidgetSource')
+        return { sourcetext: source };
+      return hold.promise;
+    },
+  };
+  const isolated = await connectedEditor(context, host, {
+    widgetsCurrent: () => current,
+  });
+  const direct = await connectedEditor(context, host);
+  t.after(isolated.reset);
+  t.after(direct.reset);
+  const rpc = (editor, method, params, outer = '$/lean/rpc/call') =>
+    editor.api.sendClientRequest(uri, outer, {
+      textDocument: { uri },
+      position,
+      sessionId: editor.sessionId,
+      method,
+      params,
+    });
+  const getSource = 'Lean.Widget.getWidgetSource';
+  const args = { hash: '18446744073709551615', pos: messagePosition };
+  await assert.rejects(rpc(direct, getSource, args), { code: -32600 });
+  await assert.rejects(rpc(direct, 'Test.echo', null), { code: -32601 });
+  await assert.rejects(rpc(isolated, undefined, null), { code: -32601 });
+  await assert.rejects(
+    rpc(isolated, 'Test.echo', {}, 'workspace/executeCommand'),
+    {
+      code: -32601,
+    },
+  );
+  await assert.rejects(
+    rpc(isolated, getSource, { ...args, hash: '18446744073709551616' }),
+    {
+      code: -32602,
+    },
+  );
+  await assert.rejects(
+    rpc(isolated, getSource, {
+      ...args,
+      pos: { ...messagePosition, uri: 'file:///other.lean' },
+    }),
+    {
+      code: -32602,
+    },
+  );
+  await assert.rejects(rpc(isolated, 'Test.echo', 'é'.repeat(1 << 20)), {
+    code: -32602,
+  });
+  await assert.rejects(rpc(isolated, 'Test.echo', { invalid: 1n }), {
+    code: -32602,
+  });
+  assert.equal(forwarded, 0);
+  assert.deepEqual(await rpc(isolated, getSource, args), {
+    sourcetext: source,
+  });
+  source = 'é'.repeat((2 << 20) + 1);
+  await assert.rejects(rpc(isolated, getSource, args), /size limit/i);
+  const pending = rpc(isolated, 'Test.echo', null);
+  current = false;
+  hold.resolve({ value: 42 });
+  await assert.rejects(pending, { code: -32801 });
+});
+
+test('isolated view state is bounded, copied, and cleared with its workspace', async () => {
+  const { api, clearState } = createEditorApi(
+    new ProofContext(),
+    {},
+    {
+      widgetsCurrent: () => true,
+    },
+  );
+  const value = { items: ['kept'] };
+  await api.savePersistentState('workspace', 'a', value);
+  value.items[0] = 'changed';
+  const copy = await api.readPersistentState('workspace', 'a');
+  assert.deepEqual(copy, { value: { items: ['kept'] } });
+  copy.value.items.length = 0;
+  assert.deepEqual(await api.readPersistentState('workspace', 'a'), {
+    value: { items: ['kept'] },
+  });
+  for (let index = 1; index < 128; index++) {
+    await api.savePersistentState('workspace', String(index), index);
+  }
+  await assert.rejects(
+    api.savePersistentState('workspace', 'extra', 1),
+    /too many/,
+  );
+  await api.savePersistentState('workspace', 'a', 'updated');
+  await api.savePersistentState('infoview', 'a', 'other container');
+  await assert.rejects(
+    api.savePersistentState('infoview', 'big', 'é'.repeat(32_768)),
+    /size limit/,
+  );
+  await assert.rejects(
+    api.savePersistentState('infoview', 'undefined', undefined),
+    /size limit/,
+  );
+  clearState();
+  assert.equal(await api.readPersistentState('infoview', 'a'), undefined);
+  assert.equal(await api.readPersistentState('workspace', 'a'), undefined);
+});
 
 test('a replaced worker cannot inherit a renderer handle, release, or keepalive', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval'] });

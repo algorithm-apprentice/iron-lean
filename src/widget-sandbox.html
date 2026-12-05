@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Lean InfoView</title>
+    <script type="importmap">{"imports":{"@leanprover/infoview":"iron-lean-widget://localhost/vendor/infoview.js","react":"iron-lean-widget://localhost/vendor/react.js","react-dom":"iron-lean-widget://localhost/vendor/react-dom.js","react/jsx-runtime":"iron-lean-widget://localhost/vendor/react-jsx-runtime.js"}}</script>
+    <link rel="stylesheet" href="/index.css">
+    <link rel="stylesheet" href="/workbench.css">
+  </head>
+  <body class="infoview-window">
+    <aside id="proof-pane" aria-label="Lean InfoView">
+      <div id="infoview" tabindex="-1"></div>
+    </aside>
+    <div id="infoview-context-menu" role="menu" aria-label="InfoView actions" hidden></div>
+    <script type="module" src="/sandbox.js"></script>
+  </body>
+</html>

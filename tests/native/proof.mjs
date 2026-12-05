@@ -80,6 +80,7 @@ import {
   createUpdateDependencyFixture,
   verifyUpdateDependency,
 } from './update-dependency.mjs';
+import { verifyWidgets } from './widgets.mjs';
 
 const binary = fileURLToPath(
   new URL('../../src-tauri/target/debug/iron-lean', import.meta.url),
@@ -115,6 +116,11 @@ const setupDiagnosticsOnly = process.argv.includes('--setup-diagnostics');
 const elanManagerOnly = process.argv.includes('--elan-manager');
 const systemSetupOnly = process.argv.includes('--system-setup');
 const loogleOnly = process.argv.includes('--loogle');
+const widgetsAtStartup = process.argv.find((arg) =>
+  ['--widgets-start-visible', '--widgets-start-hidden'].includes(arg),
+);
+const widgetsOnly =
+  process.argv.includes('--widgets') || Boolean(widgetsAtStartup);
 const standaloneFilesOnly =
   process.argv.includes('--standalone-files') ||
   process.argv.includes('--standalone-picker-ax');
@@ -213,10 +219,27 @@ let terminalFixture;
 let elanManagerFixture;
 let systemSetupFixture;
 let loogleServer;
+let widgetReplacement;
 if (!mathlib) {
   await mkdir(project);
   for (const file of ['lean-toolchain', 'lakefile.toml', 'Proof.lean']) {
     await copyFile(join(fixture, file), join(project, file));
+  }
+  if (widgetsOnly) {
+    await copyFile(
+      join(fixture, 'WidgetProof.lean'),
+      join(project, 'Proof.lean'),
+    );
+    await writeFile(
+      join(project, 'Other.lean'),
+      'def widgetOther : Nat := 7\n',
+    );
+    if (!widgetsAtStartup) {
+      widgetReplacement = join(sandbox, 'Replacement widget workspace');
+      await mkdir(widgetReplacement);
+      for (const file of ['lean-toolchain', 'lakefile.toml', 'Proof.lean'])
+        await copyFile(join(project, file), join(widgetReplacement, file));
+    }
   }
   if (nestedProjectsOnly) await createNestedProjectFixture(project);
   if (standaloneFilesOnly)
@@ -443,6 +466,21 @@ if (
 }
 const prefsHome = process.env.IRON_LEAN_PREFS_HOME || join(sandbox, 'settings');
 const prefsFile = join(prefsHome, 'preferences.json');
+if (widgetsAtStartup) {
+  await mkdir(prefsHome, { recursive: true });
+  await writeFile(
+    prefsFile,
+    JSON.stringify({
+      version: 1,
+      unicode: defaultUnicodePreferences(),
+      infoview: {
+        enableWidgets: true,
+        autoOpen: widgetsAtStartup === '--widgets-start-visible',
+      },
+    }),
+    { flag: 'wx' },
+  );
+}
 const settingsMode = process.argv.find((argument) =>
   argument.startsWith('--unicode-settings-'),
 );
@@ -1605,6 +1643,21 @@ try {
       eventually,
       clickFile,
       mockServer: loogleServer,
+    });
+  } else if (widgetsOnly) {
+    await verifyWidgets({
+      js,
+      start,
+      dispatch,
+      eventually,
+      project,
+      source,
+      capture,
+      clickFile,
+      startup: widgetsAtStartup,
+      prefsFile,
+      replacement: widgetReplacement,
+      wd: (path, data) => webdriver(`/session/${session}${path}`, data),
     });
   } else if (terminalOnly) {
     await verifyProjectTerminal({

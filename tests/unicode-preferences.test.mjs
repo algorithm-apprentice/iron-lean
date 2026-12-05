@@ -171,6 +171,7 @@ test('the InfoView gear cannot change rendering preferences submitted in a full 
       debounceTime: 999,
       expectedTypeVisibility: 'Hidden',
       autoOpen: false,
+      enableWidgets: true,
       fontFamily: 'serif',
       fontSize: 18,
       lineSpacing: 'relaxed',
@@ -187,6 +188,7 @@ test('validates 2E.2 InfoView auto-open and typography preferences, legacy recor
 
   assert.deepEqual(defaultInfoviewHostPreferences(), {
     autoOpen: true,
+    enableWidgets: false,
     fontFamily: 'monospace',
     fontSize: 13,
     lineSpacing: 'default',
@@ -225,6 +227,7 @@ test('validates 2E.2 InfoView auto-open and typography preferences, legacy recor
   // Invalid persisted / programmatic values and unknown keys alongside valid 2E.2 fields.
   for (const invalid of [
     { autoOpen: 'false' },
+    { enableWidgets: 'true' },
     { autoOpen: null },
     { fontFamily: 'default' },
     { fontFamily: 'comic-sans' },
@@ -243,6 +246,7 @@ test('validates 2E.2 InfoView auto-open and typography preferences, legacy recor
   ]) {
     assert.throws(() => parse(invalid), /InfoView/);
   }
+  assert.deepEqual(parse({ enableWidgets: true }), { enableWidgets: true });
   for (const nonJson of [
     Number.NaN,
     Number.POSITIVE_INFINITY,
