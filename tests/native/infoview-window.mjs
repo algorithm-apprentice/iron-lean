@@ -795,16 +795,26 @@ async function verifyWindowIsolation(js, eventually) {
       invoke('cancel_lake_job', {job: 1}),
       invoke('read_lake_manifest', {id: 1}),
       invoke('inspect_dependency_toolchain', {id: 1, package: 'mathlib'}),
+      invoke('grant_workspace_trust', {id: 1}),
+      invoke('begin_workspace_cutover', {id: 2, previous: 1, expectedTerminal: null}),
+      invoke('begin_close_cutover', {previous: 1, expectedTerminal: null}),
+      invoke('release_workspace_cutover', {lease: 1}),
+      invoke('finalize_workbench_close', {lease: 1}),
+      invoke('start_terminal', {id: 1, size: {cols: 80, rows: 20}, envPathExtensions: [], events: '__CHANNEL__:0'}),
+      invoke('terminal_input', {terminal: 1, text: 'hi'}),
+      invoke('terminal_ack', {terminal: 1, sequence: 1}),
+      invoke('terminal_resize', {terminal: 1, size: {cols: 80, rows: 20}}),
+      invoke('stop_terminal', {terminal: 1}),
       invoke('plugin:event|emit', {event: 'file-command', payload: 'lean-stop'}),
       invoke('plugin:event|emit_to', {target: {kind: 'Window', label: 'main'}, event: 'file-command', payload: 'lean-stop'}),
       invoke('plugin:event|unlisten', {event: 'unused-detached-test-event', eventId: 4294967295}),
       call('insertText', ['unrequested', 'above']),
     ].map(request => request.then(() => null, error => String(error))));`);
-  assert.equal(errors.length, 16);
-  for (const error of errors.slice(0, 12))
+  assert.equal(errors.length, 26);
+  for (const error of errors.slice(0, 22))
     assert.match(error, /only available in the main window/);
-  for (const error of errors.slice(12, 15)) assert.match(error, /not allowed/);
-  assert.match(errors[15], /Unsupported InfoView action/);
+  for (const error of errors.slice(22, 25)) assert.match(error, /not allowed/);
+  assert.match(errors[25], /Unsupported InfoView action/);
   await js(`window.blockedScripts = [];
     document.addEventListener('securitypolicyviolation', event => {
       if (event.violatedDirective.startsWith('script-src')) window.blockedScripts.push(event.blockedURI);

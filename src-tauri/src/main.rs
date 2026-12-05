@@ -1,5 +1,6 @@
 mod infoview_window;
 mod module_name;
+mod quit;
 
 use block2::RcBlock;
 use infoview_window::{
@@ -27,6 +28,10 @@ use iron_lean::{
         MAX_RELEASE_CATALOG_BYTES,
     },
     startup_log::read_startup_log,
+    terminal::{
+        resolve_shell, run_pty, terminal_path, wait_cleanup, Cleanup, Pty, TerminalEvent,
+        TerminalObservation, TerminalOwner, TerminalSize, INPUT_CHUNK_MAX,
+    },
     validate_server_options,
     workspace::{
         CloneError, CloneProject, Configuration, FileChange, FileOutcome, LeanFileSelection,
@@ -49,7 +54,10 @@ use std::{
     collections::{BTreeMap, HashSet},
     env,
     io::{self, BufReader},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -118,11 +126,29 @@ fn save_preferences(
         .map_err(|error| error.to_string())
 }
 
+enum Cutover {
+    Replace {
+        lease: u64,
+        previous: Option<u32>,
+        candidate: u32,
+    },
+    Close {
+        lease: u64,
+        previous: Option<u32>,
+    },
+    Sealed,
+}
+
 #[derive(Default)]
 struct Projects {
     next_id: u32,
+    next_lease: u64,
+    next_terminal_id: u64,
     active: Option<(u32, Workspace)>,
+    trusted: Option<u32>,
     candidate: Option<WorkspaceCandidate>,
+    cutover: Option<Cutover>,
+    terminal: Option<TerminalOwner>,
 }
 
 #[derive(Deserialize)]
@@ -164,11 +190,32 @@ impl Projects {
             .ok_or_else(|| "The project is no longer active.".into())
     }
 
+    fn require_open(&self) -> Result<()> {
+        if self.cutover.is_some() {
+            return Err("The workspace is changing or closing.".into());
+        }
+        Ok(())
+    }
+
+    fn require_trusted(&self, id: u32) -> Result<&Workspace> {
+        self.require_open()?;
+        let workspace = self.active(id)?;
+        if self.trusted != Some(id) {
+            return Err("Trust this workspace before running project tools or a terminal.".into());
+        }
+        Ok(workspace)
+    }
+
+    fn terminal_id(&self) -> Option<u64> {
+        self.terminal.as_ref().map(|owner| owner.id)
+    }
+
     fn prepare(
         &mut self,
         workspace: Workspace,
         origin: CandidateOrigin,
     ) -> Result<WorkspaceOpening> {
+        self.require_open()?;
         self.next_id += 1;
         let id = self.next_id;
         let project = Project {
@@ -348,23 +395,100 @@ async fn prepare_workspace(
 }
 
 #[tauri::command]
-async fn validate_workspace_candidate(
+async fn grant_workspace_trust(
     window: WebviewWindow,
     id: u32,
-    previous: Option<u32>,
     workspaces: State<'_, Workspaces>,
 ) -> Result<()> {
     require_main_window(window.label())?;
     let workspaces = Arc::clone(&workspaces.0);
     tauri::async_runtime::spawn_blocking(move || {
-        workspaces
-            .lock()
-            .map_err(|error| error.to_string())?
-            .validate_candidate(id, previous)
-            .map(|_| ())
+        let mut state = workspaces.lock().map_err(|error| error.to_string())?;
+        state.require_open()?;
+        state
+            .active(id)?
+            .verify_ownership()
+            .map_err(|error| error.to_string())?;
+        state.trusted = Some(id);
+        Ok(())
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn begin_workspace_cutover(
+    window: WebviewWindow,
+    id: u32,
+    previous: Option<u32>,
+    expected_terminal: Option<u64>,
+    workspaces: State<'_, Workspaces>,
+) -> Result<u64> {
+    require_main_window(window.label())?;
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut state = workspaces.lock().map_err(|error| error.to_string())?;
+        state.require_open()?;
+        state.validate_candidate(id, previous)?;
+        if state.terminal_id() != expected_terminal {
+            return Err("Terminal state changed before switching workspaces. Try again.".into());
+        }
+        state.next_lease += 1;
+        let lease = state.next_lease;
+        state.cutover = Some(Cutover::Replace {
+            lease,
+            previous,
+            candidate: id,
+        });
+        Ok(lease)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn begin_close_cutover(
+    window: WebviewWindow,
+    previous: Option<u32>,
+    expected_terminal: Option<u64>,
+    workspaces: State<'_, Workspaces>,
+) -> Result<u64> {
+    require_main_window(window.label())?;
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut state = workspaces.lock().map_err(|error| error.to_string())?;
+        state.require_open()?;
+        if state.active_id() != previous {
+            return Err("The active project changed before closing. Try again.".into());
+        }
+        if state.terminal_id() != expected_terminal {
+            return Err("Terminal state changed before closing. Try again.".into());
+        }
+        state.next_lease += 1;
+        let lease = state.next_lease;
+        state.cutover = Some(Cutover::Close { lease, previous });
+        Ok(lease)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn release_workspace_cutover(
+    window: WebviewWindow,
+    lease: u64,
+    workspaces: State<'_, Workspaces>,
+) -> Result<()> {
+    require_main_window(window.label())?;
+    let mut state = workspaces.0.lock().map_err(|error| error.to_string())?;
+    if matches!(
+        state.cutover,
+        Some(Cutover::Replace { lease: current, .. } | Cutover::Close { lease: current, .. })
+            if current == lease
+    ) {
+        state.cutover = None;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -372,21 +496,275 @@ async fn commit_workspace(
     window: WebviewWindow,
     id: u32,
     previous: Option<u32>,
+    lease: u64,
     workspaces: State<'_, Workspaces>,
 ) -> Result<Option<Snapshot>> {
     require_main_window(window.label())?;
     let workspaces = Arc::clone(&workspaces.0);
     tauri::async_runtime::spawn_blocking(move || {
         let mut state = workspaces.lock().map_err(|error| error.to_string())?;
+        if !matches!(
+            state.cutover,
+            Some(Cutover::Replace {
+                lease: current,
+                previous: expected_previous,
+                candidate,
+            }) if current == lease && expected_previous == previous && candidate == id
+        ) {
+            return Err("The workspace change fence is no longer active.".into());
+        }
+        if state.terminal.is_some() {
+            return Err("Close the active terminal before switching workspaces.".into());
+        }
         let snapshot = state.validate_candidate(id, previous)?;
         state.active = state
             .candidate
             .take()
             .map(|candidate| (candidate.id, candidate.workspace));
+        state.trusted = None;
+        state.cutover = None;
         Ok(snapshot)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn finalize_workbench_close(
+    window: WebviewWindow,
+    app: AppHandle,
+    lease: u64,
+    workspaces: State<'_, Workspaces>,
+) -> Result<()> {
+    require_main_window(window.label())?;
+    {
+        let mut state = workspaces.0.lock().map_err(|error| error.to_string())?;
+        if !matches!(
+            state.cutover,
+            Some(Cutover::Close {
+                lease: current,
+                previous: expected_previous,
+            }) if current == lease && expected_previous == state.active_id()
+        ) {
+            return Err("The workbench close fence is no longer active.".into());
+        }
+        if state.terminal.is_some() {
+            return Err("Close the active terminal before closing Iron Lean.".into());
+        }
+        state.cutover = Some(Cutover::Sealed);
+    }
+    let _ = destroy_infoview(&app);
+    if let Err(error) = window.destroy() {
+        if let Ok(mut state) = workspaces.0.lock() {
+            if matches!(state.cutover, Some(Cutover::Sealed)) {
+                state.cutover = None;
+            }
+        }
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_terminal(
+    window: WebviewWindow,
+    id: u32,
+    size: TerminalSize,
+    env_path_extensions: Vec<String>,
+    events: Channel<TerminalEvent>,
+    workspaces: State<'_, Workspaces>,
+) -> Result<u64> {
+    require_main_window(window.label())?;
+    let size = size.validate()?;
+    let (shell_path, shell_args) = resolve_shell(env::var_os("SHELL").as_deref());
+    let path_env = terminal_path(
+        env::var_os("ELAN_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+        env::var_os("PATH").as_deref(),
+        &env_path_extensions,
+    )
+    .map_err(|error| error.to_string())?;
+
+    let (terminal_id, pty, streams) = {
+        let mut state = workspaces.0.lock().map_err(|error| error.to_string())?;
+        let workspace = state.require_trusted(id)?;
+        if !workspace.is_lake_project() {
+            return Err("The project terminal requires a Lake project.".into());
+        }
+        if state.terminal.is_some() {
+            return Err("Close the active terminal before starting another.".into());
+        }
+        workspace.verify_root().map_err(|error| error.to_string())?;
+        let cwd = workspace
+            .anchor_clone()
+            .map_err(|error| error.to_string())?;
+        let mut command = tokio::process::Command::new(&shell_path);
+        command.args(shell_args);
+        if let Some(path) = path_env {
+            command.env("PATH", path);
+        }
+        let pty = Pty::spawn_in_dir(&mut command, cwd, size)?;
+        state.next_terminal_id += 1;
+        let terminal_id = state.next_terminal_id;
+        let master_fd = pty.master.get_ref().as_raw_fd();
+        let group = Arc::clone(&pty.child.group);
+        let (owner, streams) = TerminalOwner::new(terminal_id, size, master_fd, group);
+        state.terminal = Some(owner);
+        (terminal_id, pty, streams)
+    };
+
+    let ws_arc = Arc::clone(&workspaces.0);
+    let events_for_run = events.clone();
+    tauri::async_runtime::spawn(async move {
+        let ws_publish = Arc::clone(&ws_arc);
+        let events_publish = events_for_run.clone();
+        let reason = run_pty(
+            terminal_id,
+            pty,
+            streams,
+            move |event| events_for_run.send(event).is_ok(),
+            move |status| {
+                let reason = match &status {
+                    Cleanup::Retiring => "Retiring terminal processes…".to_owned(),
+                    Cleanup::Unconfirmed { reason, .. } => reason.clone(),
+                    _ => return,
+                };
+                if let Ok(state) = ws_publish.lock() {
+                    if let Some(owner) = state.terminal.as_ref().filter(|o| o.id == terminal_id) {
+                        owner.done.send_replace(status);
+                    }
+                }
+                let _ = events_publish.send(TerminalEvent::Cleanup {
+                    id: terminal_id,
+                    reason,
+                });
+            },
+        )
+        .await;
+        if let Ok(mut state) = ws_arc.lock() {
+            if state
+                .terminal
+                .as_ref()
+                .is_some_and(|owner| owner.id == terminal_id)
+            {
+                let owner = state.terminal.take().unwrap();
+                owner.done.send_replace(Cleanup::Retired);
+            }
+        }
+        let _ = events.send(TerminalEvent::Closed {
+            id: terminal_id,
+            reason,
+        });
+    });
+
+    Ok(terminal_id)
+}
+
+#[tauri::command]
+fn terminal_input(
+    window: WebviewWindow,
+    terminal: u64,
+    text: String,
+    workspaces: State<'_, Workspaces>,
+) -> Result<()> {
+    require_main_window(window.label())?;
+    if text.len() > INPUT_CHUNK_MAX {
+        return Err("The terminal input chunk exceeds its limit.".into());
+    }
+    let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+    let owner = state
+        .terminal
+        .as_ref()
+        .filter(|owner| owner.id == terminal)
+        .ok_or("This terminal is no longer active.")?;
+    if *owner.done.borrow() != Cleanup::Live {
+        return Err("The terminal is retiring and no longer accepts input.".into());
+    }
+    owner
+        .input
+        .try_send(text.into_bytes())
+        .map_err(|_| "The terminal input queue is full or closed.".into())
+}
+
+#[tauri::command]
+fn terminal_ack(
+    window: WebviewWindow,
+    terminal: u64,
+    sequence: u64,
+    workspaces: State<'_, Workspaces>,
+) -> Result<()> {
+    require_main_window(window.label())?;
+    let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+    if let Some(owner) = state.terminal.as_ref().filter(|owner| owner.id == terminal) {
+        owner.acknowledge(sequence);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn terminal_resize(
+    window: WebviewWindow,
+    terminal: u64,
+    size: TerminalSize,
+    workspaces: State<'_, Workspaces>,
+) -> Result<()> {
+    require_main_window(window.label())?;
+    let size = size.validate()?;
+    let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+    let owner = state
+        .terminal
+        .as_ref()
+        .filter(|owner| owner.id == terminal)
+        .ok_or("This terminal is no longer active.")?;
+    owner.size.send_replace(size);
+    Ok(())
+}
+
+#[tauri::command]
+async fn stop_terminal(
+    window: WebviewWindow,
+    terminal: u64,
+    workspaces: State<'_, Workspaces>,
+) -> Result<()> {
+    require_main_window(window.label())?;
+    let done = {
+        let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+        state
+            .terminal
+            .as_ref()
+            .filter(|owner| owner.id == terminal)
+            .map(TerminalOwner::request_stop)
+    };
+    wait_cleanup(done).await
+}
+
+#[tauri::command]
+fn test_terminal_observation(
+    window: WebviewWindow,
+    workspaces: State<'_, Workspaces>,
+) -> Result<Option<TerminalObservation>> {
+    require_main_window(window.label())?;
+    if !cfg!(feature = "e2e") {
+        return Err("The native test driver is unavailable.".into());
+    }
+    let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+    Ok(state.terminal.as_ref().map(|owner| {
+        owner
+            .observed
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }))
+}
+
+#[tauri::command]
+fn test_appkit_quit(window: WebviewWindow) -> Result<()> {
+    require_main_window(window.label())?;
+    if !cfg!(feature = "e2e") {
+        return Err("The native test driver is unavailable.".into());
+    }
+    quit::request_termination();
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -754,7 +1132,7 @@ async fn preflight_lake_project(
     tauri::async_runtime::spawn_blocking(move || {
         let (root, pin) = {
             let state = workspaces.lock().map_err(|error| error.to_string())?;
-            let project = state.active(id)?;
+            let project = state.require_trusted(id)?;
             if !project.is_lake_project() {
                 return Err("This operation requires a Lake project.".into());
             }
@@ -777,7 +1155,7 @@ async fn preflight_lake_project(
         let toolchain = preflight(&elan, &root, pin.as_ref(), &env_path_extensions)?;
         {
             let state = workspaces.lock().map_err(|error| error.to_string())?;
-            let project = state.active(id)?;
+            let project = state.require_trusted(id)?;
             verify_launch_pin(project, pin.as_ref())?;
             if let Some(uris) = &uris {
                 resolve_cache_file_paths(project, uris).map_err(|error| error.to_string())?;
@@ -824,6 +1202,10 @@ async fn run_lake_job(
 ) -> Result<LakeJobResult> {
     require_main_window(window.label())?;
     validate_server_options(&[], &env_path_extensions).map_err(|error| error.to_string())?;
+    {
+        let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+        state.require_trusted(id)?;
+    }
     let lease = match lake_jobs.0.reserve_checked(job) {
         Ok(lease) => lease,
         Err(ReserveError::Cancelled) => return Ok(LakeJobResult::Cancelled),
@@ -846,7 +1228,7 @@ async fn run_lake_job(
                 let state = workspaces_for_prep
                     .lock()
                     .map_err(|error| error.to_string())?;
-                let project = state.active(id)?;
+                let project = state.require_trusted(id)?;
                 if !project.is_lake_project() {
                     return Err("This operation requires a Lake project.".into());
                 }
@@ -910,7 +1292,7 @@ async fn run_lake_job(
     // immediately wrapped in AttachedLakeChild and attached to LakeJobState.
     let attached = {
         let state = workspaces.0.lock().map_err(|error| error.to_string())?;
-        let project = state.active(id)?;
+        let project = state.require_trusted(id)?;
         if lease.is_cancelled() {
             None
         } else {
@@ -1360,7 +1742,7 @@ async fn install_toolchain(
     tauri::async_runtime::spawn_blocking(move || {
         let (root, pin) = {
             let state = workspaces.lock().map_err(|error| error.to_string())?;
-            let project = state.active(id)?;
+            let project = state.require_trusted(id)?;
             (
                 project.root().to_path_buf(),
                 project.toolchain_pin().map_err(|error| error.to_string())?,
@@ -1386,7 +1768,7 @@ async fn install_toolchain(
         }
         let child = {
             let state = workspaces.lock().map_err(|error| error.to_string())?;
-            verify_launch_pin(state.active(id)?, pin.as_ref())?;
+            verify_launch_pin(state.require_trusted(id)?, pin.as_ref())?;
             command
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1489,6 +1871,10 @@ async fn start_lean(
     } = options;
     validate_server_options(&server_args, &env_path_extensions)
         .map_err(|error| error.to_string())?;
+    {
+        let state = workspaces.0.lock().map_err(|error| error.to_string())?;
+        state.require_trusted(id)?;
+    }
     if !slot
         .0
         .lock()
@@ -1502,7 +1888,7 @@ async fn start_lean(
     let prepared = tauri::async_runtime::spawn_blocking(move || -> Result<_> {
         let (root, baseline, pin) = {
             let state = workspaces_ref.lock().map_err(|error| error.to_string())?;
-            let project = state.active(id)?;
+            let project = state.require_trusted(id)?;
             (
                 project.root().to_path_buf(),
                 project.configuration().map_err(|error| error.to_string())?,
@@ -1519,7 +1905,7 @@ async fn start_lean(
         let toolchain = preflight(&elan, &root, pin.as_ref(), &extensions_for_prep)?;
         {
             let state = workspaces_ref.lock().map_err(|error| error.to_string())?;
-            verify_launch_pin(state.active(id)?, pin.as_ref())?;
+            verify_launch_pin(state.require_trusted(id)?, pin.as_ref())?;
         }
         let version = match &toolchain {
             Toolchain::Installed(_, sysroot) => probe_lean_short_version(sysroot),
@@ -1535,7 +1921,7 @@ async fn start_lean(
         Ok((elan, Toolchain::Installed(name, sysroot), version, baseline, declared, pin)) => {
             if !slot.launch(session, || {
                 let state = workspaces.0.lock().map_err(|error| error.to_string())?;
-                let workspace = state.active(id)?;
+                let workspace = state.require_trusted(id)?;
                 spawn_lean(
                     id,
                     workspace,
@@ -2145,6 +2531,8 @@ fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
         | "edit-find-files"
         | "view-lean-output"
         | "view-problems"
+        | "view-project-terminal"
+        | "close-project-terminal"
         | "view-lean-infoview"
         | "view-detach-infoview"
         | "view-command-palette"
@@ -2374,11 +2762,28 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         false,
         Some("Shift+Cmd+M"),
     )?;
+    let terminal = CheckMenuItem::with_id(
+        app,
+        "view-project-terminal",
+        "Project Terminal",
+        false,
+        false,
+        Some("Shift+Cmd+`"),
+    )?;
+    let close_terminal = MenuItem::with_id(
+        app,
+        "close-project-terminal",
+        "Close Terminal",
+        false,
+        None::<&str>,
+    )?;
     view.insert(&infoview, 0)?;
     view.insert(&detach_infoview, 1)?;
     view.insert(&problems, 2)?;
     view.insert(&output, 3)?;
-    view.insert(&PredefinedMenuItem::separator(app)?, 4)?;
+    view.insert(&terminal, 4)?;
+    view.insert(&close_terminal, 5)?;
+    view.insert(&PredefinedMenuItem::separator(app)?, 6)?;
     append(
         view,
         "view-command-palette",
@@ -2561,10 +2966,17 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         menu.remove(help)?;
     }
     commands.insert("app-settings", settings);
+    commands.insert("close-project-terminal", close_terminal);
     for (id, title, shortcut) in [
         ("app-settings", "Settings…", Some("Cmd+,")),
         ("view-lean-output", "Lean Output", Some("Shift+Cmd+U")),
         ("view-problems", "Problems", Some("Shift+Cmd+M")),
+        (
+            "view-project-terminal",
+            "Project Terminal",
+            Some("Shift+Cmd+`"),
+        ),
+        ("close-project-terminal", "Close Terminal", None),
         ("view-lean-infoview", "Lean InfoView", None),
         ("view-detach-infoview", "Detach InfoView", None),
     ] {
@@ -2576,6 +2988,7 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         checks: BTreeMap::from([
             ("view-lean-output", output),
             ("view-problems", problems),
+            ("view-project-terminal", terminal),
             ("view-lean-infoview", infoview),
             ("view-detach-infoview", detach_infoview),
         ]),
@@ -2604,16 +3017,41 @@ fn main() {
         .manage(FileMenu::default())
         .manage(InfoviewWindowState::default())
         .manage(TestTheme::default())
+        .setup(|app| {
+            quit::install(app.handle()).map_err(io::Error::other)?;
+            Ok(())
+        })
         .menu(native_menu)
         .on_menu_event(|app, event| {
             let _ = dispatch_file_menu(app, event.id().as_ref());
         })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.app_handle().emit_to(
+                        EventTarget::window("main"),
+                        "workbench-close-requested",
+                        (),
+                    );
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             prepare_workspace,
-            validate_workspace_candidate,
+            grant_workspace_trust,
+            begin_workspace_cutover,
+            begin_close_cutover,
+            release_workspace_cutover,
+            finalize_workbench_close,
             load_preferences,
             save_preferences,
             commit_workspace,
+            start_terminal,
+            terminal_input,
+            terminal_ack,
+            terminal_resize,
+            stop_terminal,
             read_project_toolchain,
             set_project_toolchain,
             list_project_toolchains,
@@ -2650,7 +3088,9 @@ fn main() {
             infoview_bridge_message,
             test_window_appearance,
             test_window_size,
-            test_file_menu
+            test_file_menu,
+            test_terminal_observation,
+            test_appkit_quit
         ])
         .build(tauri::generate_context!())
         .expect("build Iron Lean")
@@ -2660,10 +3100,24 @@ fn main() {
                 event: tauri::WindowEvent::Destroyed,
                 ..
             } => {
+                if label == "main" {
+                    if let Ok(mut state) = app.state::<Workspaces>().0.lock() {
+                        state.cutover = Some(Cutover::Sealed);
+                        if let Some(owner) = state.terminal.as_ref() {
+                            let _ = owner.request_stop();
+                        }
+                    }
+                }
                 window_destroyed(app, &label);
             }
             tauri::RunEvent::Exit => {
                 let _ = destroy_infoview(app);
+                if let Ok(mut state) = app.state::<Workspaces>().0.lock() {
+                    state.cutover = Some(Cutover::Sealed);
+                    if let Some(owner) = state.terminal.as_ref() {
+                        owner.emergency_kill();
+                    }
+                }
                 app.state::<DownloadState>().0.close();
                 app.state::<LakeJobState>().0.close();
                 if let Ok(mut slot) = app.state::<ServerSlot>().0.lock() {

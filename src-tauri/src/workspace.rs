@@ -548,6 +548,14 @@ impl Workspace {
         Self::verify_anchor(&self.root, self.root_identity)
     }
 
+    pub fn verify_ownership(&self) -> io::Result<()> {
+        if let Some(file) = self.standalone_file() {
+            let uri = Url::from_file_path(file).map_err(|_| invalid("Invalid document URI."))?;
+            return self.verify_file_scope(uri.as_str());
+        }
+        self.verify_root()
+    }
+
     fn verify_anchor(path: &Path, expected: Identity) -> io::Result<()> {
         if identity(&Self::open_root(path)?.metadata()?) != expected {
             return Err(invalid(

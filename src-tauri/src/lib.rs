@@ -5,6 +5,7 @@ pub mod lake_manifest;
 pub mod preferences;
 pub mod project_toolchain;
 pub mod startup_log;
+pub mod terminal;
 pub mod workspace;
 use serde_json::{json, Value};
 use std::{

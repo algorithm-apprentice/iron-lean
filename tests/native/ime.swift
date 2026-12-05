@@ -60,6 +60,14 @@ func exerciseComposition(pid: pid_t, mode: String?) throws {
     if mode == "--escape" { try send(53); return }
     if mode == "--enter" { try send(36); return }
     if mode == "--restart-file" { try send(7, flags: [.maskCommand, .maskShift]); return }
+    if mode == "--project-terminal" { try send(CGKeyCode(kVK_ANSI_Grave), flags: [.maskCommand, .maskShift]); return }
+    if mode == "--control-c" { try send(CGKeyCode(kVK_ANSI_C), flags: [.maskControl]); return }
+    if mode == "--type-ok" {
+        for key in [kVK_ANSI_E, kVK_ANSI_C, kVK_ANSI_H, kVK_ANSI_O, kVK_Space, kVK_ANSI_P, kVK_ANSI_H, kVK_ANSI_Y, kVK_ANSI_S, kVK_ANSI_Minus, kVK_ANSI_O, kVK_ANSI_K, kVK_Return] {
+            try send(CGKeyCode(key))
+        }
+        return
+    }
     if mode == "--toggle-all-messages" { try send(36, flags: [.maskCommand, .maskShift, .maskAlternate]); return }
 
     let sources = TISCreateInputSourceList(nil, false).takeRetainedValue() as NSArray
@@ -78,7 +86,7 @@ func exerciseComposition(pid: pid_t, mode: String?) throws {
 }
 
 let mode = CommandLine.arguments.dropFirst(2).first
-let modes = ["--tab", "--page-down", "--f2", "--escape", "--enter", "--restart-file", "--toggle-all-messages"] + navigationShortcuts.keys.sorted()
+let modes = ["--tab", "--page-down", "--f2", "--escape", "--enter", "--restart-file", "--toggle-all-messages", "--project-terminal", "--control-c", "--type-ok"] + navigationShortcuts.keys.sorted()
 guard [2, 3].contains(CommandLine.arguments.count), let pid = pid_t(CommandLine.arguments[1]),
       mode.map(modes.contains) ?? true else {
     fail("Usage: swift ime.swift <test app PID> [\(modes.joined(separator: "|"))]")

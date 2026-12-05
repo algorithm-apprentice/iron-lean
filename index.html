@@ -312,12 +312,20 @@
       <nav aria-label="Bottom panel">
         <button id="problems-button" class="bottom-panel-toggle" aria-controls="lean-problems" aria-expanded="false">Problems</button>
         <button id="output-button" class="bottom-panel-toggle" aria-controls="lean-output" aria-expanded="false">Lean output</button>
+        <button id="terminal-button" class="bottom-panel-toggle" aria-controls="terminal-pane" aria-expanded="false" hidden>Terminal</button>
       </nav>
       <section id="lean-problems" aria-label="Problems" hidden>
         <p id="problems-empty">No problems in open files.</p>
         <ul id="problem-rows"></ul>
       </section>
       <section id="lean-output" aria-label="Lean output" hidden><pre id="output"></pre></section>
+      <section id="terminal-pane" aria-label="Project terminal" hidden>
+        <div class="navigation-toolbar terminal-toolbar">
+          <span id="terminal-status" role="status"></span>
+          <button type="button" id="terminal-close" aria-label="Close Terminal">Close Terminal</button>
+        </div>
+        <div id="terminal-view"></div>
+      </section>
       <section id="project-search" aria-labelledby="project-search-heading" hidden>
         <div class="navigation-toolbar">
           <h2 id="project-search-heading">Find in Files</h2>

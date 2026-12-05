@@ -1,5 +1,5 @@
 {
   "identifier": "main",
   "windows": ["main"],
-  "permissions": ["core:event:default", "core:window:allow-close", "core:window:allow-destroy"]
+  "permissions": ["core:event:default", "core:window:allow-close"]
 }

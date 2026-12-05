@@ -216,6 +216,34 @@ summary {
 #bottom-panel #project-search {
   max-height: min(45vh, 238px);
 }
+#bottom-panel #terminal-pane {
+  display: flex;
+  flex-direction: column;
+  height: clamp(140px, 28vh, 240px);
+  max-height: none;
+  overflow: hidden;
+}
+#bottom-panel #terminal-pane[hidden] {
+  display: none;
+}
+.terminal-toolbar {
+  flex-shrink: 0;
+  justify-content: space-between;
+}
+#terminal-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+#terminal-view {
+  flex: 1;
+  min-height: 0;
+  padding: 4px 8px;
+  background: var(--canvas);
+  overflow: hidden;
+}
 .project-search-controls {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);

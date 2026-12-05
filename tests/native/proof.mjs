@@ -46,6 +46,10 @@ import {
   verifyNestedProjects,
 } from './nested-projects.mjs';
 import { verifyProjectNavigation } from './project-navigation.mjs';
+import {
+  createTerminalFixture,
+  verifyProjectTerminal,
+} from './project-terminal.mjs';
 import { verifyProjectToolchain } from './project-toolchain.mjs';
 import { verifyPublishedReleases } from './published-releases.mjs';
 import {
@@ -85,6 +89,9 @@ const downloadProjectsOnly =
 const lakeWorkflowsOnly = process.argv.includes('--lake-workflows');
 const updateDependencyOnly = process.argv.includes('--update-dependency');
 const lakefileEditingOnly = process.argv.includes('--lakefile-editing');
+const physicalTerminal = process.argv.includes('--project-terminal-physical');
+const terminalOnly =
+  physicalTerminal || process.argv.includes('--project-terminal');
 const standaloneFilesOnly =
   process.argv.includes('--standalone-files') ||
   process.argv.includes('--standalone-picker-ax');
@@ -102,7 +109,8 @@ const isolatedToolchainCase =
   downloadProjectsOnly ||
   lakeWorkflowsOnly ||
   updateDependencyOnly ||
-  lakefileEditingOnly;
+  lakefileEditingOnly ||
+  terminalOnly;
 const liveAnnotations = process.argv.includes('--annotations-live');
 const annotationsOnly =
   liveAnnotations || process.argv.includes('--annotations');
@@ -176,6 +184,7 @@ const project =
 let lakeTestTrap;
 let downloadFixture;
 let updateDependencyFixture;
+let terminalFixture;
 if (!mathlib) {
   await mkdir(project);
   for (const file of ['lean-toolchain', 'lakefile.toml', 'Proof.lean']) {
@@ -594,6 +603,13 @@ if (isolatedToolchainCase) {
       elanHome,
     );
   else await symlink(sysroot, testToolchain);
+  if (terminalOnly)
+    terminalFixture = await createTerminalFixture(
+      project,
+      sandbox,
+      elanHome,
+      sysroot,
+    );
   if (publishedReleasesOnly && !livePublishedReleases) {
     await symlink(
       join(localElan, 'toolchains', installed),
@@ -690,6 +706,9 @@ const app = spawn(binary, {
             ? { IRON_LEAN_TEST_GIT: downloadFixture.wrapper }
             : {}),
         }
+      : {}),
+    ...(terminalFixture
+      ? { SHELL: '/bin/zsh', ZDOTDIR: terminalFixture.shellHome }
       : {}),
   },
   stdio: 'inherit',
@@ -1437,6 +1456,25 @@ try {
       source,
       clickFile,
       elanHome,
+    });
+  } else if (terminalOnly) {
+    await verifyProjectTerminal({
+      js,
+      menu,
+      dispatch,
+      eventually,
+      project,
+      sandbox,
+      start,
+      state,
+      hasGoals,
+      source,
+      clickFile,
+      elanHome,
+      fixture: terminalFixture,
+      app,
+      processes,
+      physical: physicalTerminal,
     });
   } else if (updateDependencyOnly) {
     await verifyUpdateDependency({

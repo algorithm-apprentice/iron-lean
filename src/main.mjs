@@ -15,6 +15,7 @@ import { IContextKeyService } from 'monaco-editor/platform/contextkey/common/con
 import { UndoRedoGroup } from 'monaco-editor/platform/undoRedo/common/undoRedo.js';
 import { flushSync } from 'react-dom';
 import '../node_modules/@leanprover/infoview/dist/index.css';
+import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import { applyInfoviewTypography, bindAppearance } from './appearance.mjs';
 import {
@@ -114,6 +115,7 @@ import {
 } from './proof-comment.mjs';
 import { ProofContext, proofProgress, toLspPosition } from './proof-state.mjs';
 import { leanSemanticCapabilities } from './semantic-highlighting.mjs';
+import { TerminalPane } from './terminal-pane.mjs';
 import { bindEditorSettings } from './unicode-settings.mjs';
 import { bindUnicodeSymbolPicker } from './unicode-symbol-picker.mjs';
 import { symbolHover } from './unicode-symbols.mjs';
@@ -509,6 +511,13 @@ if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
       monaco.editor.getModelMarkers({ resource: model.uri, owner: 'lean' }),
     openProject: (path) => runAction(() => openProject(path)),
     openLeanFile: (path) => runAction(() => openLeanFile(path)),
+    terminalSnapshot: () => terminal.acceptanceSnapshot(),
+    terminalInput: (value) => terminal.acceptanceInput(value),
+    holdTerminalAck: (hold) => terminal.acceptanceHoldAck(hold),
+    pendingAcquireSetup: (value) => {
+      if (value !== undefined && project) project.pendingAcquireSetup = value;
+      return project?.pendingAcquireSetup ?? null;
+    },
   };
 }
 const context = new ProofContext();
@@ -529,6 +538,38 @@ const problems = bindProblemsPanel(
     editor.focus();
   },
 );
+const terminal = new TerminalPane({
+  pane: element('terminal-pane'),
+  mount: element('terminal-view'),
+  status: element('terminal-status'),
+  dark: appearance.matches,
+  host: {
+    start(id, size, envPathExtensions, onEvent) {
+      const events = new Channel();
+      events.onmessage = onEvent;
+      return invoke('start_terminal', { id, size, envPathExtensions, events });
+    },
+    input: (id, text) => invoke('terminal_input', { terminal: id, text }),
+    ack: (id, sequence) => invoke('terminal_ack', { terminal: id, sequence }),
+    resize: (id, size) => invoke('terminal_resize', { terminal: id, size }),
+    stop: (id) => invoke('stop_terminal', { terminal: id }),
+  },
+  report: displayOperationError,
+  onReveal() {
+    setBottomView('terminal');
+    updateControls();
+  },
+  onHide() {
+    if (bottomView === 'terminal') {
+      setBottomView(undefined);
+      if (!transition && model) editor.focus();
+    }
+    updateControls();
+  },
+  onStateChange() {
+    updateControls();
+  },
+});
 let project, model, selected, active, missingToolchain;
 let stopping;
 let stopFailure;
@@ -2860,33 +2901,67 @@ function openPickedFile(snapshot, owner) {
 }
 
 async function replaceWorkspace(candidate, owner) {
-  editor.updateOptions({ readOnly: true });
-  const change = { id: candidate.id, previous: project?.id };
-  await invoke('validate_workspace_candidate', change);
-  const hadLean = Boolean(active || stopping);
-  await stop();
-  if (hadLean) setStatus('Lean is not running.');
-  const snapshot = await invoke('commit_workspace', change);
-  selectTab(undefined);
-  for (const tab of documents.all()) {
-    documents.close(tab);
-    tab.model.dispose();
+  if (terminal.active || terminal.unconfirmed || terminal.retiring) {
+    const decision = await confirmLakeAction(
+      'Close Project Terminal',
+      'Close the active project terminal and switch projects?',
+      'Close Terminal and Switch',
+      'Cancel',
+    );
+    if (decision !== 'confirm') return false;
   }
-  monaco.editor.removeAllMarkers('lakefile');
-  problems.render();
-  project = candidate;
-  comparePath = undefined;
-  renderTabs();
-  renderTree();
-  const titlePath = project.standaloneFile ?? project.path;
-  element('project').textContent = titlePath.split('/').at(-1);
-  element('project').title = titlePath;
-  element('welcome').hidden = true;
-  missingToolchain = undefined;
-  if (snapshot) {
-    setStatus(project.standaloneFile ? 'Lean file opened.' : 'Project opened.');
-    await openPickedFile(snapshot, owner);
-  } else setStatus('Project opened. Choose a file to begin.');
+  const previous = project?.id ?? null;
+  const expectedTerminal = terminal.trackedId();
+  const lease = await invoke('begin_workspace_cutover', {
+    id: candidate.id,
+    previous,
+    expectedTerminal,
+  });
+  try {
+    editor.updateOptions({ readOnly: true });
+    if (expectedTerminal !== null) {
+      await terminal.stop(true);
+    }
+    const hadLean = Boolean(active || stopping);
+    await stop();
+    if (hadLean) setStatus('Lean is not running.');
+    if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
+      await window.ironLeanTest.beforeWorkspaceCommit?.();
+    }
+    const snapshot = await invoke('commit_workspace', {
+      id: candidate.id,
+      previous,
+      lease,
+    });
+    terminal.reset();
+    selectTab(undefined);
+    for (const tab of documents.all()) {
+      documents.close(tab);
+      tab.model.dispose();
+    }
+    monaco.editor.removeAllMarkers('lakefile');
+    problems.render();
+    project = candidate;
+    comparePath = undefined;
+    if (bottomView === 'terminal') setBottomView(undefined);
+    renderTabs();
+    renderTree();
+    const titlePath = project.standaloneFile ?? project.path;
+    element('project').textContent = titlePath.split('/').at(-1);
+    element('project').title = titlePath;
+    element('welcome').hidden = true;
+    missingToolchain = undefined;
+    if (snapshot) {
+      setStatus(
+        project.standaloneFile ? 'Lean file opened.' : 'Project opened.',
+      );
+      await openPickedFile(snapshot, owner);
+    } else setStatus('Project opened. Choose a file to begin.');
+    return true;
+  } catch (error) {
+    await invoke('release_workspace_cutover', { lease }).catch(() => undefined);
+    throw error;
+  }
 }
 
 async function newProjectDetails(owner, envPathExtensions) {
@@ -2970,8 +3045,12 @@ function newLeanProject() {
       });
       if (!opening) return;
       try {
-        await replaceWorkspace(opening.project, owner);
-        if (request.template === 'mathlib' && project === opening.project) {
+        const switched = await replaceWorkspace(opening.project, owner);
+        if (
+          switched &&
+          request.template === 'mathlib' &&
+          project === opening.project
+        ) {
           project.pendingAcquireSetup = 'created-mathlib';
         }
       } catch (error) {
@@ -3130,8 +3209,8 @@ function downloadLeanProject() {
     }
     if (outcome?.kind !== 'ready') return;
     try {
-      await replaceWorkspace(outcome.project, owner);
-      if (project === outcome.project) {
+      const switched = await replaceWorkspace(outcome.project, owner);
+      if (switched && project === outcome.project) {
         project.pendingAcquireSetup = 'downloaded';
       }
     } catch (error) {
@@ -3280,9 +3359,20 @@ async function withLakeProgressDialog(title, runner) {
   }
 }
 
-function populateTrustDialog(owner) {
+function populateTrustDialog(owner, mode = 'lean') {
   const file = owner.standaloneFile;
   const path = file ?? owner.path;
+  if (mode === 'terminal') {
+    setStatus('Project trust required to open a terminal.');
+    element('trust-question').textContent =
+      'Trust the authors of this project?';
+    element('trust-project-name').textContent = path.split('/').at(-1);
+    element('trust-project-path').textContent = path;
+    element('trust-explanation').textContent =
+      'A project terminal runs an interactive local shell in this project folder with your user permissions. Trust this project to open a terminal, or continue editing and saving without running project code.';
+    element('trust-project').textContent = 'Trust Project and Open Terminal';
+    return;
+  }
   setStatus(
     file
       ? 'File trust required to check proofs.'
@@ -3299,6 +3389,42 @@ function populateTrustDialog(owner) {
   element('trust-project').textContent = file
     ? 'Trust File and Start Lean'
     : 'Trust Project and Start Lean';
+}
+
+async function ensureWorkspaceTrust(
+  owner,
+  { mode = 'lean', inTransition = false } = {},
+) {
+  if (owner.trust === 'trusted') return true;
+  const priorTrust = owner.trust;
+  owner.trust = 'offered';
+  populateTrustDialog(owner, mode);
+  const decide = async () => {
+    const decision = await dialogDecision(element('trust-dialog'));
+    if (project !== owner) return false;
+    if (decision !== 'trust') {
+      owner.trust = priorTrust ?? 'deferred';
+      setStatus('Lean is not running.');
+      return false;
+    }
+    try {
+      await invoke('grant_workspace_trust', { id: owner.id });
+    } catch (error) {
+      owner.trust = priorTrust ?? 'deferred';
+      displayOperationError(error);
+      return false;
+    }
+    if (project !== owner) return false;
+    owner.trust = 'trusted';
+    return true;
+  };
+  const granted = inTransition
+    ? await decide()
+    : await projectTransition(decide);
+  if (!inTransition && project === owner && selected && !granted) {
+    editor.focus();
+  }
+  return granted;
 }
 
 async function runPendingAcquireSetup(owner) {
@@ -3581,19 +3707,13 @@ async function runUpdateDependency() {
     );
     if (warning !== 'confirm' || project !== workspace) return;
 
-    if (workspace.trust !== 'trusted') {
-      const priorTrust = workspace.trust;
-      workspace.trust = 'offered';
-      populateTrustDialog(workspace);
-      const decision = await dialogDecision(element('trust-dialog'));
-      if (project !== workspace) return;
-      if (decision !== 'trust') {
-        workspace.trust = priorTrust ?? 'deferred';
-        setStatus('Lean is not running.');
-        return;
-      }
-      workspace.trust = 'trusted';
-    }
+    if (
+      !(await ensureWorkspaceTrust(workspace, {
+        mode: 'lean',
+        inTransition: true,
+      }))
+    )
+      return;
 
     const ready = await ensureLakeToolchain(workspace, envPathExtensions, {
       pkg: chosen.name,
@@ -3818,19 +3938,13 @@ async function runLakeWorkflow(kind) {
       if (!targetUris?.length) return;
     }
 
-    if (workspace.trust !== 'trusted') {
-      const priorTrust = workspace.trust;
-      workspace.trust = 'offered';
-      populateTrustDialog(workspace);
-      const decision = await dialogDecision(element('trust-dialog'));
-      if (project !== workspace) return;
-      if (decision !== 'trust') {
-        workspace.trust = priorTrust ?? 'deferred';
-        setStatus('Lean is not running.');
-        return;
-      }
-      workspace.trust = 'trusted';
-    }
+    if (
+      !(await ensureWorkspaceTrust(workspace, {
+        mode: 'lean',
+        inTransition: true,
+      }))
+    )
+      return;
 
     const ready = await ensureLakeToolchain(workspace, envPathExtensions, {
       uris: targetUris,
@@ -4812,16 +4926,79 @@ function setBottomView(view) {
   bottomView = view;
   element('navigation-results').hidden = view !== 'navigation';
   element('project-search').hidden = view !== 'search';
-  for (const [panel, control] of [
-    ['problems', 'problems-button'],
-    ['output', 'output-button'],
+  for (const [panel, control, section] of [
+    ['problems', 'problems-button', 'lean-problems'],
+    ['output', 'output-button', 'lean-output'],
+    ['terminal', 'terminal-button', 'terminal-pane'],
   ]) {
-    element(`lean-${panel}`).hidden = bottomView !== panel;
+    element(section).hidden = bottomView !== panel;
     element(control).setAttribute(
       'aria-expanded',
       String(bottomView === panel),
     );
   }
+}
+
+async function openProjectTerminal() {
+  const owner = project;
+  if (!hasLakeProject() || installing || transition) return;
+  const intent = ++bottomIntent;
+  const epoch = transitionEpoch;
+  const focusing = focusMainWindow();
+  if (focusing) await focusing;
+  if (
+    intent !== bottomIntent ||
+    epoch !== transitionEpoch ||
+    project !== owner ||
+    !hasLakeProject() ||
+    installing ||
+    transition
+  )
+    return;
+  if (terminal.unconfirmed || terminal.retiring) {
+    dismissInfoviewMenu();
+    terminal.reveal(false);
+    return;
+  }
+  if (terminal.active) {
+    dismissInfoviewMenu();
+    if (bottomView === 'terminal') {
+      setBottomView(undefined);
+      updateControls();
+      if (model) editor.focus();
+    } else {
+      terminal.reveal(true);
+    }
+    return;
+  }
+  if (owner.trust !== 'trusted') {
+    const granted = await ensureWorkspaceTrust(owner, { mode: 'terminal' });
+    if (!granted || project !== owner) return;
+  }
+  dismissInfoviewMenu();
+  await terminal.start(owner.id, [...serverPreferences.envPathExtensions]);
+}
+
+async function closeProjectTerminal() {
+  if (!hasLakeProject() || transition || !terminal.hasSession()) return;
+  if (!terminal.active && !terminal.unconfirmed && !terminal.retiring) {
+    terminal.reset();
+    if (model) editor.focus();
+    return;
+  }
+  let closed = false;
+  await projectTransition(async () => {
+    const decision = await confirmLakeAction(
+      'Close Project Terminal',
+      'Close the active project terminal?',
+      'Close Terminal',
+      'Cancel',
+    );
+    if (decision !== 'confirm') return;
+    await terminal.stop(true);
+    closed = true;
+  });
+  if (closed && !transition && model) editor.focus();
 }
 
 function hideNavigationResults(restoreFocus = true) {
@@ -5293,6 +5470,7 @@ function updateControls() {
   if (infoview.detached) checked.push('view-detach-infoview');
   if (bottomView === 'output') checked.push('view-lean-output');
   if (bottomView === 'problems') checked.push('view-problems');
+  if (bottomView === 'terminal') checked.push('view-project-terminal');
   const context = commandContext();
   const enabled = Object.keys(commands).filter((id) =>
     commandEnabled(id, context),
@@ -5309,6 +5487,12 @@ function updateControls() {
   element('welcome-open').disabled = !enabled.includes('file-open-project');
   element('problems-button').disabled = !enabled.includes('view-problems');
   element('output-button').disabled = !enabled.includes('view-lean-output');
+  const terminalButton = element('terminal-button');
+  terminalButton.hidden = !hasLakeProject();
+  terminalButton.disabled = !enabled.includes('view-project-terminal');
+  element('terminal-close').disabled = !enabled.includes(
+    'close-project-terminal',
+  );
   element('explorer-actions-button').disabled =
     Boolean(transition) || !hasLakeProject();
   renderLeanContext();
@@ -5476,27 +5660,14 @@ function maybeOfferTrust() {
 async function requestLean() {
   const owner = project;
   if (!owner || transition || toolsBusy() || !canRequestLean()) return;
-  if (owner.trust === 'trusted') {
-    return owner.pendingAcquireSetup
-      ? runPendingAcquireSetup(owner)
-      : withTools(startLean);
+  if (owner.trust !== 'trusted') {
+    const granted = await ensureWorkspaceTrust(owner, { mode: 'lean' });
+    if (!granted || project !== owner) return;
+    if (selected) editor.focus();
   }
-  owner.trust = 'offered';
-  populateTrustDialog(owner);
-  const decision = await projectTransition(() =>
-    dialogDecision(element('trust-dialog')),
-  );
-  if (project !== owner) return;
-  if (selected) editor.focus();
-  if (decision === 'trust') {
-    owner.trust = 'trusted';
-    return owner.pendingAcquireSetup
-      ? runPendingAcquireSetup(owner)
-      : withTools(startLean);
-  }
-  owner.trust = 'deferred';
-  setStatus('Lean is not running.');
-  updateControls();
+  return owner.pendingAcquireSetup
+    ? runPendingAcquireSetup(owner)
+    : withTools(startLean);
 }
 
 async function installToolchain(owner) {
@@ -5782,6 +5953,14 @@ const commands = {
     () => toggleBottomPanel('problems'),
     hasProject,
   ),
+  'view-project-terminal': workbenchCommand(
+    openProjectTerminal,
+    () => hasLakeProject() && !installing,
+  ),
+  'close-project-terminal': workbenchCommand(
+    closeProjectTerminal,
+    () => hasLakeProject() && !installing && terminal.hasSession(),
+  ),
   'view-lean-infoview': workbenchCommand(
     toggleLeanInfoView,
     () => !infoview.pending,
@@ -5888,6 +6067,10 @@ async function openCommandPalette() {
           .filter(
             ([id, { title }]) =>
               id !== 'view-command-palette' &&
+              (!['view-project-terminal', 'close-project-terminal'].includes(
+                id,
+              ) ||
+                hasLakeProject()) &&
               (title.toLowerCase().includes(needle) || id.includes(needle)),
           )
           .sort((a, b) => a[1].title.localeCompare(b[1].title))
@@ -5943,6 +6126,9 @@ void Promise.all([
   appWindow.listen('infoview-window-closed', ({ payload }) =>
     infoview.closed(payload),
   ),
+  appWindow.listen('workbench-close-requested', () => {
+    void handleWorkbenchClose();
+  }),
   loadCommandCatalog(),
 ])
   .then(() => {
@@ -6006,19 +6192,55 @@ element('output-button').addEventListener(
   'click',
   () => void dispatchWorkbenchCommand('view-lean-output'),
 );
+element('terminal-button').addEventListener(
+  'click',
+  () => void dispatchWorkbenchCommand('view-project-terminal'),
+);
+element('terminal-close').addEventListener(
+  'click',
+  () => void dispatchWorkbenchCommand('close-project-terminal'),
+);
 FindController.get(editor)?.getState().onFindReplaceStateChange(updateControls);
 
-appearance.addEventListener('change', () => syncDetachedPresentation());
-void appWindow.onCloseRequested((event) => {
-  event.preventDefault();
+appearance.addEventListener('change', () => {
+  terminal.setAppearance(appearance.matches);
+  syncDetachedPresentation();
+});
+
+async function handleWorkbenchClose() {
   if (installing) return;
-  void runAction(() =>
+  await runAction(() =>
     projectTransition(async () => {
       if (!(await resolveUnsaved(documents.all()))) return;
-      editor.updateOptions({ readOnly: true });
-      await stop().catch(displayOperationError);
-      await infoview.attach(false, { focus: false });
-      await appWindow.destroy();
+      if (terminal.active || terminal.unconfirmed || terminal.retiring) {
+        const decision = await confirmLakeAction(
+          'Close Project Terminal',
+          'Close the active project terminal and quit Iron Lean?',
+          'Close Terminal',
+          'Cancel',
+        );
+        if (decision !== 'confirm') return;
+      }
+      const previous = project?.id ?? null;
+      const expectedTerminal = terminal.trackedId();
+      const lease = await invoke('begin_close_cutover', {
+        previous,
+        expectedTerminal,
+      });
+      try {
+        editor.updateOptions({ readOnly: true });
+        if (expectedTerminal !== null) {
+          await terminal.stop(true);
+        }
+        await stop().catch(displayOperationError);
+        await infoview.attach(false, { focus: false });
+        await invoke('finalize_workbench_close', { lease });
+      } catch (error) {
+        await invoke('release_workspace_cutover', { lease }).catch(
+          () => undefined,
+        );
+        throw error;
+      }
     }),
   );
-});
+}
