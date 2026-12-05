@@ -1,6 +1,6 @@
 # Wave 5: Toolchain setup and diagnostics
 
-**Status:** Slice **5A** complete and validated; slices **5B** and **5C** next (`docs/design/official-extension-roadmap.md` Wave 5).
+**Status:** Slices **5A** (`ab4f8be`) and **5B** complete and validated; slice **5C** next (`docs/design/official-extension-roadmap.md` Wave 5).
 
 Wave 5 brings parity with the pinned official extension's setup, help, troubleshooting, logging, and global Elan management workflows (`lean4.setup.*`, `lean4.docs.*`, `lean4.troubleshooting.*`, `lean4.alwaysAskBeforeInstallingLeanVersions`, `lean4.autofocusOutput`, `lean4.showSetupWarnings`, and `lean4.logging.*`), while preserving Iron Lean's security invariants:
 
@@ -132,3 +132,129 @@ Add a curated native **Help** submenu and register all 7 commands in the shared 
 - **Manual macOS checks (recorded before code review):**
   - Real `NSSavePanel` sheet save & cancel from **Setup Information → Export Report…** (confirming file written to chosen destination on save and no file created on cancel).
   - Real `/usr/bin/open` from **Help → Lean 4 Extension Manual…** launching the default browser at the pinned HTTPS manual URL.
+
+## 5B: Global Elan toolchain management
+
+Slice **5B** adds parity for the pinned official extension's three global Elan management commands (`lean4.setup.selectDefaultToolchain`, `lean4.setup.updateReleaseChannel`, and `lean4.setup.uninstallToolchains`) using Iron Lean's non-installing preflight, explicit installation/destructive consent, bounded cancellable subprocesses with process-group reaping, and isolated `ELAN_HOME` verification.
+
+### Commands & Menu Wiring (`src-tauri/src/main.rs`, `src/main.mjs`)
+
+Append a separator and three global toolchain commands to the native **Lean** submenu (automatically exposed in the Command Palette via `workbench_commands`, main-window-only, available both with and without an open project):
+
+| Command ID | Title | `when` predicate | Behavior |
+| --- | --- | --- | --- |
+| `setup-select-default-toolchain` | Select Default Lean Version… | `!installing && !toolsBusy()` | Inspects Elan state (`inspect_elan_toolchains` with `includeUsage: false`), opens `#workbench-picker` with release channels (`stable`, `beta`, `nightly`), installed versions, optional **Browse Published Releases** (reusing `list_published_toolchains`), and exact pin entry; requires explicit installation consent (`#lake-confirm`, Cancel autofocus) whenever the choice is a release channel or not yet installed locally; executes `set_default_toolchain`. |
+| `setup-update-release-channel` | Update Release Channel… | `!installing && !toolsBusy()` | Inspects Elan state (`includeUsage: false`), opens `#workbench-picker` for `stable`, `beta`, and `nightly` (marking the active default channel if any), requires explicit installation consent (`#lake-confirm`), and executes `update_release_channel` (`elan toolchain install -- <channel>`). |
+| `setup-uninstall-toolchains` | Uninstall Lean Versions… | `!installing && !toolsBusy()` | Inspects Elan state + `elan toolchain gc --json` + active `ServerSlot` (`includeUsage: true`), opens `#elan-uninstall-dialog` showing every installed toolchain with **Unused**, **In use** (with users and active Iron Lean session), or **Custom / Linked** badges, **Select Unused** / **Clear** helpers, requires explicit destructive confirmation via `#lake-confirm` listing exact targets (with extra warning for any in-use or default toolchain, and refusing any toolchain currently running in `ServerSlot`), and executes `uninstall_toolchains`. |
+
+### Floating Release Channels vs Offline Preflight
+
+In real Elan 4.x, setting `default_toolchain` to a release channel (`stable`, `beta`, or `nightly`) makes `elan dump-state --no-net` report `resolved_active.live = Err(...)` and `resolved_active.cached = Some(...)`. Iron Lean intentionally preserves its strict offline preflight invariant (`effective_toolchain()` in `src-tauri/src/lib.rs` returns `Toolchain::Unverified` rather than silently executing a stale cached channel). Accordingly:
+
+- Selecting `stable`, `beta`, or `nightly` in **Select Default Lean Version…** installs the latest release on that channel (`elan toolchain install -- <channel>`) and sets Elan's `default_toolchain` to the channel name (`elan default -- <channel>`), preserving full Elan & **Update Release Channel…** parity.
+- The picker detail, consent prompt, and completion status **explicitly disclose** that unpinned standalone `.lean` files in Iron Lean require an exact default version pin (or a `lean-toolchain` file) under offline preflight. Pinned Lake projects with `lean-toolchain` are unaffected by global default changes.
+
+### IPC Contracts (`src-tauri/src/elan_manager.rs`, `src-tauri/src/main.rs`)
+
+All five new IPC commands enforce `require_main_window(window.label())?`, validate `env_path_extensions` with `validate_server_options(&[], &env_path_extensions)`, pass `project_root = None` to `find_elan_in` and `extended_path` (never invoking workspace-relative executables), ignore any non-absolute `ELAN_HOME` (since probes run with `current_dir("/")`), and run every Elan subprocess with `current_dir("/")`, `stdin(Stdio::null())`, and `process_group(0)`.
+
+- **Serialized Types (camelCase JSON):**
+  - `ReleaseChannel`: `"stable" | "beta" | "nightly"`
+  - `DefaultTarget`: `{ kind: "channel", channel: ReleaseChannel } | { kind: "exact", version: String }`
+  - `ToolchainUsage`: `"unused" | "inUse" | "custom"`
+  - `ElanToolchainEntry`: `{ name: String, isDefault: bool, isLinked: bool, usage: ToolchainUsage, usedBy: Vec<String>, totalUsers: usize, activeInSession: bool }`
+  - `DefaultToolchainInfo`: `{ display: String, channel: Option<ReleaseChannel>, resolvedLive: Option<String>, resolvedCached: Option<String> }`
+  - `ElanInventory`: `{ elanVersion: String, defaultToolchain: Option<DefaultToolchainInfo>, installed: Vec<ElanToolchainEntry> }`
+  - `ElanJobEvent`: `{ kind: "progress", line: String } | { kind: "output", line: String }`
+  - `DefaultToolchainOutcome`: `{ kind: "completed", target: String, installed: Vec<String>, defaultToolchain: Option<DefaultToolchainInfo> } | { kind: "cancelled" }`
+  - `ChannelUpdateOutcome`: `{ kind: "completed", channel: ReleaseChannel, resolved: Option<String>, offlineFallback: bool, installed: Vec<String>, defaultToolchain: Option<DefaultToolchainInfo> } | { kind: "cancelled" }`
+  - `UninstallOutcome`: `{ kind: "completed", removed: Vec<String>, remaining: usize, installed: Vec<String>, defaultToolchain: Option<DefaultToolchainInfo> } | { kind: "cancelled", message: String }`
+
+### Native Architecture, Concurrency & Security Invariants (`src-tauri/src/elan_manager.rs`, `src-tauri/src/main.rs`)
+
+1. **Dedicated Concurrency Slot, Lock Ordering, and Live-Session Coordination:**
+   - Manage `ElanJobState(DownloadSlot)` in `src-tauri/src/main.rs` (reusing `DownloadSlot` and `ChildGroup` from `download_job.rs`, closed cleanly on app exit via `app.state::<ElanJobState>().0.close()`).
+   - Store `toolchain_name: String` on `Server` (and expose `active_toolchain_state()` on `ServerSlot` returning `Idle | Starting | Running(String)`).
+   - Add a non-blocking `is_busy()` check and an unnumbered `reserve_internal()` guard on `DownloadSlot` (occupying the slot without advancing `latest` so renderer `elanJobId` numbers stay synchronized): `uninstall_toolchains` refuses while `LakeJobState` is active, and `install_toolchain` (from Wave 0) acquires `ElanJobState::reserve_internal()` so no two commands can concurrently mutate `$ELAN_HOME/toolchains` or `settings.toml`.
+   - **Lock ordering:** Never hold any mutex across subprocess execution or `.await`. Whenever multiple short locks are read synchronously, acquire strictly in the codebase's global lock order: **`ServerSlot` -> `Workspaces` -> `LakeJobState` -> `ElanJobState`**.
+   - All three mutating commands reserve `ElanJobState::reserve_checked(job)` **before** running any pre-mutation `elan dump-state --no-net` check (eliminating TOCTOU races between concurrent mutations), verify Elan `>= 4.0.0`, wrap every spawned child immediately in a drop-guarded `AttachedElanChild` before any `.await`, and recheck `lease.is_cancelled()` between phases.
+
+2. **Subprocess Bounding, Output Caps, and Streaming Discipline:**
+   - **Read-only probes** (`elan --version`, `elan dump-state --no-net`, `elan toolchain gc --json`) run via `ChildGroup` + `waitid(WNOWAIT)` + `wait_and_sweep()` (reaping any grandchild processes on normal exit, error, or timeout), reading up to `limit + 1` bytes from `stdout` (returning an explicit size-limit error if `> limit`, rather than silently truncating JSON) while draining bounded `stderr` separately and parsing `stdout` only (Elan prints self-update notices and canonicalization warnings to `stderr`).
+   - **Streaming mutations** (`elan toolchain install`, `elan default`, `elan toolchain uninstall`): parse stdout/stderr byte streams separating `\r`-only progress redraws from `\n`-terminated lines:
+     - `\r`-only updates -> rate-limited (`>= 75 ms` between emits) `ElanJobEvent::Progress` (`sanitize_progress_line`, `<= 256` bytes), updating only the progress modal status line (never flooding Lean Output or triggering `autofocusOutput`).
+     - `\n`-terminated lines -> `ElanJobEvent::Output` (`sanitize_output_line`, `<= 4 KiB` per line, bounded rolling tail `<= 8 KiB` for error context).
+
+3. **Non-Installing Inspection (`inspect_elan_toolchains(window, include_usage: bool, env_path_extensions, slot: State<'_, ServerSlot>)`):**
+   - Verifies Elan `>= 4.0.0` (`4 s`, `64 KiB` stdout cap); returns a clear error if missing or `< 4.0.0`.
+   - Runs `elan dump-state --no-net` (`4 s`, `256 KiB` stdout cap) to obtain `toolchains.installed` (`resolved_name`, `path`), `isLinked` (via `symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false)`), and `default`:
+     - Parses Elan 4's exact JSON shapes (`Remote { origin, release, from_channel }`, `Local { name }`, `Path { path }`).
+     - Sets `defaultChannel` only for exact `(origin, from_channel)` pairs where `release == from_channel`: `("leanprover/lean4", "stable" | "beta")` and `("leanprover/lean4-nightly", "nightly")`.
+     - Marks `isDefault: true` when `resolved_name` matches `default.resolved.live.Ok` (or fallback `default.resolved.cached`).
+   - When `include_usage == true` (used only by **Uninstall Lean Versions…**, avoiding experimental `gc` latency/failure on Select Default and Update Release Channel):
+     - Runs `elan toolchain gc --json` (`8 s`, `256 KiB` stdout cap) and deserializes into a strict typed Serde struct requiring `unused_toolchains: Vec<String>` and `used_toolchains: Vec<{ user: String, toolchain: String }>`. Fails closed if `gc --json` exits non-zero or returns malformed JSON.
+     - Ignores GC entries absent from `toolchains.installed`.
+     - Merges live `ServerSlot` state: if `ServerSlot` is `Running(active_name)`, appends `"Active Iron Lean session"` to that toolchain's `usedBy` and sets `activeInSession = true`.
+     - Applies fail-safe usage precedence: **`inUse`** (`activeInSession || isDefault || !usedBy.is_empty()`) > **`unused`** (in `unused_toolchains`) > **`custom`** (linked/other toolchain omitted by `gc`). Caps `usedBy` at 20 deduplicated sanitized entries plus `totalUsers`.
+
+4. **Strict Validation & Mutating Commands:**
+   - Shared `validate_toolchain_name(name: &str)`: `1..=128` UTF-8 bytes, `!starts_with('-')`, `!starts_with('/')`, `!ends_with('/')`, `!contains('\\')`, `!matches!(name, "." | "..")`, no `/` segment equal to `""`, `"."`, or `".."`, and no `ch.is_control() || ch.is_whitespace() || is_bidi_control(ch)`.
+   - **`set_default_toolchain(window, job, target: DefaultTarget, allow_install: bool, env_path_extensions, events, elan_jobs)`:**
+     - Reserves `ElanJobState` first, checks Elan `>= 4.0.0`, and inspects current `toolchains.installed` via `dump-state --no-net`.
+     - For `DefaultTarget::Exact { version }`: rejects reserved channel/sentinel names (`"stable"`, `"beta"`, `"nightly"`, `"none"`, case-insensitively) even if a linked toolchain shares that name; validates with `validate_toolchain_name`; resolves in order: (a) verbatim match in `toolchains.installed` -> already installed (`spec = version`), else (b) `canonical_project_toolchain(&version)` -> `spec = canonical`, check whether `spec` is in `toolchains.installed`, else (c) reject as invalid.
+     - **Native `allow_install` consent gate:** if `allow_install == false`, accepts **only** `DefaultTarget::Exact` resolved as already installed; rejects any `Channel` or uninstalled `Exact` with `"Explicit installation consent is required to download this Lean version."`.
+     - **Two-step execution for `allow_install == true` (matching real Elan 4.x lazy defaults):**
+       - When `target` is `Channel` or not yet installed:
+         1. Run `elan toolchain install -- <spec>` (`10 min` timeout, cancellable with `ChildGroup` `SIGKILL` reaping). If it fails or is cancelled, return without running `elan default` (leaving `settings.toml` untouched).
+         2. Recheck `!lease.is_cancelled()` and call `lease.begin_publish()`.
+         3. Run `elan default -- <spec>` (`30 s` timeout, fast local write).
+       - When already installed (`allow_install == false` or `true` for installed `Exact`): call `lease.begin_publish()` and run only `elan default -- <spec>` (`30 s` timeout).
+     - Re-reads `dump-state --no-net` and returns `DefaultToolchainOutcome::Completed`.
+   - **`update_release_channel(window, job, channel: ReleaseChannel, env_path_extensions, events, elan_jobs)`:**
+     - Reserves `ElanJobState`, checks Elan `>= 4.0.0`, executes `elan toolchain install -- <channel>` (`10 min` timeout, cancellable with process-group reaping).
+     - Scans streamed lines for Elan 4's offline-fallback warning (`"failed to query latest release"`), setting `offlineFallback: true` so the frontend truthfully warns that the release server could not be reached and the installed version was kept rather than claiming an update succeeded.
+     - Re-reads `dump-state --no-net` and returns `ChannelUpdateOutcome::Completed`.
+   - **`uninstall_toolchains(window, job, toolchains: Vec<String>, env_path_extensions, events, slot: State<'_, ServerSlot>, lake_jobs: State<'_, LakeJobState>, elan_jobs: State<'_, ElanJobState>)`:**
+     - Rejects empty list or `> 64` items; deduplicates preserving order; validates every name with `validate_toolchain_name`.
+     - Reserves `ElanJobState`, checks Elan `>= 4.0.0`, verifies against a fresh `dump-state --no-net` that every requested name exists verbatim in `toolchains.installed`, and **immediately before spawning `elan toolchain uninstall`** checks `ServerSlot` (`Starting` or `Running(active_name)` matching any requested name -> refuse with `"Stop Lean before uninstalling the active session's toolchain."`) and `LakeJobState::is_busy()` (refuse if busy).
+     - Executes `elan toolchain uninstall -- <name1> <name2> ...` (`2 min` timeout, cancellable via `cancel_elan_job(job)`).
+     - On cancellation: returns `UninstallOutcome::Cancelled { message }` warning that cancellation mid-uninstall may have removed earlier selections and advising the user to refresh/inspect remaining toolchains.
+     - On exit `0`: re-reads `dump-state --no-net`, computes `removed` by diffing requested names against remaining `installed`, and returns `UninstallOutcome::Completed { removed, remaining, installed, defaultToolchain }`.
+   - **`cancel_elan_job(window, job: u32, elan_jobs)`:** main-window-only, cancels via `ElanJobState` (supporting early cancellation before child spawn and `SIGKILL` to `-pgid` during execution).
+
+### Frontend Workflows, Concurrency & State Updates (`src/elan-manager.mjs`, `src/editor-preferences.mjs`, `src/main.mjs`, `index.html`, `src/style.css`)
+
+- Add pure helper module `src/elan-manager.mjs` exporting:
+  - `defaultToolchainPicks(inventory, published, query)`: lists channels (`stable`, `beta`, `nightly`, each disclosing offline-preflight note and `requiresInstall: true`), installed versions (`requiresInstall: false`, marking current default and linked status), published releases, and exact pin entry (`requiresInstall: !installedSet.has(canonical)`).
+  - `releaseChannelPicks(inventory, query)`: lists `stable`, `beta`, `nightly`, highlighting `inventory.defaultToolchain?.channel`.
+  - `summarizeUninstallSelection(installed, selectedNames)`: computes counts/warnings for unused, in-use, default, active-session, and linked selections, enforcing the 64-item cap.
+  - `shouldClearMissingToolchain(missingName, installedNames, activeDeclared, newDefault)`: returns `true` only if `missingName` is now present in `installedNames` or the active workspace is unpinned (`!activeDeclared`) and `newDefault` resolved to an installed exact version.
+- **Single transition guard:** All three commands run inside **one** `projectTransition(async (owner) => { ... })` spanning inspection -> picker/dialog -> `#lake-confirm` -> `try { installing = true; editor.updateOptions({ readOnly: true }); updateControls(); ... } finally { installing = false; updateControls(); }` -> post-completion refresh. This guarantees no competing menu command, Command Palette action, detached InfoView action, project switch, or window close (`handleWorkbenchClose`) can overlap.
+- **Shared monotonic `elanJobId` & progress modal:** All three mutating commands share one monotonic `elanJobId` counter and a generalized `withJobProgressDialog({ title, step, onCancel, run })` reusing `#lake-job-progress` (wiring Cancel & Escape to `cancel_elan_job(job)` without closing the dialog prematurely while the process exits).
+- **UI & `#lake-confirm` bounds:**
+  - Constrain `#lake-confirm-message` with `white-space: pre-line; max-height: 220px; overflow: auto; overflow-wrap: anywhere;` so multi-target uninstall confirmations fit cleanly at `840×600`.
+  - Add one compact modal `#elan-uninstall-dialog` (`<= 840×600` scrolling list) handling empty state (`0` installed: disables **Select Unused**, **Clear**, and **Uninstall Selected…**), showing **Unused**, **In use** (with truncated `usedBy` / active session notice), and **Custom / Linked** badges, disabling the checkbox for `activeInSession === true` toolchains with an explicit `"Stop Lean first"` hint, capping selection at `64` items with an inline note, and defaulting Cancel focus.
+- **Post-mutation workbench sync:**
+  - Store `run.declaredToolchain = result.declared` in `startLean`.
+  - Extend `composeConfigurationNotice` in `src/editor-preferences.mjs` with `defaultToolchainChanged: boolean`: after `set_default_toolchain` or `update_release_channel`, if `active?.ready && !active.broken && !active.declaredToolchain` and the updated default toolchain's resolved version differs from `active.toolchain` (or changed to a floating channel), set `active.defaultToolchainChanged = true` and call `refreshConfigurationNotice(active)` so the Restart Lean banner appears cleanly.
+  - Clear `missingToolchain` only per `shouldClearMissingToolchain(...)`.
+
+### Acceptance
+
+- **JS unit (`tests/elan-manager.test.mjs`, `tests/workbench-ui.test.mjs`):**
+  - Verify `defaultToolchainPicks`, `releaseChannelPicks`, `summarizeUninstallSelection` (including empty state, `inUse`/`default`/`activeInSession`/`custom`/`isLinked` flags, and 64-item cap), `shouldClearMissingToolchain`, and `composeConfigurationNotice({ defaultToolchainChanged: true })`.
+  - Verify `#elan-uninstall-dialog` markup in `index.html`.
+- **Rust (`src-tauri/tests/elan_manager.rs`):**
+  - Verify `inspect_elan_toolchains` in disposable `ELAN_HOME` (and symlinked `ELAN_HOME`): parses `dump-state --no-net` (`Remote`, `Local { name }`, `Path { path }`) + optional `gc --json` (`include_usage: false` skips `gc`; `include_usage: true` classifies `inUse > unused > custom`, ignores non-installed GC entries, tags `isLinked`, merges active `ServerSlot` toolchain into `inUse`), rejects missing/`< 4.0.0` Elan and malformed `gc --json`, enforces `limit + 1` cap, and ignores relative `env_path_extensions` / relative `ELAN_HOME`.
+  - Verify `validate_toolchain_name` rejects leading `-`, `/`, `\`, `..`, Unicode control/BiDi/whitespace, and `> 128` bytes; verify `DefaultTarget::Exact` rejects `"stable"`/`"beta"`/`"nightly"`/`"none"` even when a linked toolchain has that name.
+  - Verify `set_default_toolchain` native consent gate (`allow_install: false` refuses channels & uninstalled versions), installed switch via real Elan 4.x in disposable `ELAN_HOME`, two-step install-then-default when `allow_install: true`, and rollback (leaving `default_toolchain` unchanged) when install fails or is cancelled.
+  - Verify `update_release_channel` runs `toolchain install -- <channel>`, detects Elan 4's `"failed to query latest release"` offline fallback (`offlineFallback: true`), and routes `\r` progress vs `\n` output cleanly.
+  - Verify `uninstall_toolchains` rejects empty, `> 64`, invalid, non-installed, busy-`LakeJobState`, `Starting`-`ServerSlot`, and active-session-toolchain targets; deduplicates and removes only selected toolchains via real Elan 4.x in disposable `ELAN_HOME`; computes `removed` by diffing fresh `dump-state --no-net`.
+  - Verify `cancel_elan_job` early cancellation and live process-group `SIGKILL` reaping including grandchild processes, plus `install_toolchain` exclusion against `ElanJobState`.
+- **macOS native WebDriver (`tests/native/elan-manager.mjs` via `--elan-manager` + `--detached-infoview`):**
+  - Verify all 3 commands appear in native **Lean** menu and Command Palette both pre-project and with a project open.
+  - Using an isolated disposable `ELAN_HOME` (with two installed toolchains, one linked custom toolchain, and stubbed Elan wrapper logging every command without touching `~/.elan` or network):
+    - **Select Default Lean Version…:** switch installed exact version without consent prompt; select uninstalled exact version and `stable` channel -> verify `#lake-confirm` default focus on **Cancel** (Cancel leaves Elan untouched), and Confirm runs two-step `toolchain install` then `default` with `#lake-job-progress` (verifying competing commands & `handleWorkbenchClose` are blocked while running) and updates default.
+    - **Update Release Channel…:** verify consent, Cancel no-op, Confirm runs `toolchain install -- stable` (and offline-fallback warning message), and live **Cancel** / Escape during a held install cancels cleanly and reaps the child process group!
+    - **Uninstall Lean Versions…:** verify `#elan-uninstall-dialog` and `#lake-confirm` fit compact `840×600` in Dark Modern & Light Modern with **Unused**, **In use**, and **Custom / Linked** badges; verify **Select Unused** selects ONLY unused items; verify active-session toolchain is marked in-use and refused while Lean is running; verify Cancel leaves all toolchains intact; verify Confirm removes only selected toolchains and logs to Output.
+  - Verify detached InfoView refuses `inspect_elan_toolchains`, `set_default_toolchain`, `update_release_channel`, `uninstall_toolchains`, and `cancel_elan_job` in `--detached-infoview`.

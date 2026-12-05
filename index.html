@@ -361,6 +361,21 @@
         </div>
       </form>
     </dialog>
+    <dialog id="elan-uninstall-dialog" aria-labelledby="elan-uninstall-title">
+      <form method="dialog">
+        <h2 id="elan-uninstall-title">Uninstall Lean Versions</h2>
+        <p id="elan-uninstall-status" role="status"></p>
+        <p id="elan-uninstall-note" hidden></p>
+        <div id="elan-uninstall-list" aria-label="Installed Lean versions"></div>
+        <p id="elan-uninstall-empty" hidden>No Lean versions are currently installed.</p>
+        <div class="settings-actions setup-inline-actions">
+          <button type="button" id="elan-select-unused">Select Unused</button>
+          <button type="button" id="elan-clear-selection">Clear</button>
+          <button id="elan-uninstall-confirm" value="uninstall" disabled>Uninstall Selected…</button>
+          <button id="elan-uninstall-cancel" value="cancel" formnovalidate autofocus>Cancel</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="workspace-edit-preview" aria-labelledby="workspace-edit-heading">
       <form method="dialog">
         <h2 id="workspace-edit-heading">Review Lean changes</h2>

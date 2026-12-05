@@ -30,6 +30,11 @@ import {
   verifyProjectDownload,
 } from './download-projects.mjs';
 import {
+  createElanManagerFixture,
+  verifyElanManagerPreProject,
+  verifyElanManagerProject,
+} from './elan-manager.mjs';
+import {
   createIndexedNavigationFixture,
   verifyIndexedNavigation,
   verifyModuleNavigation,
@@ -97,6 +102,7 @@ const physicalTerminal = process.argv.includes('--project-terminal-physical');
 const terminalOnly =
   physicalTerminal || process.argv.includes('--project-terminal');
 const setupDiagnosticsOnly = process.argv.includes('--setup-diagnostics');
+const elanManagerOnly = process.argv.includes('--elan-manager');
 const standaloneFilesOnly =
   process.argv.includes('--standalone-files') ||
   process.argv.includes('--standalone-picker-ax');
@@ -116,7 +122,8 @@ const isolatedToolchainCase =
   updateDependencyOnly ||
   lakefileEditingOnly ||
   terminalOnly ||
-  setupDiagnosticsOnly;
+  setupDiagnosticsOnly ||
+  elanManagerOnly;
 const liveAnnotations = process.argv.includes('--annotations-live');
 const annotationsOnly =
   liveAnnotations || process.argv.includes('--annotations');
@@ -191,6 +198,7 @@ let lakeTestTrap;
 let downloadFixture;
 let updateDependencyFixture;
 let terminalFixture;
+let elanManagerFixture;
 if (!mathlib) {
   await mkdir(project);
   for (const file of ['lean-toolchain', 'lakefile.toml', 'Proof.lean']) {
@@ -595,7 +603,14 @@ if (isolatedToolchainCase) {
   const sysroot = join(localElan, 'toolchains', installed);
   const testToolchain = join(elanHome, 'toolchains', installed);
   let lakeWorkflowFixture;
-  if (createProjectsOnly)
+  if (elanManagerOnly) {
+    elanManagerFixture = await createElanManagerFixture(
+      sandbox,
+      elanHome,
+      join(localElan, 'bin/elan'),
+      sysroot,
+    );
+  } else if (createProjectsOnly)
     await createScaffoldFixture(sandbox, sysroot, testToolchain);
   else if (lakeWorkflowsOnly)
     lakeWorkflowFixture = await createLakeWorkflowFixture(
@@ -627,7 +642,7 @@ if (isolatedToolchainCase) {
       join(elanHome, 'toolchains', 'leanprover--lean4---v4.35.0-rc1'),
     );
   }
-  if (!lakeWorkflowsOnly && !updateDependencyOnly) {
+  if (!lakeWorkflowsOnly && !updateDependencyOnly && !elanManagerOnly) {
     await writeFile(
       join(elanHome, 'bin/elan'),
       `#!/bin/sh
@@ -1099,6 +1114,15 @@ try {
       urlLogPath: join(sandbox, 'help-urls.log'),
       capture,
     });
+  } else if (elanManagerOnly) {
+    await verifyElanManagerPreProject({
+      js,
+      menu,
+      dispatch,
+      eventually,
+      fixture: elanManagerFixture,
+      capture,
+    });
   }
   await js(
     `window.confirm = () => true;
@@ -1492,6 +1516,16 @@ try {
       dispatch,
       eventually,
       project,
+      start,
+      state,
+      hasGoals,
+    });
+  } else if (elanManagerOnly) {
+    await verifyElanManagerProject({
+      js,
+      menu,
+      dispatch,
+      eventually,
       start,
       state,
       hasGoals,

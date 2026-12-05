@@ -13,8 +13,14 @@ use iron_lean::{
         collect_git_proxy_env, validate_clone_url, validate_clone_url_with_file_root,
         validate_download_folder_name, CloneUrl, DownloadSlot, ReserveError,
     },
-    effective_toolchain, elan_selection_matches, extended_path, find_elan_in, ipc_message,
-    lake_command,
+    effective_toolchain,
+    elan_manager::{
+        inspect_elan_toolchains_with, set_default_toolchain_with, uninstall_toolchains_with,
+        update_release_channel_with, ActiveSessionState, ChannelUpdateOutcome, DefaultTarget,
+        DefaultToolchainOutcome, ElanEnvironment, ElanInventory, ElanJobEvent, ReleaseChannel,
+        UninstallOutcome,
+    },
+    elan_selection_matches, extended_path, find_elan_in, ipc_message, lake_command,
     lake_job::{
         attach_lake_child, resolve_cache_file_paths, verify_update_package,
         wait_attached_lake_child, LakeJobResult, LakeOperation,
@@ -281,6 +287,131 @@ struct DownloadState(DownloadSlot);
 
 #[derive(Default)]
 struct LakeJobState(DownloadSlot);
+
+#[derive(Default)]
+struct ElanJobState(DownloadSlot);
+
+#[tauri::command]
+async fn inspect_elan_toolchains(
+    window: WebviewWindow,
+    include_usage: bool,
+    env_path_extensions: Vec<String>,
+    slot: State<'_, ServerSlot>,
+) -> Result<ElanInventory> {
+    require_main_window(window.label())?;
+    let active_session = slot.active_toolchain_state();
+    tauri::async_runtime::spawn_blocking(move || {
+        inspect_elan_toolchains_with(
+            include_usage,
+            &env_path_extensions,
+            active_session,
+            &ElanEnvironment::current(),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn set_default_toolchain(
+    window: WebviewWindow,
+    job: u32,
+    target: DefaultTarget,
+    allow_install: bool,
+    env_path_extensions: Vec<String>,
+    events: Channel<ElanJobEvent>,
+    elan_jobs: State<'_, ElanJobState>,
+) -> Result<DefaultToolchainOutcome> {
+    require_main_window(window.label())?;
+    let slot = elan_jobs.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        set_default_toolchain_with(
+            job,
+            target,
+            allow_install,
+            &env_path_extensions,
+            &ElanEnvironment::current(),
+            &slot,
+            move |event| {
+                let _ = events.send(event);
+            },
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn update_release_channel(
+    window: WebviewWindow,
+    job: u32,
+    channel: ReleaseChannel,
+    env_path_extensions: Vec<String>,
+    events: Channel<ElanJobEvent>,
+    elan_jobs: State<'_, ElanJobState>,
+) -> Result<ChannelUpdateOutcome> {
+    require_main_window(window.label())?;
+    let slot = elan_jobs.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        update_release_channel_with(
+            job,
+            channel,
+            &env_path_extensions,
+            &ElanEnvironment::current(),
+            &slot,
+            move |event| {
+                let _ = events.send(event);
+            },
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn uninstall_toolchains(
+    window: WebviewWindow,
+    job: u32,
+    toolchains: Vec<String>,
+    env_path_extensions: Vec<String>,
+    events: Channel<ElanJobEvent>,
+    server_slot: State<'_, ServerSlot>,
+    lake_jobs: State<'_, LakeJobState>,
+    elan_jobs: State<'_, ElanJobState>,
+) -> Result<UninstallOutcome> {
+    require_main_window(window.label())?;
+    let server = Arc::clone(&server_slot.0);
+    let lake = lake_jobs.0.clone();
+    let slot = elan_jobs.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        uninstall_toolchains_with(
+            job,
+            toolchains,
+            &env_path_extensions,
+            &ElanEnvironment::current(),
+            &slot,
+            move || active_toolchain_state_from(&server),
+            move || lake.is_busy(),
+            move |event| {
+                let _ = events.send(event);
+            },
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn cancel_elan_job(
+    window: WebviewWindow,
+    job: u32,
+    elan_jobs: State<'_, ElanJobState>,
+) -> Result<()> {
+    require_main_window(window.label())?;
+    elan_jobs.0.cancel(job);
+    Ok(())
+}
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -1919,11 +2050,16 @@ async fn install_toolchain(
     expected: String,
     env_path_extensions: Vec<String>,
     workspaces: State<'_, Workspaces>,
+    elan_jobs: State<'_, ElanJobState>,
 ) -> Result<()> {
     require_main_window(window.label())?;
     validate_server_options(&[], &env_path_extensions).map_err(|error| error.to_string())?;
     let workspaces = Arc::clone(&workspaces.0);
+    let elan_slot = elan_jobs.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _elan_guard = elan_slot
+            .reserve_internal()
+            .map_err(|error| error.message().to_owned())?;
         let (root, pin) = {
             let state = workspaces.lock().map_err(|error| error.to_string())?;
             let project = state.require_trusted(id)?;
@@ -2003,6 +2139,7 @@ enum StartResult {
 
 struct Server {
     project_id: u32,
+    toolchain_name: String,
     child: Child,
     input: Option<LeanInput>,
     sources: Option<ReadOnlyRoot>,
@@ -2031,7 +2168,24 @@ impl Drop for Server {
 }
 
 #[derive(Default)]
-struct ServerSlot(Mutex<ServerLifecycle<Server>>);
+struct ServerSlot(Arc<Mutex<ServerLifecycle<Server>>>);
+
+fn active_toolchain_state_from(slot: &Arc<Mutex<ServerLifecycle<Server>>>) -> ActiveSessionState {
+    let Ok(guard) = slot.lock() else {
+        return ActiveSessionState::Starting;
+    };
+    guard.inspect_active(
+        || ActiveSessionState::Starting,
+        |server| ActiveSessionState::Running(server.toolchain_name.clone()),
+        || ActiveSessionState::Idle,
+    )
+}
+
+impl ServerSlot {
+    fn active_toolchain_state(&self) -> ActiveSessionState {
+        active_toolchain_state_from(&self.0)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2260,6 +2414,7 @@ fn spawn_lean(
     });
     let mut server = Server {
         project_id,
+        toolchain_name: name.to_owned(),
         child,
         input: None,
         sources: sysroot
@@ -2792,6 +2947,9 @@ fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
         | "lean-find-symbol"
         | "lean-insert-symbol"
         | "lean-copy-symbol"
+        | "setup-select-default-toolchain"
+        | "setup-update-release-channel"
+        | "setup-uninstall-toolchains"
         | "docs-show-setup-guide"
         | "troubleshooting-show-guide"
         | "troubleshooting-show-setup-information"
@@ -3182,6 +3340,28 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         None,
         false,
     )?;
+    lean.append(&PredefinedMenuItem::separator(app)?)?;
+    append(
+        &lean,
+        "setup-select-default-toolchain",
+        "Select Default Lean Version…",
+        None,
+        false,
+    )?;
+    append(
+        &lean,
+        "setup-update-release-channel",
+        "Update Release Channel…",
+        None,
+        false,
+    )?;
+    append(
+        &lean,
+        "setup-uninstall-toolchains",
+        "Uninstall Lean Versions…",
+        None,
+        false,
+    )?;
     let window = submenu("Window")?;
     // The Window submenu's last stock item is Close Window; File owns it now.
     window.remove_at(window.items()?.len().saturating_sub(1))?;
@@ -3290,6 +3470,7 @@ fn main() {
         .manage(Workspaces::default())
         .manage(DownloadState::default())
         .manage(LakeJobState::default())
+        .manage(ElanJobState::default())
         .manage(ExportSlot::default())
         .manage(FileMenu::default())
         .manage(InfoviewWindowState::default())
@@ -3324,6 +3505,11 @@ fn main() {
             collect_setup_information,
             export_setup_information,
             open_help_url,
+            inspect_elan_toolchains,
+            set_default_toolchain,
+            update_release_channel,
+            uninstall_toolchains,
+            cancel_elan_job,
             load_preferences,
             save_preferences,
             commit_workspace,
@@ -3400,6 +3586,7 @@ fn main() {
                 }
                 app.state::<DownloadState>().0.close();
                 app.state::<LakeJobState>().0.close();
+                app.state::<ElanJobState>().0.close();
                 if let Ok(mut slot) = app.state::<ServerSlot>().0.lock() {
                     slot.close();
                 }

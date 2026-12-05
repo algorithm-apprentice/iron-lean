@@ -464,6 +464,9 @@ enum SlotPhase {
         cancel: watch::Sender<bool>,
         child: Option<Arc<ChildGroup>>,
     },
+    Internal {
+        latest: u32,
+    },
     Closed,
 }
 
@@ -512,11 +515,32 @@ impl DownloadSlot {
         }
     }
 
+    pub fn is_busy(&self) -> bool {
+        self.state.lock().map_or(true, |state| {
+            matches!(
+                state.phase,
+                SlotPhase::Active { .. } | SlotPhase::Internal { .. }
+            )
+        })
+    }
+
+    pub fn reserve_internal(&self) -> Result<InternalLease, ReserveError> {
+        let mut state = self.state.lock().map_err(|_| ReserveError::Closed)?;
+        match state.phase {
+            SlotPhase::Closed => Err(ReserveError::Closed),
+            SlotPhase::Active { .. } | SlotPhase::Internal { .. } => Err(ReserveError::Busy),
+            SlotPhase::Idle { latest } => {
+                state.phase = SlotPhase::Internal { latest };
+                Ok(InternalLease { slot: self.clone() })
+            }
+        }
+    }
+
     pub fn reserve_checked(&self, job: u32) -> Result<DownloadLease, ReserveError> {
         let mut state = self.state.lock().map_err(|_| ReserveError::Closed)?;
         match state.phase {
             SlotPhase::Closed => Err(ReserveError::Closed),
-            SlotPhase::Active { .. } => Err(ReserveError::Busy),
+            SlotPhase::Active { .. } | SlotPhase::Internal { .. } => Err(ReserveError::Busy),
             SlotPhase::Idle { latest } => {
                 if state.early_cancelled.remove(&job) {
                     state.phase = SlotPhase::Idle {
@@ -562,6 +586,9 @@ impl DownloadSlot {
         match &mut state.phase {
             SlotPhase::Idle { latest } if job > *latest => {
                 *latest = job;
+                record_early = true;
+            }
+            SlotPhase::Internal { latest } if job > *latest => {
                 record_early = true;
             }
             SlotPhase::Active {
@@ -733,6 +760,23 @@ impl Drop for DownloadLease {
             if *job == self.job {
                 state.phase = SlotPhase::Idle { latest: self.job };
             }
+        }
+    }
+}
+
+pub struct InternalLease {
+    slot: DownloadSlot,
+}
+
+impl Drop for InternalLease {
+    fn drop(&mut self) {
+        let mut state = self
+            .slot
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let SlotPhase::Internal { latest } = state.phase {
+            state.phase = SlotPhase::Idle { latest };
         }
     }
 }

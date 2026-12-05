@@ -1,5 +1,6 @@
 use lsp_server::Message;
 pub mod download_job;
+pub mod elan_manager;
 pub mod lake_job;
 pub mod lake_manifest;
 pub mod preferences;
@@ -141,6 +142,19 @@ impl<T> ServerLifecycle<T> {
                 self.phase = ServerPhase::Idle;
             }
             _ => {}
+        }
+    }
+
+    pub fn inspect_active<R>(
+        &self,
+        on_starting: impl FnOnce() -> R,
+        on_running: impl FnOnce(&T) -> R,
+        on_idle: impl FnOnce() -> R,
+    ) -> R {
+        match &self.phase {
+            ServerPhase::Starting => on_starting(),
+            ServerPhase::Running(server) => on_running(server),
+            ServerPhase::Idle | ServerPhase::Closed => on_idle(),
         }
     }
 

@@ -330,12 +330,14 @@ export function composeConfigurationNotice({
   changedFiles = [],
   configCheckError = '',
   changedServerPreferences = [],
+  defaultToolchainChanged = false,
   standalone = false,
 } = {}) {
   const hasFiles = changedFiles.length > 0;
   const hasServer = changedServerPreferences.length > 0;
   const hasError = Boolean(configCheckError);
-  if (!hasFiles && !hasServer && !hasError) return null;
+  const hasDefault = Boolean(defaultToolchainChanged);
+  if (!hasFiles && !hasServer && !hasError && !hasDefault) return null;
 
   const configuration = standalone ? 'Lean toolchain' : 'Project configuration';
   const current = standalone ? 'Lean toolchain' : 'Lake configuration';
@@ -357,13 +359,21 @@ export function composeConfigurationNotice({
     banner = `Server preferences changed (${changedServerPreferences.join(', ')}). Restart Lean to apply them.`;
     title = 'Lean server preferences changed';
     copy = 'Restart Lean to use the current server preferences.';
+  } else if (hasDefault) {
+    banner =
+      'The default Lean version changed. Restart Lean to use the current default Lean version.';
+    title = 'Default Lean version changed';
+    copy = 'Restart Lean to use the current default Lean version.';
   } else {
     banner = verificationError;
     title = `${configuration} changed`;
     copy = `Restart Lean to use the current ${current}.`;
   }
 
-  if (hasError && (hasFiles || hasServer)) {
+  if (hasDefault && (hasFiles || hasServer)) {
+    banner = `${banner} Default Lean version also changed.`;
+  }
+  if (hasError && (hasFiles || hasServer || hasDefault)) {
     banner = `${banner} ${verificationError}`;
   }
   return { banner, title, copy };

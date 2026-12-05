@@ -808,16 +808,21 @@ async function verifyWindowIsolation(js, eventually) {
       invoke('collect_setup_information', {id: null, envPathExtensions: []}),
       invoke('export_setup_information', {id: null, envPathExtensions: []}),
       invoke('open_help_url', {resource: 'learn'}),
+      invoke('inspect_elan_toolchains', {includeUsage: false, envPathExtensions: []}),
+      invoke('set_default_toolchain', {job: 1, target: {kind: 'exact', version: 'v4.36.0'}, allowInstall: false, envPathExtensions: [], events: '__CHANNEL__:0'}),
+      invoke('update_release_channel', {job: 1, channel: 'stable', envPathExtensions: [], events: '__CHANNEL__:0'}),
+      invoke('uninstall_toolchains', {job: 1, toolchains: ['leanprover/lean4:v4.36.0'], envPathExtensions: [], events: '__CHANNEL__:0'}),
+      invoke('cancel_elan_job', {job: 1}),
       invoke('plugin:event|emit', {event: 'file-command', payload: 'lean-stop'}),
       invoke('plugin:event|emit_to', {target: {kind: 'Window', label: 'main'}, event: 'file-command', payload: 'lean-stop'}),
       invoke('plugin:event|unlisten', {event: 'unused-detached-test-event', eventId: 4294967295}),
       call('insertText', ['unrequested', 'above']),
     ].map(request => request.then(() => null, error => String(error))));`);
-  assert.equal(errors.length, 29);
-  for (const error of errors.slice(0, 25))
+  assert.equal(errors.length, 34);
+  for (const error of errors.slice(0, 30))
     assert.match(error, /only available in the main window/);
-  for (const error of errors.slice(25, 28)) assert.match(error, /not allowed/);
-  assert.match(errors[28], /Unsupported InfoView action/);
+  for (const error of errors.slice(30, 33)) assert.match(error, /not allowed/);
+  assert.match(errors[33], /Unsupported InfoView action/);
   await js(`window.blockedScripts = [];
     document.addEventListener('securitypolicyviolation', event => {
       if (event.violatedDirective.startsWith('script-src')) window.blockedScripts.push(event.blockedURI);

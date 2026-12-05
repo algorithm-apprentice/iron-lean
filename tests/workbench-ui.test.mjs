@@ -101,3 +101,15 @@ test('exposes Setup & Diagnostics controls and #setup-help-dialog tabs', () => {
     assert.match(html, new RegExp(`id="setup-tab-${tab}"`));
   }
 });
+
+test('exposes compact #elan-uninstall-dialog with safe Cancel focus', () => {
+  assert.match(
+    html,
+    /<dialog id="elan-uninstall-dialog" aria-labelledby="elan-uninstall-title">/,
+  );
+  assert.match(html, /id="elan-uninstall-list"/);
+  assert.match(html, /id="elan-select-unused"/);
+  assert.match(html, /id="elan-clear-selection"/);
+  assert.match(html, /id="elan-uninstall-confirm"/);
+  assert.match(html, /id="elan-uninstall-cancel"[^>]*autofocus/);
+});

@@ -289,6 +289,63 @@ summary {
   justify-content: flex-start;
   flex-wrap: wrap;
 }
+#lake-confirm-message {
+  white-space: pre-line;
+  max-height: 220px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+#elan-uninstall-dialog {
+  width: min(640px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+}
+#elan-uninstall-dialog form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: calc(100vh - 64px);
+}
+#elan-uninstall-list[hidden] {
+  display: none;
+}
+#elan-uninstall-list {
+  flex: 1;
+  min-height: 0;
+  max-height: 300px;
+  overflow: auto;
+  display: grid;
+  gap: 6px;
+}
+.elan-toolchain-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--canvas);
+}
+.elan-toolchain-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.elan-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  border: 1px solid var(--border);
+  margin-left: 6px;
+}
+.elan-badge-in-use {
+  border-color: var(--warning);
+}
+.elan-badge-unused {
+  border-color: var(--accent);
+}
 .setup-recovery-checklist {
   margin: 8px 0 0;
   padding-left: 20px;

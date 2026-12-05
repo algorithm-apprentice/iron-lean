@@ -43,6 +43,13 @@ import {
   leanContentChanges,
 } from './editor-protocol.mjs';
 import {
+  defaultToolchainPicks,
+  MAX_UNINSTALL_SELECTION,
+  releaseChannelPicks,
+  shouldClearMissingToolchain,
+  summarizeUninstallSelection,
+} from './elan-manager.mjs';
+import {
   comparisonDiffFactory,
   showFileComparison,
 } from './file-comparison.mjs';
@@ -585,7 +592,16 @@ const terminal = new TerminalPane({
     updateControls();
   },
 });
-let project, model, selected, active, missingToolchain;
+let project,
+  model,
+  selected,
+  active,
+  missingToolchain,
+  missingToolchainDeclared = null;
+const setMissingToolchain = (name, declared = null) => {
+  missingToolchain = name;
+  missingToolchainDeclared = name ? (declared ?? null) : null;
+};
 let stopping;
 let stopFailure;
 let transition = false;
@@ -1018,6 +1034,7 @@ function refreshConfigurationNotice(run = active) {
         serverPreferences,
         diagnosticsPreferences.logging,
       ),
+      defaultToolchainChanged: Boolean(run.defaultToolchainChanged),
       standalone: run.standalone,
     }),
   );
@@ -2973,7 +2990,7 @@ async function replaceWorkspace(candidate, owner) {
     element('project').textContent = titlePath.split('/').at(-1);
     element('project').title = titlePath;
     element('welcome').hidden = true;
-    missingToolchain = undefined;
+    setMissingToolchain(undefined);
     if (snapshot) {
       setStatus(
         project.standaloneFile ? 'Lean file opened.' : 'Project opened.',
@@ -3469,13 +3486,13 @@ async function runPendingAcquireSetup(owner) {
     });
     if (!preflight) return;
     if (preflight.kind === 'missing') {
-      missingToolchain = preflight.name;
+      setMissingToolchain(preflight.name, preflight.declared);
       setStatus(
         `Toolchain required: ${preflight.name} (project declares ${preflight.declared})`,
       );
       return;
     }
-    missingToolchain = undefined;
+    setMissingToolchain(undefined);
     owner.leanFailure = undefined;
     editor.updateOptions({ readOnly: true });
     const mode = owner.pendingAcquireSetup;
@@ -3597,14 +3614,14 @@ async function ensureLakeToolchain(
 
   if (preflight.kind === 'installed') {
     if (!active || active.broken) {
-      missingToolchain = undefined;
+      setMissingToolchain(undefined);
       workspace.leanFailure = undefined;
     }
     return { ok: true };
   }
 
   if (!active || active.broken) {
-    missingToolchain = preflight.name;
+    setMissingToolchain(preflight.name, preflight.declared);
     setStatus(
       `Toolchain required: ${preflight.name} (project declares ${preflight.declared})`,
     );
@@ -3633,7 +3650,7 @@ async function ensureLakeToolchain(
     installing = false;
     updateControls();
   }
-  missingToolchain = undefined;
+  setMissingToolchain(undefined);
   try {
     const recheck = await invoke('preflight_lake_project', {
       id: workspace.id,
@@ -3643,7 +3660,7 @@ async function ensureLakeToolchain(
     });
     if (recheck.kind !== 'installed') {
       if (!active || active.broken) {
-        missingToolchain = recheck.name;
+        setMissingToolchain(recheck.name, recheck.declared);
         setStatus(
           `Toolchain required: ${recheck.name} (project declares ${recheck.declared})`,
         );
@@ -4387,7 +4404,7 @@ function selectProjectToolchain() {
       version: choice,
     });
     if (!current() || !result.changed) return;
-    missingToolchain = undefined;
+    setMissingToolchain(undefined);
     if (active?.ready && !active.broken) {
       await checkConfiguration(active);
     } else {
@@ -4559,7 +4576,7 @@ async function startLean() {
   const owner = project;
   if (owner?.trust !== 'trusted') return;
   owner.leanFailure = undefined;
-  missingToolchain = undefined;
+  setMissingToolchain(undefined);
   await stop();
   if (owner !== project || transition) return;
   const run = {
@@ -4646,11 +4663,13 @@ async function startLean() {
     if (result.kind === 'missing') {
       await stop();
       if (project !== owner) return;
-      missingToolchain = result.name;
+      setMissingToolchain(result.name, result.declared);
       setStatus(`Toolchain required: ${result.name}${declaration}`);
       return;
     }
     run.toolchain = result.name;
+    run.declaredToolchain = result.declared;
+    run.defaultToolchainChanged = false;
     run.leanVersion =
       import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
       window.ironLeanTest.leanVersion !== undefined
@@ -5764,7 +5783,7 @@ async function installToolchain(owner) {
       expected,
       envPathExtensions: [...serverPreferences.envPathExtensions],
     });
-    missingToolchain = undefined;
+    setMissingToolchain(undefined);
     installedOk = true;
     if (project === owner && !owner.pendingAcquireSetup) await startLean();
   }, true);
@@ -6174,6 +6193,455 @@ const setupHelpDialog = (() => {
   };
 })();
 
+let elanJobId = 0;
+
+async function withElanProgressDialog(title, stepText, runner) {
+  const dialog = element('lake-job-progress');
+  const heading = element('lake-job-progress-title');
+  const stepLabel = element('lake-job-progress-step');
+  const statusLabel = element('lake-job-progress-status');
+  const cancelButton = element('cancel-lake-job');
+  heading.textContent = title;
+  stepLabel.textContent = stepText;
+  statusLabel.textContent = `${stepText}…`;
+  cancelButton.disabled = false;
+
+  const job = ++elanJobId;
+  let cancelling = false;
+  let settled = false;
+  const requestCancel = () => {
+    if (cancelling) return;
+    cancelling = true;
+    cancelButton.disabled = true;
+    statusLabel.textContent = 'Cancelling…';
+    void invoke('cancel_elan_job', { job }).catch(() => {});
+  };
+  const onCancel = (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    requestCancel();
+  };
+  const onKeyDown = (event) => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    requestCancel();
+  };
+  const events = new Channel((event) => {
+    if (settled) return;
+    if (event.kind === 'progress') {
+      if (!cancelling) statusLabel.textContent = event.line;
+    } else if (event.kind === 'output') {
+      writeOutput(event.line);
+    }
+  });
+
+  installing = true;
+  editor.updateOptions({ readOnly: true });
+  updateControls();
+  dialog.addEventListener('cancel', onCancel);
+  dialog.addEventListener('keydown', onKeyDown);
+  cancelButton.addEventListener('click', requestCancel);
+  if (!dialog.open) dialog.showModal();
+  cancelButton.focus();
+
+  try {
+    // Preserve committed `{ kind: 'completed' }` outcomes even if Cancel raced commit.
+    return await runner({ job, events });
+  } catch (error) {
+    if (cancelling) return { kind: 'cancelled' };
+    throw error;
+  } finally {
+    settled = true;
+    dialog.removeEventListener('cancel', onCancel);
+    dialog.removeEventListener('keydown', onKeyDown);
+    cancelButton.removeEventListener('click', requestCancel);
+    if (dialog.open) dialog.close();
+    installing = false;
+    updateControls();
+  }
+}
+
+function applyGlobalElanOutcome(installedNames, newDefault) {
+  if (
+    missingToolchain &&
+    shouldClearMissingToolchain(
+      missingToolchain,
+      installedNames,
+      missingToolchainDeclared ?? active?.declaredToolchain ?? null,
+      newDefault,
+    )
+  ) {
+    setMissingToolchain(undefined);
+  }
+  if (active?.ready && !active.broken && !active.declaredToolchain) {
+    const resolved =
+      newDefault?.resolvedLive ?? newDefault?.resolvedCached ?? null;
+    active.defaultToolchainChanged = Boolean(
+      newDefault?.channel || (resolved && resolved !== active.toolchain),
+    );
+    refreshConfigurationNotice(active);
+  }
+}
+
+async function selectDefaultToolchain() {
+  if (installing || toolsBusy() || transition) return;
+  return projectTransition(async (owner) => {
+    const current = () => transition === owner;
+    const envPathExtensions = [...serverPreferences.envPathExtensions];
+    const inventory = await invoke('inspect_elan_toolchains', {
+      includeUsage: false,
+      envPathExtensions,
+    });
+    if (!current()) return;
+
+    let published = [];
+    let choice;
+    const currentDisplay =
+      inventory.defaultToolchain?.display ?? 'None configured';
+    await workbenchPicker.open({
+      title: 'Select Default Lean Version',
+      description: `Current Elan default: ${currentDisplay}`,
+      placeholder: 'Filter channels/versions or enter an exact tag',
+      empty: 'No matching versions. Enter an exact tag such as v4.36.0.',
+      acceptLabel: 'Select',
+      current,
+      additionalChoices: {
+        label: 'Browse Published Releases',
+        loading: 'Loading published Lean releases…',
+        loaded: 'Published Lean releases loaded.',
+        failed:
+          'Could not load published Lean releases. Channels, installed versions, and exact tags remain available.',
+        async load(isCurrent) {
+          const pending =
+            import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+            window.ironLeanTest.publishedReleaseRequest
+              ? window.ironLeanTest.publishedReleaseRequest()
+              : invoke('list_published_toolchains');
+          const releases = await awaitWithCancellation(
+            pending,
+            AbortSignal.timeout(12_000),
+          );
+          if (isCurrent()) published = releases;
+        },
+      },
+      lookup: (query) => defaultToolchainPicks(inventory, published, query),
+      accept(item, isCurrent, commit) {
+        if (!isCurrent()) return false;
+        choice = item;
+        commit();
+        return true;
+      },
+    });
+    if (!choice || !current()) return;
+
+    if (choice.requiresInstall) {
+      const targetLabel =
+        choice.target.kind === 'channel'
+          ? choice.target.channel
+          : choice.target.version;
+      const message =
+        choice.target.kind === 'channel'
+          ? `Install the latest '${targetLabel}' Lean 4 release and set Elan's default toolchain to '${targetLabel}'?\n\nNote: Unpinned standalone Lean files in Iron Lean require an exact default version pin (or a lean-toolchain file) under offline preflight.`
+          : `Download and install ${targetLabel} via Elan and set it as the default Lean version?`;
+      const decision = await confirmLakeAction(
+        'Set Default Lean Version',
+        message,
+        'Install and Set Default',
+        'Cancel',
+      );
+      if (decision !== 'confirm' || !current()) return;
+    }
+
+    const stepText = choice.requiresInstall
+      ? `Installing and setting default Lean version (${choice.label})`
+      : `Setting default Lean version to ${choice.label}`;
+    const outcome = await withElanProgressDialog(
+      'Select Default Lean Version',
+      stepText,
+      ({ job, events }) =>
+        invoke('set_default_toolchain', {
+          job,
+          target: choice.target,
+          allowInstall: choice.requiresInstall,
+          envPathExtensions,
+          events,
+        }),
+    );
+    if (!current()) return;
+    if (outcome.kind === 'cancelled') {
+      setStatus('Default Lean version update cancelled.');
+      return;
+    }
+    applyGlobalElanOutcome(outcome.installed, outcome.defaultToolchain);
+    if (choice.target.kind === 'channel') {
+      setStatus(
+        `Default Lean version set to ${outcome.target} (unpinned standalone files require an exact pin under offline preflight).`,
+      );
+    } else {
+      setStatus(`Default Lean version set to ${outcome.target}.`);
+    }
+  });
+}
+
+async function updateReleaseChannel() {
+  if (installing || toolsBusy() || transition) return;
+  return projectTransition(async (owner) => {
+    const current = () => transition === owner;
+    const envPathExtensions = [...serverPreferences.envPathExtensions];
+    const inventory = await invoke('inspect_elan_toolchains', {
+      includeUsage: false,
+      envPathExtensions,
+    });
+    if (!current()) return;
+
+    let chosenChannel;
+    await workbenchPicker.open({
+      title: 'Update Release Channel',
+      description: `Current Elan default: ${inventory.defaultToolchain?.display ?? 'None configured'}`,
+      placeholder: 'Choose stable, beta, or nightly',
+      empty: 'No matching release channels.',
+      acceptLabel: 'Select Channel',
+      current,
+      lookup: (query) => releaseChannelPicks(inventory, query),
+      accept(item, isCurrent, commit) {
+        if (!isCurrent()) return false;
+        chosenChannel = item.channel;
+        commit();
+        return true;
+      },
+    });
+    if (!chosenChannel || !current()) return;
+
+    const decision = await confirmLakeAction(
+      'Update Release Channel',
+      `Check for and install the latest Lean 4 '${chosenChannel}' release via Elan?`,
+      'Update Channel',
+      'Cancel',
+    );
+    if (decision !== 'confirm' || !current()) return;
+
+    const outcome = await withElanProgressDialog(
+      'Update Release Channel',
+      `Updating '${chosenChannel}' release channel`,
+      ({ job, events }) =>
+        invoke('update_release_channel', {
+          job,
+          channel: chosenChannel,
+          envPathExtensions,
+          events,
+        }),
+    );
+    if (!current()) return;
+    if (outcome.kind === 'cancelled') {
+      setStatus('Release channel update cancelled.');
+      return;
+    }
+    applyGlobalElanOutcome(outcome.installed, outcome.defaultToolchain);
+    if (outcome.offlineFallback) {
+      setStatus(
+        `Could not reach the release server for '${outcome.channel}'; kept existing installed version.`,
+      );
+    } else {
+      setStatus(
+        `Updated '${outcome.channel}' release channel${outcome.resolved ? ` (${outcome.resolved})` : ''}.`,
+      );
+    }
+  });
+}
+
+async function uninstallLeanVersions() {
+  if (installing || toolsBusy() || transition) return;
+  return projectTransition(async (owner) => {
+    const current = () => transition === owner;
+    const envPathExtensions = [...serverPreferences.envPathExtensions];
+    const inventory = await invoke('inspect_elan_toolchains', {
+      includeUsage: true,
+      envPathExtensions,
+    });
+    if (!current()) return;
+
+    const dialog = element('elan-uninstall-dialog');
+    const statusEl = element('elan-uninstall-status');
+    const noteEl = element('elan-uninstall-note');
+    const listEl = element('elan-uninstall-list');
+    const emptyEl = element('elan-uninstall-empty');
+    const selectUnusedBtn = element('elan-select-unused');
+    const clearBtn = element('elan-clear-selection');
+    const confirmBtn = element('elan-uninstall-confirm');
+
+    const unusedCount = inventory.installed.filter(
+      (e) => e.usage === 'unused',
+    ).length;
+    statusEl.textContent = `${inventory.installed.length} installed (${unusedCount} unused) · Default: ${inventory.defaultToolchain?.display ?? 'None'}`;
+    noteEl.textContent = '';
+    noteEl.hidden = true;
+    emptyEl.hidden = inventory.installed.length > 0;
+    listEl.hidden = inventory.installed.length === 0;
+
+    const boxes = inventory.installed.map((entry) => {
+      const row = document.createElement('label');
+      row.className = 'elan-toolchain-row';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = entry.name;
+      box.dataset.usage = entry.usage;
+      box.disabled = entry.activeInSession;
+
+      const meta = document.createElement('div');
+      meta.className = 'elan-toolchain-meta';
+      const head = document.createElement('div');
+      const nameEl = document.createElement('strong');
+      nameEl.textContent = entry.name;
+      const badge = document.createElement('span');
+      badge.className = `elan-badge ${entry.usage === 'inUse' ? 'elan-badge-in-use' : entry.usage === 'unused' ? 'elan-badge-unused' : ''}`;
+      if (entry.usage === 'inUse') {
+        badge.textContent = entry.isLinked
+          ? 'In use · Custom / Linked'
+          : 'In use';
+      } else if (entry.usage === 'unused') {
+        badge.textContent = 'Unused';
+      } else {
+        badge.textContent = 'Custom / Linked';
+      }
+      head.append(nameEl, badge);
+      meta.append(head);
+
+      const details = [];
+      if (entry.activeInSession) {
+        details.push('Active Iron Lean session — stop Lean first to uninstall');
+      } else if (entry.usedBy.length > 0) {
+        const suffix =
+          entry.totalUsers > entry.usedBy.length
+            ? ` (+${entry.totalUsers - entry.usedBy.length} more)`
+            : '';
+        details.push(`Used by: ${entry.usedBy.join(', ')}${suffix}`);
+      } else if (entry.isLinked) {
+        details.push('Linked local build (uninstalling removes only the link)');
+      }
+      if (details.length > 0) {
+        const sub = document.createElement('small');
+        sub.textContent = details.join(' · ');
+        meta.append(sub);
+      }
+
+      row.append(box, meta);
+      return box;
+    });
+    listEl.replaceChildren(...boxes.map((b) => b.parentElement));
+
+    const getSelected = () =>
+      boxes.filter((b) => b.checked).map((b) => b.value);
+    const syncState = () => {
+      const selected = getSelected();
+      const summary = summarizeUninstallSelection(
+        inventory.installed,
+        selected,
+      );
+      if (summary.exceedsLimit) {
+        noteEl.textContent = `Select at most ${MAX_UNINSTALL_SELECTION} Lean versions at a time.`;
+        noteEl.hidden = false;
+      } else {
+        noteEl.textContent = '';
+        noteEl.hidden = true;
+      }
+      selectUnusedBtn.disabled = unusedCount === 0;
+      clearBtn.disabled = selected.length === 0;
+      confirmBtn.disabled = selected.length === 0 || summary.exceedsLimit;
+    };
+
+    const onSelectUnused = () => {
+      let picked = 0;
+      for (const box of boxes) {
+        if (
+          !box.disabled &&
+          box.dataset.usage === 'unused' &&
+          picked < MAX_UNINSTALL_SELECTION
+        ) {
+          box.checked = true;
+          picked++;
+        } else {
+          box.checked = false;
+        }
+      }
+      syncState();
+    };
+    const onClear = () => {
+      for (const box of boxes) box.checked = false;
+      syncState();
+    };
+    for (const box of boxes) box.addEventListener('change', syncState);
+    selectUnusedBtn.addEventListener('click', onSelectUnused);
+    clearBtn.addEventListener('click', onClear);
+    syncState();
+
+    let chosen = [];
+    try {
+      const decision = await dialogDecision(dialog, undefined, current);
+      if (decision !== 'uninstall' || !current()) return;
+      chosen = getSelected();
+    } finally {
+      for (const box of boxes) box.removeEventListener('change', syncState);
+      selectUnusedBtn.removeEventListener('click', onSelectUnused);
+      clearBtn.removeEventListener('click', onClear);
+      listEl.replaceChildren();
+    }
+
+    const summary = summarizeUninstallSelection(inventory.installed, chosen);
+    if (!summary.selected.length || summary.exceedsLimit) return;
+
+    const lines = [
+      `Uninstall ${summary.selected.length} Lean version(s)?`,
+      '',
+      ...summary.selected.map((name) => `• ${name}`),
+    ];
+    if (summary.defaultSelected) {
+      lines.push(
+        '',
+        'Warning: The current default Lean version is selected for removal.',
+      );
+    }
+    if (summary.inUseCount > 0) {
+      lines.push(
+        '',
+        `Warning: ${summary.inUseCount} selected version(s) are currently referenced by known projects or overrides.`,
+      );
+    }
+    const confirmed = await confirmLakeAction(
+      'Uninstall Lean Versions',
+      lines.join('\n'),
+      'Uninstall',
+      'Cancel',
+    );
+    if (confirmed !== 'confirm' || !current()) return;
+
+    const outcome = await withElanProgressDialog(
+      'Uninstall Lean Versions',
+      `Uninstalling ${summary.selected.length} Lean version(s)`,
+      ({ job, events }) =>
+        invoke('uninstall_toolchains', {
+          job,
+          toolchains: summary.selected,
+          envPathExtensions,
+          events,
+        }),
+    );
+    if (!current()) return;
+    if (outcome.kind === 'cancelled') {
+      const msg =
+        outcome.message ??
+        'Uninstallation was cancelled. Open Uninstall Lean Versions to inspect remaining toolchains.';
+      writeOutput(msg);
+      setStatus(msg);
+      return;
+    }
+    writeOutput(
+      `Uninstalled Lean versions: ${outcome.removed.join(', ') || 'none'}`,
+    );
+    setStatus(`Removed ${outcome.removed.length} Lean version(s).`);
+  });
+}
+
 function permitsWorkbench(owner = false) {
   return !transition || transition === owner;
 }
@@ -6384,6 +6852,18 @@ const commands = {
     () => isEditableLeanSource(selected),
   ),
   'lean-copy-symbol': workbenchCommand(() => openSymbolPicker('copy')),
+  'setup-select-default-toolchain': workbenchCommand(
+    selectDefaultToolchain,
+    () => !installing && !toolsBusy(),
+  ),
+  'setup-update-release-channel': workbenchCommand(
+    updateReleaseChannel,
+    () => !installing && !toolsBusy(),
+  ),
+  'setup-uninstall-toolchains': workbenchCommand(
+    uninstallLeanVersions,
+    () => !installing && !toolsBusy(),
+  ),
   'docs-show-setup-guide': workbenchCommand(
     () => setupHelpDialog.open('guide'),
     () => !installing && !toolsBusy(),
