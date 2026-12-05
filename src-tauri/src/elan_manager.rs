@@ -217,7 +217,7 @@ fn is_reserved_channel_or_sentinel(name: &str) -> bool {
     )
 }
 
-fn parse_elan_major_version(stdout: &str) -> Result<String, String> {
+pub(crate) fn parse_elan_version_any(stdout: &str) -> Result<(u32, String), String> {
     let first = sanitize_output_line(stdout.lines().next().unwrap_or(""))
         .trim()
         .to_owned();
@@ -231,20 +231,21 @@ fn parse_elan_major_version(stdout: &str) -> Result<String, String> {
         .next()
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| format!("Could not determine Elan version from `{first}`."))?;
-    let minor = parts
+    let _minor = parts
         .next()
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| format!("Could not determine Elan version from `{first}`."))?;
-    let patch = parts
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
+    Ok((major, token.to_owned()))
+}
+
+fn parse_elan_major_version(stdout: &str) -> Result<String, String> {
+    let (major, token) = parse_elan_version_any(stdout)?;
     if major < 4 {
         return Err(format!(
-            "Elan {major}.{minor}.{patch} is outdated; Elan 4.0.0 or later is required to manage Lean toolchains."
+            "Elan {token} is outdated; Elan 4.0.0 or later is required to manage Lean toolchains."
         ));
     }
-    Ok(token.to_owned())
+    Ok(token)
 }
 
 fn apply_elan_env(command: &mut Command, env: &ElanEnvironment, path_env: Option<&OsStr>) {
@@ -266,7 +267,7 @@ fn apply_elan_env(command: &mut Command, env: &ElanEnvironment, path_env: Option
     }
 }
 
-fn waitid_exited(pid: libc::pid_t) -> io::Result<bool> {
+pub(crate) fn waitid_exited(pid: libc::pid_t) -> io::Result<bool> {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let rc = unsafe {
         libc::waitid(
@@ -288,7 +289,7 @@ fn waitid_exited(pid: libc::pid_t) -> io::Result<bool> {
     }
 }
 
-fn probe_elan_stdout(
+pub(crate) fn probe_elan_stdout(
     elan: &Path,
     args: &[&str],
     env: &ElanEnvironment,
@@ -663,13 +664,13 @@ pub fn inspect_elan_toolchains_with(
     })
 }
 
-struct AttachedElanChild<'a> {
+pub(crate) struct AttachedElanChild<'a> {
     lease: &'a DownloadLease,
-    group: Arc<ChildGroup>,
+    pub(crate) group: Arc<ChildGroup>,
 }
 
 impl<'a> AttachedElanChild<'a> {
-    fn attach(lease: &'a DownloadLease, group: Arc<ChildGroup>) -> Option<Self> {
+    pub(crate) fn attach(lease: &'a DownloadLease, group: Arc<ChildGroup>) -> Option<Self> {
         if !lease.attach(Arc::clone(&group)) {
             let _ = group.kill_and_reap();
             return None;
@@ -690,13 +691,13 @@ struct StreamOutcome {
     offline_fallback: bool,
 }
 
-type SharedEventSink = Arc<Mutex<Box<dyn FnMut(ElanJobEvent) + Send>>>;
+pub(crate) type SharedEventSink = Arc<Mutex<Box<dyn FnMut(ElanJobEvent) + Send>>>;
 
-struct ElanRunContext<'a> {
-    elan: &'a Path,
-    env: &'a ElanEnvironment,
-    path_env: Option<&'a OsStr>,
-    lease: &'a DownloadLease,
+pub(crate) struct ElanRunContext<'a> {
+    pub(crate) elan: &'a Path,
+    pub(crate) env: &'a ElanEnvironment,
+    pub(crate) path_env: Option<&'a OsStr>,
+    pub(crate) lease: &'a DownloadLease,
 }
 
 fn read_elan_stream<R: Read>(mut reader: R, on_event: SharedEventSink) -> StreamOutcome {
@@ -815,12 +816,12 @@ fn read_elan_stream<R: Read>(mut reader: R, on_event: SharedEventSink) -> Stream
     }
 }
 
-enum StepRunResult {
+pub(crate) enum StepRunResult {
     Success { offline_fallback: bool },
     Cancelled,
 }
 
-fn run_elan_streaming(
+pub(crate) fn run_elan_streaming(
     ctx: &ElanRunContext<'_>,
     args: &[&str],
     timeout: Duration,
@@ -930,7 +931,7 @@ fn run_elan_streaming(
     })
 }
 
-fn map_reserve_error(error: ReserveError) -> Result<(), String> {
+pub(crate) fn map_reserve_error(error: ReserveError) -> Result<(), String> {
     match error {
         ReserveError::Cancelled => Ok(()),
         ReserveError::Busy => {

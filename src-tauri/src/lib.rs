@@ -7,6 +7,7 @@ pub mod preferences;
 pub mod project_toolchain;
 pub mod setup_diagnostics;
 pub mod startup_log;
+pub mod system_setup;
 pub mod terminal;
 pub mod workspace;
 use serde_json::{json, Value};

@@ -1,6 +1,6 @@
 # Wave 5: Toolchain setup and diagnostics
 
-**Status:** Slices **5A** (`ab4f8be`) and **5B** complete and validated; slice **5C** next (`docs/design/official-extension-roadmap.md` Wave 5).
+**Status:** Slices **5A** (`ab4f8be`), **5B** (`f90cd3b`), and **5C** complete and validated (`docs/design/official-extension-roadmap.md` Wave 5).
 
 Wave 5 brings parity with the pinned official extension's setup, help, troubleshooting, logging, and global Elan management workflows (`lean4.setup.*`, `lean4.docs.*`, `lean4.troubleshooting.*`, `lean4.alwaysAskBeforeInstallingLeanVersions`, `lean4.autofocusOutput`, `lean4.showSetupWarnings`, and `lean4.logging.*`), while preserving Iron Lean's security invariants:
 
@@ -258,3 +258,128 @@ All five new IPC commands enforce `require_main_window(window.label())?`, valida
     - **Update Release Channel…:** verify consent, Cancel no-op, Confirm runs `toolchain install -- stable` (and offline-fallback warning message), and live **Cancel** / Escape during a held install cancels cleanly and reaps the child process group!
     - **Uninstall Lean Versions…:** verify `#elan-uninstall-dialog` and `#lake-confirm` fit compact `840×600` in Dark Modern & Light Modern with **Unused**, **In use**, and **Custom / Linked** badges; verify **Select Unused** selects ONLY unused items; verify active-session toolchain is marked in-use and refused while Lean is running; verify Cancel leaves all toolchains intact; verify Confirm removes only selected toolchains and logs to Output.
   - Verify detached InfoView refuses `inspect_elan_toolchains`, `set_default_toolchain`, `update_release_channel`, `uninstall_toolchains`, and `cancel_elan_job` in `--detached-infoview`.
+
+## 5C: System setup (`installDeps`, Elan lifecycle, and guided `installLean`)
+
+Slice **5C** completes Wave 5 parity by implementing the remaining five `lean4.setup.*` commands (`lean4.setup.installDeps`, `lean4.setup.installElan`, `lean4.setup.updateElan`, `lean4.setup.uninstallElan`, and guided `lean4.setup.installLean`) on macOS without piping remote shell scripts into `sh`, while preserving explicit per-step consent, live-session safety, process-group reaping, and full isolation in tests.
+
+### Commands & Menu Wiring (`src-tauri/src/main.rs`, `src/main.mjs`)
+
+Add a **System Setup** submenu inside the native **Lean** submenu, route all five command IDs in `dispatch_file_menu` (automatically registered in `workbench_commands` for the Command Palette, main-window-only, available both with and without an open project):
+
+| Command ID | Title | `when` predicate | Behavior |
+| --- | --- | --- | --- |
+| `setup-install-lean` | Install Lean… | `!installing && !toolsBusy()` | Runs non-installing preflight (`collect_setup_information`), then guides the user step-by-step inside **one** `projectTransition` using owner-scoped inner helpers (never calling re-entrant `projectTransition` wrappers) with explicit consent at each stage: (1) Apple Command Line Tools if missing (**Install**, **Skip for Now**, or **Cancel**), (2) Elan install if missing or Elan update if `< 4.0.0`, and (3) selecting/installing a default Lean 4 version via `selectDefaultToolchainWithOwner`. |
+| `setup-install-deps` | Install Apple Command Line Tools… | `!installing && !toolsBusy()` | Pre-checks CLT via `collect_setup_information` (never invoking `/usr/bin/git` directly). If already installed, reports its developer directory cleanly without prompting; otherwise asks explicit consent (`#lake-confirm`, Cancel autofocus) and runs `install_apple_clt` (`/usr/bin/xcode-select --install`). |
+| `setup-install-elan` | Install Elan… | `!installing && !toolsBusy()` | Pre-checks via `collect_setup_information`; if Elan is already installed, reports its version cleanly. Otherwise asks explicit consent (`#lake-confirm`, Cancel autofocus) disclosing the official GitHub binary archive URL, exact target `ELAN_HOME`, `--default-toolchain none` (no Lean version downloaded automatically), and shell startup file updates (`~/.profile`, `~/.bash_profile`, `~/.zprofile`), then runs `install_elan` inside `#lake-job-progress`. |
+| `setup-update-elan` | Update Elan… | `!installing && !toolsBusy()` | Checks for an active Lean session in the frontend before confirmation (refusing while Lean is running), verifies Elan is installed and self-managed under `ELAN_HOME`, asks explicit consent (`#lake-confirm`), and runs `update_elan` (`elan self update`) inside `#lake-job-progress`. |
+| `setup-uninstall-elan` | Uninstall Elan… | `!installing && !toolsBusy()` | Checks for an active Lean session in the frontend before confirmation (refusing while Lean is running), verifies Elan is installed and self-managed under `ELAN_HOME`, displays a destructive confirmation (`#lake-confirm`, Cancel autofocus) naming the exact target `ELAN_HOME` directory and warning that **all installed Lean toolchains** inside it will be removed, and runs `uninstall_elan` (`elan self uninstall -y`) inside `#lake-job-progress`. |
+
+Also add a quick **Install Lean…** follow-up button to `#setup-tab-guide` in `#setup-help-dialog` (`data-setup-action="setup-install-lean"`), updating `setupHelpDialog.updateActionButtons()` to disable it when `exporting || installing || toolsBusy()`.
+
+### Structured `SetupSummary` Extensions (`src-tauri/src/setup_diagnostics.rs`)
+
+Add structured fields to `SetupSummary` so frontend setup flows never rely on brittle status-string parsing (preserving existing Markdown formatting in `format_setup_markdown`):
+- `elanHome: Option<String>` — resolved via shared `resolve_elan_home` helper (un-canonicalized normalized path matching what `elan` operates on, or `None` if `ELAN_HOME` is invalid/relative or `HOME` is unavailable).
+- `cltInstalled: bool` — `true` iff `<dev_dir>/usr/bin/git --version` succeeded via `xcode-select -p`.
+- `elanState: "missing" | "outdated" | "ready" | "error"` — structured classification of Elan (`ready` = `>= 4.0.0` and `dump-state --no-net` succeeded; `outdated` = `< 4.0.0`; `missing` = not found; `error` = failed to execute or malformed output).
+- `elanManagedExternally: bool` — `true` when `find_elan_in` found `elan` outside canonical `<resolved_elan_home>/bin` (for example, Homebrew `/opt/homebrew/bin/elan`).
+
+### IPC Contracts (`src-tauri/src/system_setup.rs`, `src-tauri/src/main.rs`)
+
+All four new native IPC commands enforce `require_main_window(window.label())?`, reserve `ElanJobState::reserve_checked(job)` (sharing the frontend's monotonic `elanJobId` counter and `cancel_elan_job`), validate `env_path_extensions` with `validate_server_options(&[], &env_path_extensions)` where applicable, pass `project_root = None` to `find_elan_in`/`extended_path`, reuse subprocess/streaming helpers from `elan_manager.rs` (`probe_elan_stdout`, `run_elan_streaming`, `AttachedElanChild`, `waitid_exited`, `ElanEnvironment`), run every subprocess with `current_dir("/")`, `stdin(Stdio::null())`, and `process_group(0)`, and preserve the global lock order (`ServerSlot` -> `Workspaces` -> `LakeJobState` -> `ElanJobState`, never across subprocesses or `.await`).
+
+- **Serialized Outcomes (camelCase JSON):**
+  - `CltInstallOutcome`: `{ kind: "alreadyInstalled", developerDir: String } | { kind: "promptLaunched", message: String } | { kind: "cancelled" }`
+  - `ElanInstallOutcome`: `{ kind: "alreadyInstalled", version: String } | { kind: "completed", version: String, elanHome: String } | { kind: "cancelled" }`
+  - `ElanUpdateOutcome`: `{ kind: "completed", beforeVersion: String, afterVersion: String } | { kind: "cancelled" }`
+  - `ElanUninstallOutcome`: `{ kind: "completed", elanHome: String } | { kind: "cancelled", message: String }`
+
+### Native Architecture & Security Invariants (`src-tauri/src/system_setup.rs`, `src-tauri/src/setup_diagnostics.rs`, `src-tauri/src/main.rs`)
+
+1. **Shared `ELAN_HOME`, External-Elan, and E2E Binary Validators:**
+   - **`resolve_elan_home(elan_home: Option<&OsStr>, home: Option<&OsStr>) -> Result<PathBuf, String>`:**
+     - If `elan_home` is `Some` and non-empty: require `Path::new(v).is_absolute()` (fail closed with `Err("ELAN_HOME must be an absolute path.")` if relative — never silently falling back to `$HOME/.elan`!).
+     - Otherwise require `home` to be `Some`, non-empty, and absolute (never falling back to `getpwuid`), returning `<home>/.elan`.
+   - **Self-managed Elan check (`verify_self_managed_elan`):** Before `update_elan` or `uninstall_elan`, canonicalize both the located `elan` binary's parent directory and `<resolved_elan_home>/bin` (handling symlinked `ELAN_HOME` and symlinked `elan` binaries cleanly); if they differ, return an actionable error (`"Elan at <path> is managed outside <elan_home> (for example, by Homebrew). Update or uninstall it with your package manager."`).
+   - **Shared E2E `xcode-select` validator (`resolve_xcode_select_binary`):** Used by **both** `SetupEnvironment::current()` (so `collect_setup_information` honors it!) and `install_apple_clt`. Under `#[cfg(feature = "e2e")]`, if `IRON_LEAN_TEST_XCODE_SELECT` is set and non-empty, require an absolute path whose canonical parent (`open_picked_directory`) is inside canonical `std::env::temp_dir()` and whose leaf (`fstatat(..., AT_SYMLINK_NOFOLLOW)`) is an executable regular file — **failing closed** with `Err` if invalid rather than falling back to `/usr/bin/xcode-select`.
+
+2. **Apple Command Line Tools (`install_apple_clt(window, job, elan_jobs)`):**
+   - Reserves `ElanJobState::reserve_checked(job)`.
+   - Idempotent pre-check: probes `<xcode_select> -p` (`4 s`, `64 KiB` cap); if it exits 0 and `<dev_dir>/usr/bin/git --version` succeeds, returns `CltInstallOutcome::AlreadyInstalled { developerDir }`.
+   - Otherwise executes `<xcode_select> --install` attached to `lease` via `AttachedElanChild` (`15 s` timeout, `current_dir("/")`, `stdin(Stdio::null())`, `process_group(0)`).
+   - Returns `CltInstallOutcome::Cancelled` if cancelled, `CltInstallOutcome::PromptLaunched` on exit 0 (instructing the user to finish Apple's Software Update installer and then click **Refresh** in **Setup Guide** or re-run **Install Lean…**), or a sanitized bounded error (`<= 512` bytes) on failure.
+
+3. **Elan Installation without Remote Shell Execution (`install_elan(window, job, env_path_extensions, events, elan_jobs)`):**
+   - Reserves `ElanJobState::reserve_checked(job)`, validates `HOME` is set and absolute, and resolves `elan_home = resolve_elan_home(...)` (failing closed on relative `ELAN_HOME`).
+   - Checks `find_elan_in(...)`; if Elan is already installed, probes `elan --version` and returns `ElanInstallOutcome::AlreadyInstalled { version }` without modifying anything.
+   - Maps compile-time `std::env::consts::ARCH` strictly to `"aarch64-apple-darwin"` or `"x86_64-apple-darwin"` and constructs the fixed compile-time HTTPS URL:
+     `https://github.com/leanprover/elan/releases/latest/download/elan-<triple>.tar.gz`.
+   - Creates a private `0o700` `tempfile::TempDir` staging directory (`iron-lean-elan-init-*`).
+   - **Hardened download step** (cancellable via `ElanJobState`, `5 min` timeout):
+     - Production: spawns `/usr/bin/curl --disable --no-netrc --proto =https --tlsv1.2 --proto-redir =https --max-redirs 5 --connect-timeout 15 --speed-limit 1024 --speed-time 60 --max-time 300 --max-filesize 67108864 -fsSL -- <url>` with `env_clear()`, `HOME=/var/empty`, `LC_ALL=C`, and **only** validated proxy variables from `collect_git_proxy_env()`. Streams `curl` stdout in Rust into `<stage>/elan-init.tar.gz` opened with `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`), enforcing a hard `64 MiB + 1` byte cap mid-stream (closing chunked-transfer bypass on macOS < 15), emitting rate-limited `ElanJobEvent::Progress` byte-count updates, and sanitizing `curl` stderr via `sanitize_output_line` so proxy credentials are redacted.
+     - Under `#[cfg(feature = "e2e")]`: if `IRON_LEAN_TEST_ELAN_ARCHIVE` is set and non-empty, validates parent via `open_picked_directory` + `starts_with(canonical_temp)`, opens the leaf via `openat(..., O_RDONLY | O_NOFOLLOW | O_CLOEXEC)` verifying `S_IFREG` and `<= 64 MiB` (**failing closed** on any invalid path, never falling back to GitHub), and copies it into `<stage>/elan-init.tar.gz`.
+   - **Strict BSD `tar` inspection & zero-disk-write stdout extraction** (verified against real upstream `elan-aarch64-apple-darwin.tar.gz` containing solely `elan-init`):
+     - With `LC_ALL=C TZ=UTC`, `ChildGroup`, `15 s` timeout, `64 KiB` cap:
+       1. Run `/usr/bin/tar -tzf <stage>/elan-init.tar.gz` and require stdout to match **verbatim** `b"elan-init\n"` or `b"./elan-init\n"` (eliminating spaces, trailing spaces, control chars, traversal, and multiple entries).
+       2. Run `/usr/bin/tar -tvzf <stage>/elan-init.tar.gz` and require strictly 1 `\n`-terminated line whose first byte is `b'-'` (regular file only — rejects symlinks, hardlinks, directories, FIFOs, devices) and whose untrimmed line ends with `" " + exact_member_name`.
+     - Extract via `/usr/bin/tar -xOzf <stage>/elan-init.tar.gz -- <exact_member_name>` (`30 s` timeout, cancellable via `ElanJobState` + `ChildGroup`), streaming stdout directly in Rust into `<stage>/elan-init` created with `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o700`), reading at most `64 MiB + 1` bytes (requiring `1..=64 MiB`, stopping zip bombs mid-stream!), and calling `sync_all()` before closing. `tar` never creates any filesystem node on disk.
+   - **Execution step** (genuinely cancellable via `ElanJobState` — **no** `begin_publish()` call, `2 min` timeout):
+     - Runs `<stage>/elan-init -y --default-toolchain none` with `ELAN_HOME=<elan_home>`, `HOME=<home>`, and extended `PATH` (never silently downloading a Lean version!).
+   - Re-probes `<elan_home>/bin/elan --version` specifically and returns `ElanInstallOutcome::Completed { version, elanHome }`. The `TempDir` staging directory drops and cleans up automatically on every exit path.
+
+4. **Elan Update (`update_elan(window, job, env_path_extensions, events, server_slot, lake_jobs, elan_jobs)`):**
+   - Reserves `ElanJobState::reserve_checked(job)`.
+   - Verifies Elan is installed (`find_elan_in`), verifies it is self-managed under `resolve_elan_home(...)`, and probes `beforeVersion` (allows updating Elan `< 4.0.0` as well as `>= 4.0.0`).
+   - Immediately before spawning `elan self update`, checks `ServerSlot` (`Starting` or `Running` -> refuse with `"Stop Lean before updating Elan."`) and `LakeJobState::is_busy()` (refuse with `"Wait for the active Lake operation to finish before updating Elan."`).
+   - Runs `elan self update` (`5 min` timeout, cancellable via `ChildGroup` reaping, `\r` progress vs `\n` output streaming).
+   - Re-probes `<elan_home>/bin/elan --version` and returns `ElanUpdateOutcome::Completed { beforeVersion, afterVersion }`.
+
+5. **Elan Uninstall (`uninstall_elan(window, job, expected_elan_home, env_path_extensions, events, server_slot, lake_jobs, elan_jobs)`):**
+   - Reserves `ElanJobState::reserve_checked(job)` and requires `HOME` to be set and absolute.
+   - Resolves `elan_home = resolve_elan_home(...)` (failing closed on relative `ELAN_HOME`) and verifies Elan is installed and self-managed under `<elan_home>/bin`.
+   - **Catastrophic-delete & confirmation guards:**
+     - Requires `expected_elan_home` to match `elan_home` verbatim.
+     - Refuses if `elan_home` (or its canonical path) is `/`, equals `$HOME` (or canonical `$HOME`), matches `is_forbidden_system_root`, or does not contain `bin/elan`.
+   - Immediately before spawning `elan self uninstall -y`, checks `ServerSlot` (`Starting` or `Running` -> refuse with `"Stop Lean before uninstalling Elan."`) and `LakeJobState::is_busy()` (refuse with `"Wait for the active Lake operation to finish before uninstalling Elan."`).
+   - Executes `elan self uninstall -y` (`2 min` timeout, genuinely cancellable via `ElanJobState` — **no** `begin_publish()` call — returning `ElanUninstallOutcome::Cancelled { message }` warning that `$ELAN_HOME` may be partially removed if cancelled mid-uninstall).
+   - Returns `ElanUninstallOutcome::Completed { elanHome }`.
+
+### Frontend Guided Flow & Safety (`src/system-setup.mjs`, `src/main.mjs`, `index.html`)
+
+- Add pure helper module `src/system-setup.mjs` exporting:
+  - `planInstallLeanStep(report, { skipClt = false } = {})` -> `{ step: 'error' | 'clt' | 'install-elan' | 'update-elan' | 'select-toolchain' | 'ready', reason?: string }`:
+    - `'error'` if `report.errors` contains `id === 'curl'`, `summary.elanState === 'error'`, or `summary.elanState === 'outdated' && summary.elanManagedExternally`.
+    - `'clt'` if `!summary.cltInstalled && !skipClt`.
+    - `'install-elan'` if `summary.elanState === 'missing'`.
+    - `'update-elan'` if `summary.elanState === 'outdated'`.
+    - `'select-toolchain'` if `summary.totalInstalledToolchains === 0 || summary.activeToolchain === 'None'`.
+    - `'ready'` otherwise.
+  - Confirmation copy builders for CLT install, Elan install (disclosing exact `elanHome`, GitHub release URL, `--default-toolchain none`, and shell profile edits), Elan update, and Elan uninstall (disclosing exact `elanHome` and full toolchain removal).
+- Factor owner-scoped helpers (`selectDefaultToolchainWithOwner(owner, envPathExtensions)`, `runInstallAppleClt(owner)`, `runInstallElan(owner, envPathExtensions, report)`, `runUpdateElan(owner, envPathExtensions, report)`) so guided `installLean` executes every step inside **one** `projectTransition` without re-entry:
+  - When `'clt'`: `#lake-confirm` offers **Install Command Line Tools** (`'confirm'`), **Skip for Now** (`'secondary'`), or **Cancel** (`'cancel'`). On `'confirm'` -> runs `install_apple_clt`; if `promptLaunched`, stops the wizard cleanly with clear status instructing the user to finish Apple's installer and re-run **Install Lean…**. On `'secondary'` -> sets `skipClt = true` and re-evaluates!
+  - When `'install-elan'` / `'update-elan'`: asks explicit consent -> runs `install_elan` / `update_elan` -> re-fetches `collect_setup_information` and continues to `'select-toolchain'`.
+  - When `'select-toolchain'`: calls `selectDefaultToolchainWithOwner(owner, envPathExtensions)`.
+  - When `'ready'`: informs the user that Elan and Lean 4 are installed and offers to open **Select Default Lean Version…** or close.
+- Log concise summaries to Lean Output (`writeOutput`) on `install_elan`, `update_elan`, and `uninstall_elan` completion; clear `project.leanFailure` on `install_elan` / `update_elan` success; clear `missingToolchain` (`setMissingToolchain(undefined)`) on `uninstall_elan` success.
+
+### Acceptance
+
+- **JS unit (`tests/system-setup.test.mjs`, `tests/workbench-ui.test.mjs`):**
+  - Verify `planInstallLeanStep` across all states (`error` on missing `curl`, broken Elan, externally managed outdated Elan; `clt` vs `skipClt: true`; `install-elan`; `update-elan`; `select-toolchain` on 0 toolchains or `activeToolchain === 'None'`; `ready`).
+  - Verify confirmation copy builders include exact target paths, shell-profile disclosure for Elan install, and destructive warnings for Elan uninstall.
+  - Verify `#setup-tab-guide` exposes `data-setup-action="setup-install-lean"`.
+- **Rust (`src-tauri/tests/system_setup.rs`):**
+  - Verify `install_apple_clt_with`: returns `AlreadyInstalled` when `<dev_dir>/usr/bin/git` works; invokes `xcode-select --install` and returns `PromptLaunched` when missing; returns bounded sanitized error on failure; rejects invalid `IRON_LEAN_TEST_XCODE_SELECT` fail-closed.
+  - Verify `install_elan_with`: returns `AlreadyInstalled` when Elan already exists; verifies scrubbed `curl` env (`--disable` first, `--no-netrc`, proxy allowlist only, no `CURL_HOME` leak, chunked/>64 MiB download cap); rejects tarballs with `..` traversal, absolute paths, symlinks, hardlinks, FIFOs, spaces/trailing spaces in name, multiple entries, wrong entry name, or >64 MiB uncompressed zip bomb **before** writing anything malicious; extracts valid `elan-init` via `tar -xOzf` into `0o700` temp file, runs `elan-init -y --default-toolchain none` inside disposable `ELAN_HOME` + `HOME`, re-probes `<elan_home>/bin/elan --version`, cleans up staging temp dir, fails closed on invalid `IRON_LEAN_TEST_ELAN_ARCHIVE`, rejects relative `ELAN_HOME`, and supports early & mid-execution cancellation with process-group reaping.
+  - Verify `update_elan_with`: upgrades outdated Elan 3.1.1 -> 4.4.0 in disposable `ELAN_HOME`, refuses externally managed Elan, refuses when `ServerSlot` is `Starting`/`Running` or `LakeJobState` is busy, and supports live cancellation with grandchild reaping.
+  - Verify `uninstall_elan_with`: refuses mismatched `expected_elan_home`, relative `ELAN_HOME`, dangerous targets (`/` / `$HOME` / system root), externally managed Elan, and active `ServerSlot`/`LakeJobState`; handles symlinked `ELAN_HOME` and runs `elan self uninstall -y` cleanly in disposable `ELAN_HOME` + `HOME`, with partial-removal cancel notice.
+- **macOS native WebDriver (`tests/native/system-setup.mjs` via `--system-setup` + `--detached-infoview`):**
+  - Launch with scrubbed `PATH=/usr/bin:/bin:/usr/sbin:/sbin` (preventing host `~/.elan/bin` or Homebrew leakage), disposable `HOME`, disposable `ELAN_HOME`, stub `IRON_LEAN_TEST_XCODE_SELECT`, and stub `IRON_LEAN_TEST_ELAN_ARCHIVE` `.tar.gz`.
+  - Verify all 5 commands appear in **Lean → System Setup** and Command Palette pre-project and with a project open, and `#setup-tab-guide` exposes **Install Lean…**.
+  - Exercise **Install Apple Command Line Tools…** (consent Cancel no-op, Confirm -> `promptLaunched`, then CLT present -> `alreadyInstalled` without prompt), **Install Elan…** (consent disclosure & Cancel no-op, Confirm -> extracts stub `elan-init` and installs Elan 4.4.0 into disposable `ELAN_HOME`), **Update Elan…** (consent, Confirm, live-session refusal), **Uninstall Elan…** (exact `ELAN_HOME` disclosure, Cancel no-op, live-session refusal, Confirm after Stop Lean), and **Guided Install Lean…** (missing CLT -> Skip -> missing Elan -> install Elan -> select default toolchain).
+  - Verify detached InfoView refuses `install_apple_clt`, `install_elan`, `update_elan`, and `uninstall_elan` in `--detached-infoview` (all 34 main-window-only commands).
+- **Manual macOS checks (recorded before code review):**
+  - Real upstream `elan-<arch>-apple-darwin.tar.gz` download, strict archive inspection, and installation into a disposable `ELAN_HOME` + `HOME` (confirming real `elan-init -y --default-toolchain none` installs Elan `>= 4.0.0` cleanly without downloading a Lean version or touching real `~/.elan`).
+  - Real `/usr/bin/xcode-select` detection check on macOS host.
+  - Compact `840×600` Dark Modern & Light Modern check of `#setup-tab-guide` (with **Install Lean…**) and `#lake-confirm` for **Uninstall Elan…**.

@@ -129,6 +129,13 @@ import {
   HELP_RESOURCES,
   visibleSetupIssues,
 } from './setup-diagnostics.mjs';
+import {
+  buildInstallCltConfirmCopy,
+  buildInstallElanConfirmCopy,
+  buildUninstallElanConfirmCopy,
+  buildUpdateElanConfirmCopy,
+  planInstallLeanStep,
+} from './system-setup.mjs';
 import { TerminalPane } from './terminal-pane.mjs';
 import { bindEditorSettings } from './unicode-settings.mjs';
 import { bindUnicodeSymbolPicker } from './unicode-symbol-picker.mjs';
@@ -5946,7 +5953,8 @@ const setupHelpDialog = (() => {
         button.disabled = exporting || !(canStart() && serverReady());
       } else if (
         action === 'app-settings' ||
-        action === 'file-new-lean-project'
+        action === 'file-new-lean-project' ||
+        action === 'setup-install-lean'
       ) {
         button.disabled = exporting || installing || toolsBusy();
       } else if (action === 'file-open-project') {
@@ -6284,104 +6292,110 @@ function applyGlobalElanOutcome(installedNames, newDefault) {
   }
 }
 
+async function selectDefaultToolchainWithOwner(owner, envPathExtensions) {
+  const current = () => transition === owner;
+  const inventory = await invoke('inspect_elan_toolchains', {
+    includeUsage: false,
+    envPathExtensions,
+  });
+  if (!current()) return false;
+
+  let published = [];
+  let choice;
+  const currentDisplay =
+    inventory.defaultToolchain?.display ?? 'None configured';
+  await workbenchPicker.open({
+    title: 'Select Default Lean Version',
+    description: `Current Elan default: ${currentDisplay}`,
+    placeholder: 'Filter channels/versions or enter an exact tag',
+    empty: 'No matching versions. Enter an exact tag such as v4.36.0.',
+    acceptLabel: 'Select',
+    current,
+    additionalChoices: {
+      label: 'Browse Published Releases',
+      loading: 'Loading published Lean releases…',
+      loaded: 'Published Lean releases loaded.',
+      failed:
+        'Could not load published Lean releases. Channels, installed versions, and exact tags remain available.',
+      async load(isCurrent) {
+        const pending =
+          import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+          window.ironLeanTest.publishedReleaseRequest
+            ? window.ironLeanTest.publishedReleaseRequest()
+            : invoke('list_published_toolchains');
+        const releases = await awaitWithCancellation(
+          pending,
+          AbortSignal.timeout(12_000),
+        );
+        if (isCurrent()) published = releases;
+      },
+    },
+    lookup: (query) => defaultToolchainPicks(inventory, published, query),
+    accept(item, isCurrent, commit) {
+      if (!isCurrent()) return false;
+      choice = item;
+      commit();
+      return true;
+    },
+  });
+  if (!choice || !current()) return false;
+
+  if (choice.requiresInstall) {
+    const targetLabel =
+      choice.target.kind === 'channel'
+        ? choice.target.channel
+        : choice.target.version;
+    const message =
+      choice.target.kind === 'channel'
+        ? `Install the latest '${targetLabel}' Lean 4 release and set Elan's default toolchain to '${targetLabel}'?\n\nNote: Unpinned standalone Lean files in Iron Lean require an exact default version pin (or a lean-toolchain file) under offline preflight.`
+        : `Download and install ${targetLabel} via Elan and set it as the default Lean version?`;
+    const decision = await confirmLakeAction(
+      'Set Default Lean Version',
+      message,
+      'Install and Set Default',
+      'Cancel',
+    );
+    if (decision !== 'confirm' || !current()) return false;
+  }
+
+  const stepText = choice.requiresInstall
+    ? `Installing and setting default Lean version (${choice.label})`
+    : `Setting default Lean version to ${choice.label}`;
+  const outcome = await withElanProgressDialog(
+    'Select Default Lean Version',
+    stepText,
+    ({ job, events }) =>
+      invoke('set_default_toolchain', {
+        job,
+        target: choice.target,
+        allowInstall: choice.requiresInstall,
+        envPathExtensions,
+        events,
+      }),
+  );
+  if (!current()) return false;
+  if (outcome.kind === 'cancelled') {
+    setStatus('Default Lean version update cancelled.');
+    return false;
+  }
+  applyGlobalElanOutcome(outcome.installed, outcome.defaultToolchain);
+  if (choice.target.kind === 'channel') {
+    setStatus(
+      `Default Lean version set to ${outcome.target} (unpinned standalone files require an exact pin under offline preflight).`,
+    );
+  } else {
+    setStatus(`Default Lean version set to ${outcome.target}.`);
+  }
+  return true;
+}
+
 async function selectDefaultToolchain() {
   if (installing || toolsBusy() || transition) return;
-  return projectTransition(async (owner) => {
-    const current = () => transition === owner;
-    const envPathExtensions = [...serverPreferences.envPathExtensions];
-    const inventory = await invoke('inspect_elan_toolchains', {
-      includeUsage: false,
-      envPathExtensions,
-    });
-    if (!current()) return;
-
-    let published = [];
-    let choice;
-    const currentDisplay =
-      inventory.defaultToolchain?.display ?? 'None configured';
-    await workbenchPicker.open({
-      title: 'Select Default Lean Version',
-      description: `Current Elan default: ${currentDisplay}`,
-      placeholder: 'Filter channels/versions or enter an exact tag',
-      empty: 'No matching versions. Enter an exact tag such as v4.36.0.',
-      acceptLabel: 'Select',
-      current,
-      additionalChoices: {
-        label: 'Browse Published Releases',
-        loading: 'Loading published Lean releases…',
-        loaded: 'Published Lean releases loaded.',
-        failed:
-          'Could not load published Lean releases. Channels, installed versions, and exact tags remain available.',
-        async load(isCurrent) {
-          const pending =
-            import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
-            window.ironLeanTest.publishedReleaseRequest
-              ? window.ironLeanTest.publishedReleaseRequest()
-              : invoke('list_published_toolchains');
-          const releases = await awaitWithCancellation(
-            pending,
-            AbortSignal.timeout(12_000),
-          );
-          if (isCurrent()) published = releases;
-        },
-      },
-      lookup: (query) => defaultToolchainPicks(inventory, published, query),
-      accept(item, isCurrent, commit) {
-        if (!isCurrent()) return false;
-        choice = item;
-        commit();
-        return true;
-      },
-    });
-    if (!choice || !current()) return;
-
-    if (choice.requiresInstall) {
-      const targetLabel =
-        choice.target.kind === 'channel'
-          ? choice.target.channel
-          : choice.target.version;
-      const message =
-        choice.target.kind === 'channel'
-          ? `Install the latest '${targetLabel}' Lean 4 release and set Elan's default toolchain to '${targetLabel}'?\n\nNote: Unpinned standalone Lean files in Iron Lean require an exact default version pin (or a lean-toolchain file) under offline preflight.`
-          : `Download and install ${targetLabel} via Elan and set it as the default Lean version?`;
-      const decision = await confirmLakeAction(
-        'Set Default Lean Version',
-        message,
-        'Install and Set Default',
-        'Cancel',
-      );
-      if (decision !== 'confirm' || !current()) return;
-    }
-
-    const stepText = choice.requiresInstall
-      ? `Installing and setting default Lean version (${choice.label})`
-      : `Setting default Lean version to ${choice.label}`;
-    const outcome = await withElanProgressDialog(
-      'Select Default Lean Version',
-      stepText,
-      ({ job, events }) =>
-        invoke('set_default_toolchain', {
-          job,
-          target: choice.target,
-          allowInstall: choice.requiresInstall,
-          envPathExtensions,
-          events,
-        }),
-    );
-    if (!current()) return;
-    if (outcome.kind === 'cancelled') {
-      setStatus('Default Lean version update cancelled.');
-      return;
-    }
-    applyGlobalElanOutcome(outcome.installed, outcome.defaultToolchain);
-    if (choice.target.kind === 'channel') {
-      setStatus(
-        `Default Lean version set to ${outcome.target} (unpinned standalone files require an exact pin under offline preflight).`,
-      );
-    } else {
-      setStatus(`Default Lean version set to ${outcome.target}.`);
-    }
-  });
+  return projectTransition((owner) =>
+    selectDefaultToolchainWithOwner(owner, [
+      ...serverPreferences.envPathExtensions,
+    ]),
+  );
 }
 
 async function updateReleaseChannel() {
@@ -6642,6 +6656,312 @@ async function uninstallLeanVersions() {
   });
 }
 
+async function runInstallAppleClt(
+  owner,
+  { allowSkip = false, report: initialReport } = {},
+) {
+  const current = () => transition === owner;
+  const envPathExtensions = [...serverPreferences.envPathExtensions];
+  const report =
+    initialReport ??
+    (await invoke('collect_setup_information', {
+      id: project?.id ?? null,
+      envPathExtensions,
+    }));
+  if (!current()) return 'cancel';
+  if (report.summary.cltInstalled) {
+    setStatus(
+      `Apple Command Line Tools are already installed (${report.summary.cltStatus}).`,
+    );
+    return 'already-installed';
+  }
+  const decision = await confirmLakeAction(
+    'Install Apple Command Line Tools',
+    buildInstallCltConfirmCopy(),
+    'Install Command Line Tools',
+    'Cancel',
+    allowSkip ? 'Skip for Now' : undefined,
+  );
+  if (!current() || decision === 'cancel') return 'cancel';
+  if (decision === 'secondary') return 'skip';
+
+  const outcome = await withElanProgressDialog(
+    'Install Apple Command Line Tools',
+    'Launching Apple Command Line Tools installer',
+    ({ job }) => invoke('install_apple_clt', { job }),
+  );
+  if (!current()) return 'cancel';
+  if (outcome.kind === 'cancelled') {
+    setStatus('Apple Command Line Tools installation cancelled.');
+    return 'cancel';
+  }
+  if (outcome.kind === 'alreadyInstalled') {
+    setStatus(
+      `Apple Command Line Tools are already installed at ${outcome.developerDir}.`,
+    );
+    return 'already-installed';
+  }
+  writeOutput(outcome.message);
+  setStatus(outcome.message);
+  return 'prompt-launched';
+}
+
+async function runInstallElan(owner, envPathExtensions, report) {
+  const current = () => transition === owner;
+  if (report.summary.elanState === 'error') {
+    const elanErr = report.errors?.find((issue) => issue.id === 'elan');
+    throw new Error(
+      elanErr?.detail ||
+        report.summary.elanStatus ||
+        'Elan failed to run. Inspect Setup Information before continuing.',
+    );
+  }
+  if (report.summary.elanState !== 'missing') {
+    const ver = report.summary.elanVersion
+      ? ` (${report.summary.elanVersion})`
+      : '';
+    setStatus(`Elan is already installed${ver}.`);
+    return 'already-installed';
+  }
+  if (!report.summary.elanHome) {
+    throw new Error(
+      'ELAN_HOME must be an absolute path (or unset with an absolute HOME) before installing Elan.',
+    );
+  }
+  const decision = await confirmLakeAction(
+    'Install Elan',
+    buildInstallElanConfirmCopy(report.summary.elanHome),
+    'Install Elan',
+    'Cancel',
+  );
+  if (decision !== 'confirm' || !current()) return 'cancel';
+
+  const outcome = await withElanProgressDialog(
+    'Install Elan',
+    'Downloading and installing Elan',
+    ({ job, events }) =>
+      invoke('install_elan', {
+        job,
+        envPathExtensions,
+        events,
+      }),
+  );
+  if (!current()) return 'cancel';
+  if (outcome.kind === 'cancelled') {
+    setStatus('Elan installation cancelled.');
+    return 'cancel';
+  }
+  if (outcome.kind === 'alreadyInstalled') {
+    setStatus(`Elan ${outcome.version} is already installed.`);
+    return 'already-installed';
+  }
+  if (project) project.leanFailure = undefined;
+  writeOutput(`Installed Elan ${outcome.version} into ${outcome.elanHome}.`);
+  setStatus(`Installed Elan ${outcome.version}.`);
+  return 'completed';
+}
+
+async function runUpdateElan(owner, envPathExtensions, report) {
+  const current = () => transition === owner;
+  if (active && !active.broken) {
+    throw new Error('Stop Lean before updating Elan.');
+  }
+  if (report.summary.elanState === 'missing') {
+    throw new Error('Elan is not installed. Run Install Elan first.');
+  }
+  if (report.summary.elanManagedExternally) {
+    throw new Error(
+      'Elan is managed outside ELAN_HOME (for example, by Homebrew). Update Elan using your package manager.',
+    );
+  }
+  const decision = await confirmLakeAction(
+    'Update Elan',
+    buildUpdateElanConfirmCopy(report.summary.elanVersion),
+    'Update Elan',
+    'Cancel',
+  );
+  if (decision !== 'confirm' || !current()) return 'cancel';
+
+  const outcome = await withElanProgressDialog(
+    'Update Elan',
+    'Updating Elan',
+    ({ job, events }) =>
+      invoke('update_elan', {
+        job,
+        envPathExtensions,
+        events,
+      }),
+  );
+  if (!current()) return 'cancel';
+  if (outcome.kind === 'cancelled') {
+    setStatus('Elan update cancelled.');
+    return 'cancel';
+  }
+  if (project) project.leanFailure = undefined;
+  writeOutput(
+    `Updated Elan from ${outcome.beforeVersion} to ${outcome.afterVersion}.`,
+  );
+  setStatus(`Updated Elan to ${outcome.afterVersion}.`);
+  return 'completed';
+}
+
+async function installAppleClt() {
+  if (installing || toolsBusy() || transition) return;
+  return projectTransition((owner) => runInstallAppleClt(owner));
+}
+
+async function installElan() {
+  if (installing || toolsBusy() || transition) return;
+  return projectTransition(async (owner) => {
+    const envPathExtensions = [...serverPreferences.envPathExtensions];
+    const report = await invoke('collect_setup_information', {
+      id: project?.id ?? null,
+      envPathExtensions,
+    });
+    if (transition !== owner) return;
+    await runInstallElan(owner, envPathExtensions, report);
+  });
+}
+
+async function updateElan() {
+  if (installing || toolsBusy() || transition) return;
+  return projectTransition(async (owner) => {
+    if (active && !active.broken) {
+      throw new Error('Stop Lean before updating Elan.');
+    }
+    const envPathExtensions = [...serverPreferences.envPathExtensions];
+    const report = await invoke('collect_setup_information', {
+      id: project?.id ?? null,
+      envPathExtensions,
+    });
+    if (transition !== owner) return;
+    await runUpdateElan(owner, envPathExtensions, report);
+  });
+}
+
+async function uninstallElan() {
+  if (installing || toolsBusy() || transition) return;
+  return projectTransition(async (owner) => {
+    const current = () => transition === owner;
+    if (active && !active.broken) {
+      throw new Error('Stop Lean before uninstalling Elan.');
+    }
+    const envPathExtensions = [...serverPreferences.envPathExtensions];
+    const report = await invoke('collect_setup_information', {
+      id: project?.id ?? null,
+      envPathExtensions,
+    });
+    if (!current()) return;
+    if (report.summary.elanState === 'missing') {
+      setStatus('Elan is not installed.');
+      return;
+    }
+    if (report.summary.elanManagedExternally || !report.summary.elanHome) {
+      throw new Error(
+        'Elan is managed outside ELAN_HOME (for example, by Homebrew). Uninstall it using your package manager.',
+      );
+    }
+    const targetHome = report.summary.elanHome;
+    const decision = await confirmLakeAction(
+      'Uninstall Elan',
+      buildUninstallElanConfirmCopy(targetHome),
+      'Uninstall Elan',
+      'Cancel',
+    );
+    if (decision !== 'confirm' || !current()) return;
+
+    const outcome = await withElanProgressDialog(
+      'Uninstall Elan',
+      `Uninstalling Elan from ${targetHome}`,
+      ({ job, events }) =>
+        invoke('uninstall_elan', {
+          job,
+          expectedElanHome: targetHome,
+          envPathExtensions,
+          events,
+        }),
+    );
+    if (!current()) return;
+    if (outcome.kind === 'cancelled') {
+      const msg =
+        outcome.message ??
+        'Elan uninstallation was cancelled. Open Setup Guide to inspect its current state.';
+      writeOutput(msg);
+      setStatus(msg);
+      return;
+    }
+    setMissingToolchain(undefined);
+    writeOutput(`Uninstalled Elan from ${outcome.elanHome}.`);
+    setStatus(`Uninstalled Elan from ${outcome.elanHome}.`);
+  });
+}
+
+async function installLeanGuided() {
+  if (installing || toolsBusy() || transition) return;
+  return projectTransition(async (owner) => {
+    const current = () => transition === owner;
+    const envPathExtensions = [...serverPreferences.envPathExtensions];
+    let skipClt = false;
+    let updatedElanOnce = false;
+    for (let stepCount = 0; stepCount < 5; stepCount++) {
+      if (!current()) return;
+      const report = await invoke('collect_setup_information', {
+        id: project?.id ?? null,
+        envPathExtensions,
+      });
+      if (!current()) return;
+      const plan = planInstallLeanStep(report, { skipClt });
+      if (plan.step === 'error') {
+        throw new Error(plan.reason);
+      }
+      if (plan.step === 'clt') {
+        const res = await runInstallAppleClt(owner, {
+          allowSkip: true,
+          report,
+        });
+        if (res === 'skip') {
+          skipClt = true;
+          continue;
+        }
+        if (res === 'already-installed') continue;
+        return;
+      }
+      if (plan.step === 'install-elan') {
+        const res = await runInstallElan(owner, envPathExtensions, report);
+        if (res === 'cancel') return;
+        continue;
+      }
+      if (plan.step === 'update-elan') {
+        if (updatedElanOnce) {
+          throw new Error(
+            'Elan is still older than 4.0.0 after updating. Update Elan manually and retry.',
+          );
+        }
+        const res = await runUpdateElan(owner, envPathExtensions, report);
+        if (res === 'cancel') return;
+        updatedElanOnce = true;
+        continue;
+      }
+      if (plan.step === 'select-toolchain') {
+        await selectDefaultToolchainWithOwner(owner, envPathExtensions);
+        return;
+      }
+      const choice = await confirmLakeAction(
+        'Install Lean',
+        `Elan (${report.summary.elanVersion ?? 'installed'}) and Lean 4 are already installed.\n\nChoose a default Lean version now, or cancel to keep your current setup.`,
+        'Select Default Lean Version…',
+        'Cancel',
+      );
+      if (choice === 'confirm' && current()) {
+        await selectDefaultToolchainWithOwner(owner, envPathExtensions);
+      } else if (current()) {
+        setStatus('Lean 4 is already installed.');
+      }
+      return;
+    }
+  });
+}
+
 function permitsWorkbench(owner = false) {
   return !transition || transition === owner;
 }
@@ -6862,6 +7182,26 @@ const commands = {
   ),
   'setup-uninstall-toolchains': workbenchCommand(
     uninstallLeanVersions,
+    () => !installing && !toolsBusy(),
+  ),
+  'setup-install-lean': workbenchCommand(
+    installLeanGuided,
+    () => !installing && !toolsBusy(),
+  ),
+  'setup-install-deps': workbenchCommand(
+    installAppleClt,
+    () => !installing && !toolsBusy(),
+  ),
+  'setup-install-elan': workbenchCommand(
+    installElan,
+    () => !installing && !toolsBusy(),
+  ),
+  'setup-update-elan': workbenchCommand(
+    updateElan,
+    () => !installing && !toolsBusy(),
+  ),
+  'setup-uninstall-elan': workbenchCommand(
+    uninstallElan,
     () => !installing && !toolsBusy(),
   ),
   'docs-show-setup-guide': workbenchCommand(

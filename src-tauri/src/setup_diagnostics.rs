@@ -71,8 +71,12 @@ pub struct SetupSummary {
     pub app_version: String,
     pub curl_status: String,
     pub clt_status: String,
+    pub clt_installed: bool,
     pub git_status: String,
     pub elan_status: String,
+    pub elan_state: String,
+    pub elan_home: Option<String>,
+    pub elan_managed_externally: bool,
     pub elan_version: Option<String>,
     pub active_toolchain: String,
     pub active_resolution: String,
@@ -103,13 +107,14 @@ pub struct SetupEnvironment {
 }
 
 impl SetupEnvironment {
-    pub fn current() -> Self {
-        Self {
+    pub fn current() -> Result<Self, String> {
+        let xcode_select = crate::system_setup::resolve_xcode_select_binary()?;
+        Ok(Self {
             elan_home: env::var_os("ELAN_HOME"),
             home: env::var_os("HOME"),
             path: env::var_os("PATH"),
-            xcode_select: None,
-        }
+            xcode_select: Some(xcode_select),
+        })
     }
 }
 
@@ -404,7 +409,7 @@ fn darwin_release() -> String {
     sanitize_inline(&rel.to_string_lossy())
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     if !path.is_absolute() || !path.is_file() {
         return false;
     }
@@ -542,6 +547,11 @@ pub fn collect_setup_information_with(
         "Unknown".into()
     };
 
+    let resolved_elan_home = crate::system_setup::resolve_elan_home(
+        setup_env.elan_home.as_deref(),
+        setup_env.home.as_deref(),
+    )
+    .ok();
     let mut summary = SetupSummary {
         operating_system: format!("macOS {product_ver} (Darwin {})", darwin_release()),
         cpu_architecture: env::consts::ARCH.to_owned(),
@@ -550,8 +560,14 @@ pub fn collect_setup_information_with(
         app_version: env!("CARGO_PKG_VERSION").to_owned(),
         curl_status: "Not installed".into(),
         clt_status: "Not installed".into(),
+        clt_installed: false,
         git_status: "Not installed".into(),
         elan_status: "Not installed".into(),
+        elan_state: "missing".into(),
+        elan_home: resolved_elan_home
+            .as_ref()
+            .map(|p| sanitize_inline(&p.to_string_lossy())),
+        elan_managed_externally: false,
         elan_version: None,
         active_toolchain: "None".into(),
         active_resolution: "None".into(),
@@ -637,6 +653,7 @@ pub fn collect_setup_information_with(
             }
         }
     }
+    summary.clt_installed = has_clt_git;
     if !has_clt_git {
         summary.clt_status = "Missing (run xcode-select --install)".into();
         summary.git_status = "Not installed".into();
@@ -663,6 +680,9 @@ pub fn collect_setup_information_with(
     }
 
     if let Some(elan) = elan_path {
+        summary.elan_managed_externally = resolved_elan_home
+            .as_ref()
+            .is_none_or(|home| crate::system_setup::verify_self_managed_elan(&elan, home).is_err());
         match run_bounded(&elan, &["--version"], root_dir, &child_envs) {
             Ok(out) if out.success => {
                 let first = sanitize_inline(out.stdout.lines().next().unwrap_or(""));
@@ -678,8 +698,10 @@ pub fn collect_setup_information_with(
                     summary.elan_version = Some(ver_str.clone());
                     if major >= 4 {
                         elan_up_to_date = true;
+                        summary.elan_state = "ready".into();
                         summary.elan_status = format!("Up to date ({ver_str})");
                     } else {
+                        summary.elan_state = "outdated".into();
                         summary.elan_status =
                             format!("Outdated ({ver_str}; Elan 4.0.0 or later is required)");
                         summary.lean_status =
@@ -693,6 +715,7 @@ pub fn collect_setup_information_with(
                         });
                     }
                 } else {
+                    summary.elan_state = "error".into();
                     summary.elan_status = format!("Error (unexpected output: {first})");
                     errors.push(SetupIssue {
                         id: "elan".into(),
@@ -703,6 +726,7 @@ pub fn collect_setup_information_with(
             }
             Ok(out) => {
                 let msg = sanitize_inline(&format!("{} {}", out.stdout, out.stderr));
+                summary.elan_state = "error".into();
                 summary.elan_status = format!("Error ({msg})");
                 errors.push(SetupIssue {
                     id: "elan".into(),
@@ -712,6 +736,7 @@ pub fn collect_setup_information_with(
             }
             Err(err) => {
                 let msg = sanitize_inline(&err);
+                summary.elan_state = "error".into();
                 summary.elan_status = format!("Error ({msg})");
                 errors.push(SetupIssue {
                     id: "elan".into(),
@@ -912,6 +937,7 @@ pub fn collect_setup_information_with(
                     }
                     Err(err) => {
                         let msg = sanitize_inline(&err.to_string());
+                        summary.elan_state = "error".into();
                         errors.push(SetupIssue {
                             id: "elan".into(),
                             title: "Invalid Elan state output".into(),
@@ -921,6 +947,7 @@ pub fn collect_setup_information_with(
                 },
                 Ok(out) => {
                     let msg = sanitize_inline(&format!("{} {}", out.stdout, out.stderr));
+                    summary.elan_state = "error".into();
                     errors.push(SetupIssue {
                         id: "elan".into(),
                         title: "Elan dump-state failed".into(),
@@ -929,6 +956,7 @@ pub fn collect_setup_information_with(
                 }
                 Err(err) => {
                     let msg = sanitize_inline(&err);
+                    summary.elan_state = "error".into();
                     errors.push(SetupIssue {
                         id: "elan".into(),
                         title: "Elan dump-state failed".into(),
@@ -938,6 +966,7 @@ pub fn collect_setup_information_with(
             }
         }
     } else {
+        summary.elan_state = "missing".into();
         summary.elan_status = "Not installed".into();
         summary.lean_status = "Not installed".into();
         summary.lake_status = "Not installed".into();
@@ -1134,7 +1163,7 @@ fn ensure_dir_at(parent: &File, name: &str) -> io::Result<File> {
     open_at(parent, name, libc::O_DIRECTORY)
 }
 
-fn is_forbidden_system_root(canonical: &Path) -> bool {
+pub(crate) fn is_forbidden_system_root(canonical: &Path) -> bool {
     if canonical == Path::new("/") {
         return true;
     }

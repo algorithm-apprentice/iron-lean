@@ -67,6 +67,11 @@ import {
 } from './standalone-files.mjs';
 import { symbolSource, verifySymbolNavigation } from './symbol-navigation.mjs';
 import {
+  createSystemSetupFixture,
+  verifySystemSetupPreProject,
+  verifySystemSetupProject,
+} from './system-setup.mjs';
+import {
   createUpdateDependencyFixture,
   verifyUpdateDependency,
 } from './update-dependency.mjs';
@@ -103,6 +108,7 @@ const terminalOnly =
   physicalTerminal || process.argv.includes('--project-terminal');
 const setupDiagnosticsOnly = process.argv.includes('--setup-diagnostics');
 const elanManagerOnly = process.argv.includes('--elan-manager');
+const systemSetupOnly = process.argv.includes('--system-setup');
 const standaloneFilesOnly =
   process.argv.includes('--standalone-files') ||
   process.argv.includes('--standalone-picker-ax');
@@ -199,6 +205,7 @@ let downloadFixture;
 let updateDependencyFixture;
 let terminalFixture;
 let elanManagerFixture;
+let systemSetupFixture;
 if (!mathlib) {
   await mkdir(project);
   for (const file of ['lean-toolchain', 'lakefile.toml', 'Proof.lean']) {
@@ -680,6 +687,13 @@ exec "$IRON_LEAN_REAL_ELAN" "$@"
     downloadFixture = { sources: updateDependencyFixture.sources };
   }
 }
+if (systemSetupOnly) {
+  systemSetupFixture = await createSystemSetupFixture(
+    sandbox,
+    join(localElan, 'bin/elan'),
+    join(localElan, 'toolchains', 'leanprover--lean4---v4.36.0'),
+  );
+}
 const listener = createServer();
 await new Promise((resolve) => listener.listen(0, '127.0.0.1', resolve));
 const { port } = listener.address();
@@ -740,6 +754,16 @@ const app = spawn(binary, {
       ? {
           IRON_LEAN_TEST_EXPORT_PATH: join(sandbox, 'setup-info.md'),
           IRON_LEAN_TEST_OPEN_URL_LOG: join(sandbox, 'help-urls.log'),
+        }
+      : {}),
+    ...(systemSetupFixture
+      ? {
+          HOME: systemSetupFixture.testHome,
+          ELAN_HOME: systemSetupFixture.elanHome,
+          ELAN_TOOLCHAIN: '',
+          PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+          IRON_LEAN_TEST_XCODE_SELECT: systemSetupFixture.xcodeSelectStub,
+          IRON_LEAN_TEST_ELAN_ARCHIVE: systemSetupFixture.elanArchive,
         }
       : {}),
   },
@@ -1122,6 +1146,14 @@ try {
       eventually,
       fixture: elanManagerFixture,
       capture,
+    });
+  } else if (systemSetupOnly) {
+    await verifySystemSetupPreProject({
+      js,
+      menu,
+      dispatch,
+      eventually,
+      fixture: systemSetupFixture,
     });
   }
   await js(
@@ -1529,6 +1561,17 @@ try {
       start,
       state,
       hasGoals,
+    });
+  } else if (systemSetupOnly) {
+    await verifySystemSetupProject({
+      js,
+      menu,
+      dispatch,
+      eventually,
+      start,
+      state,
+      hasGoals,
+      fixture: systemSetupFixture,
     });
   } else if (terminalOnly) {
     await verifyProjectTerminal({

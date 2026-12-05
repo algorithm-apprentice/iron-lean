@@ -813,16 +813,20 @@ async function verifyWindowIsolation(js, eventually) {
       invoke('update_release_channel', {job: 1, channel: 'stable', envPathExtensions: [], events: '__CHANNEL__:0'}),
       invoke('uninstall_toolchains', {job: 1, toolchains: ['leanprover/lean4:v4.36.0'], envPathExtensions: [], events: '__CHANNEL__:0'}),
       invoke('cancel_elan_job', {job: 1}),
+      invoke('install_apple_clt', {job: 1}),
+      invoke('install_elan', {job: 1, envPathExtensions: [], events: '__CHANNEL__:0'}),
+      invoke('update_elan', {job: 1, envPathExtensions: [], events: '__CHANNEL__:0'}),
+      invoke('uninstall_elan', {job: 1, expectedElanHome: '/tmp/nope', envPathExtensions: [], events: '__CHANNEL__:0'}),
       invoke('plugin:event|emit', {event: 'file-command', payload: 'lean-stop'}),
       invoke('plugin:event|emit_to', {target: {kind: 'Window', label: 'main'}, event: 'file-command', payload: 'lean-stop'}),
       invoke('plugin:event|unlisten', {event: 'unused-detached-test-event', eventId: 4294967295}),
       call('insertText', ['unrequested', 'above']),
     ].map(request => request.then(() => null, error => String(error))));`);
-  assert.equal(errors.length, 34);
-  for (const error of errors.slice(0, 30))
+  assert.equal(errors.length, 38);
+  for (const error of errors.slice(0, 34))
     assert.match(error, /only available in the main window/);
-  for (const error of errors.slice(30, 33)) assert.match(error, /not allowed/);
-  assert.match(errors[33], /Unsupported InfoView action/);
+  for (const error of errors.slice(34, 37)) assert.match(error, /not allowed/);
+  assert.match(errors[37], /Unsupported InfoView action/);
   await js(`window.blockedScripts = [];
     document.addEventListener('securitypolicyviolation', event => {
       if (event.violatedDirective.startsWith('script-src')) window.blockedScripts.push(event.blockedURI);

@@ -39,6 +39,11 @@ use iron_lean::{
         HelpResource, SetupEnvironment, SetupReport, WorkspaceSetupContext,
     },
     startup_log::read_startup_log,
+    system_setup::{
+        current_elan_install_source, install_apple_clt_with, install_elan_with,
+        resolve_xcode_select_binary, uninstall_elan_with, update_elan_with, CltInstallOutcome,
+        ElanInstallOutcome, ElanUninstallOutcome, ElanUpdateOutcome,
+    },
     terminal::{
         resolve_shell, run_pty, terminal_path, wait_cleanup, Cleanup, Pty, TerminalEvent,
         TerminalObservation, TerminalOwner, TerminalSize, INPUT_CHUNK_MAX,
@@ -413,6 +418,130 @@ fn cancel_elan_job(
     Ok(())
 }
 
+#[tauri::command]
+async fn install_apple_clt(
+    window: WebviewWindow,
+    job: u32,
+    elan_jobs: State<'_, ElanJobState>,
+) -> Result<CltInstallOutcome> {
+    require_main_window(window.label())?;
+    let slot = elan_jobs.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let xcode_select = resolve_xcode_select_binary()?;
+        install_apple_clt_with(job, &xcode_select, &slot)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn install_elan(
+    window: WebviewWindow,
+    job: u32,
+    env_path_extensions: Vec<String>,
+    events: Channel<ElanJobEvent>,
+    elan_jobs: State<'_, ElanJobState>,
+) -> Result<ElanInstallOutcome> {
+    require_main_window(window.label())?;
+    let slot = elan_jobs.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = current_elan_install_source()?;
+        let raw_env = ElanEnvironment {
+            elan_home: env::var_os("ELAN_HOME"),
+            home: env::var_os("HOME"),
+            path: env::var_os("PATH"),
+        };
+        install_elan_with(
+            job,
+            &env_path_extensions,
+            &raw_env,
+            &slot,
+            source,
+            move |event| {
+                let _ = events.send(event);
+            },
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn update_elan(
+    window: WebviewWindow,
+    job: u32,
+    env_path_extensions: Vec<String>,
+    events: Channel<ElanJobEvent>,
+    server_slot: State<'_, ServerSlot>,
+    lake_jobs: State<'_, LakeJobState>,
+    elan_jobs: State<'_, ElanJobState>,
+) -> Result<ElanUpdateOutcome> {
+    require_main_window(window.label())?;
+    let server = Arc::clone(&server_slot.0);
+    let lake = lake_jobs.0.clone();
+    let slot = elan_jobs.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let raw_env = ElanEnvironment {
+            elan_home: env::var_os("ELAN_HOME"),
+            home: env::var_os("HOME"),
+            path: env::var_os("PATH"),
+        };
+        update_elan_with(
+            job,
+            &env_path_extensions,
+            &raw_env,
+            &slot,
+            move || active_toolchain_state_from(&server),
+            move || lake.is_busy(),
+            move |event| {
+                let _ = events.send(event);
+            },
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn uninstall_elan(
+    window: WebviewWindow,
+    job: u32,
+    expected_elan_home: String,
+    env_path_extensions: Vec<String>,
+    events: Channel<ElanJobEvent>,
+    server_slot: State<'_, ServerSlot>,
+    lake_jobs: State<'_, LakeJobState>,
+    elan_jobs: State<'_, ElanJobState>,
+) -> Result<ElanUninstallOutcome> {
+    require_main_window(window.label())?;
+    let server = Arc::clone(&server_slot.0);
+    let lake = lake_jobs.0.clone();
+    let slot = elan_jobs.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let raw_env = ElanEnvironment {
+            elan_home: env::var_os("ELAN_HOME"),
+            home: env::var_os("HOME"),
+            path: env::var_os("PATH"),
+        };
+        uninstall_elan_with(
+            job,
+            expected_elan_home,
+            &env_path_extensions,
+            &raw_env,
+            &slot,
+            move || active_toolchain_state_from(&server),
+            move || lake.is_busy(),
+            move |event| {
+                let _ = events.send(event);
+            },
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum ExportOutcome {
@@ -443,7 +572,8 @@ async fn collect_setup_information(
     let workspaces = Arc::clone(&workspaces.0);
     tauri::async_runtime::spawn_blocking(move || {
         let context = workspace_setup_context(&workspaces, id)?;
-        collect_setup_information_with(context, &env_path_extensions, &SetupEnvironment::current())
+        let setup_env = SetupEnvironment::current()?;
+        collect_setup_information_with(context, &env_path_extensions, &setup_env)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -514,7 +644,8 @@ async fn export_setup_information(
     let workspaces_for_collect = Arc::clone(&workspaces.0);
     let report = tauri::async_runtime::spawn_blocking(move || {
         let context = workspace_setup_context(&workspaces_for_collect, id)?;
-        collect_setup_information_with(context, &env_path_extensions, &SetupEnvironment::current())
+        let setup_env = SetupEnvironment::current()?;
+        collect_setup_information_with(context, &env_path_extensions, &setup_env)
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -2950,6 +3081,11 @@ fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
         | "setup-select-default-toolchain"
         | "setup-update-release-channel"
         | "setup-uninstall-toolchains"
+        | "setup-install-lean"
+        | "setup-install-deps"
+        | "setup-install-elan"
+        | "setup-update-elan"
+        | "setup-uninstall-elan"
         | "docs-show-setup-guide"
         | "troubleshooting-show-guide"
         | "troubleshooting-show-setup-information"
@@ -3362,6 +3498,44 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         None,
         false,
     )?;
+    let system_setup = Submenu::new(app, "System Setup", true)?;
+    append(
+        &system_setup,
+        "setup-install-lean",
+        "Install Lean…",
+        None,
+        false,
+    )?;
+    system_setup.append(&PredefinedMenuItem::separator(app)?)?;
+    append(
+        &system_setup,
+        "setup-install-deps",
+        "Install Apple Command Line Tools…",
+        None,
+        false,
+    )?;
+    append(
+        &system_setup,
+        "setup-install-elan",
+        "Install Elan…",
+        None,
+        false,
+    )?;
+    append(
+        &system_setup,
+        "setup-update-elan",
+        "Update Elan…",
+        None,
+        false,
+    )?;
+    append(
+        &system_setup,
+        "setup-uninstall-elan",
+        "Uninstall Elan…",
+        None,
+        false,
+    )?;
+    lean.append(&system_setup)?;
     let window = submenu("Window")?;
     // The Window submenu's last stock item is Close Window; File owns it now.
     window.remove_at(window.items()?.len().saturating_sub(1))?;
@@ -3510,6 +3684,10 @@ fn main() {
             update_release_channel,
             uninstall_toolchains,
             cancel_elan_job,
+            install_apple_clt,
+            install_elan,
+            update_elan,
+            uninstall_elan,
             load_preferences,
             save_preferences,
             commit_workspace,

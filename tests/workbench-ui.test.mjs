@@ -113,3 +113,10 @@ test('exposes compact #elan-uninstall-dialog with safe Cancel focus', () => {
   assert.match(html, /id="elan-uninstall-confirm"/);
   assert.match(html, /id="elan-uninstall-cancel"[^>]*autofocus/);
 });
+
+test('exposes Install Lean follow-up button in #setup-tab-guide', () => {
+  assert.match(
+    html,
+    /<section id="setup-tab-guide"[\s\S]*?data-setup-action="setup-install-lean"/,
+  );
+});
