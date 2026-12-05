@@ -817,16 +817,19 @@ async function verifyWindowIsolation(js, eventually) {
       invoke('install_elan', {job: 1, envPathExtensions: [], events: '__CHANNEL__:0'}),
       invoke('update_elan', {job: 1, envPathExtensions: [], events: '__CHANNEL__:0'}),
       invoke('uninstall_elan', {job: 1, expectedElanHome: '/tmp/nope', envPathExtensions: [], events: '__CHANNEL__:0'}),
+      invoke('search_loogle', {job: 1, query: 'Nat.add_comm'}),
+      invoke('cancel_loogle_search', {job: 1}),
+      invoke('open_loogle_doc', {module: 'Init.Data.Nat.Basic', name: 'Nat.add_comm'}),
       invoke('plugin:event|emit', {event: 'file-command', payload: 'lean-stop'}),
       invoke('plugin:event|emit_to', {target: {kind: 'Window', label: 'main'}, event: 'file-command', payload: 'lean-stop'}),
       invoke('plugin:event|unlisten', {event: 'unused-detached-test-event', eventId: 4294967295}),
       call('insertText', ['unrequested', 'above']),
     ].map(request => request.then(() => null, error => String(error))));`);
-  assert.equal(errors.length, 38);
-  for (const error of errors.slice(0, 34))
+  assert.equal(errors.length, 41);
+  for (const error of errors.slice(0, 37))
     assert.match(error, /only available in the main window/);
-  for (const error of errors.slice(34, 37)) assert.match(error, /not allowed/);
-  assert.match(errors[37], /Unsupported InfoView action/);
+  for (const error of errors.slice(37, 40)) assert.match(error, /not allowed/);
+  assert.match(errors[40], /Unsupported InfoView action/);
   await js(`window.blockedScripts = [];
     document.addEventListener('securitypolicyviolation', event => {
       if (event.violatedDirective.startsWith('script-src')) window.blockedScripts.push(event.blockedURI);

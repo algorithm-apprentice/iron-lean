@@ -318,7 +318,9 @@ pub fn strip_terminal_sequences(raw: &str) -> String {
                     }
                 }
                 _ => {
-                    index += 1;
+                    if bytes[index].is_ascii() {
+                        index += 1;
+                    }
                 }
             }
             continue;

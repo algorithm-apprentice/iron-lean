@@ -377,6 +377,26 @@
         </div>
       </form>
     </dialog>
+    <dialog id="loogle-dialog" aria-labelledby="loogle-title">
+      <form method="dialog" id="loogle-form">
+        <h2 id="loogle-title">Search with Loogle</h2>
+        <p class="loogle-notice">Queries are sent to <code>https://loogle.lean-lang.org</code> only when you press Search.</p>
+        <div class="loogle-search-row">
+          <input id="loogle-query" type="text" spellcheck="false" autocomplete="off" aria-label="Loogle query" placeholder="e.g. Nat.add_comm or ∀ (n : ℕ), _ + _ = _">
+          <button type="submit" id="loogle-search-button">Search</button>
+          <button type="button" id="loogle-cancel-button" hidden>Cancel Search</button>
+        </div>
+        <p id="loogle-unicode-hint" class="loogle-hint" hidden></p>
+        <div id="loogle-history" class="loogle-chip-bar" hidden></div>
+        <div id="loogle-suggestions" class="loogle-chip-bar" hidden></div>
+        <p id="loogle-status" role="status"></p>
+        <p id="loogle-error" role="alert" hidden></p>
+        <ul id="loogle-results" aria-label="Loogle search results"></ul>
+        <div class="settings-actions">
+          <button type="button" id="loogle-close">Close</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="workspace-edit-preview" aria-labelledby="workspace-edit-heading">
       <form method="dialog">
         <h2 id="workspace-edit-heading">Review Lean changes</h2>

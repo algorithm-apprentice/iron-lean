@@ -45,6 +45,11 @@ import {
   verifyLakeWorkflows,
 } from './lake-workflows.mjs';
 import { verifyLakefileEditing } from './lakefile-editing.mjs';
+import {
+  startMockLoogleServer,
+  verifyLooglePreProject,
+  verifyLoogleProject,
+} from './loogle.mjs';
 import { jumpSource, verifySourceJumps } from './navigation.mjs';
 import {
   createNestedProjectFixture,
@@ -109,6 +114,7 @@ const terminalOnly =
 const setupDiagnosticsOnly = process.argv.includes('--setup-diagnostics');
 const elanManagerOnly = process.argv.includes('--elan-manager');
 const systemSetupOnly = process.argv.includes('--system-setup');
+const loogleOnly = process.argv.includes('--loogle');
 const standaloneFilesOnly =
   process.argv.includes('--standalone-files') ||
   process.argv.includes('--standalone-picker-ax');
@@ -206,6 +212,7 @@ let updateDependencyFixture;
 let terminalFixture;
 let elanManagerFixture;
 let systemSetupFixture;
+let loogleServer;
 if (!mathlib) {
   await mkdir(project);
   for (const file of ['lean-toolchain', 'lakefile.toml', 'Proof.lean']) {
@@ -694,6 +701,9 @@ if (systemSetupOnly) {
     join(localElan, 'toolchains', 'leanprover--lean4---v4.36.0'),
   );
 }
+if (loogleOnly) {
+  loogleServer = await startMockLoogleServer();
+}
 const listener = createServer();
 await new Promise((resolve) => listener.listen(0, '127.0.0.1', resolve));
 const { port } = listener.address();
@@ -764,6 +774,12 @@ const app = spawn(binary, {
           PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
           IRON_LEAN_TEST_XCODE_SELECT: systemSetupFixture.xcodeSelectStub,
           IRON_LEAN_TEST_ELAN_ARCHIVE: systemSetupFixture.elanArchive,
+        }
+      : {}),
+    ...(loogleServer
+      ? {
+          IRON_LEAN_TEST_LOOGLE_URL: loogleServer.url,
+          IRON_LEAN_TEST_OPEN_URL_LOG: join(sandbox, 'loogle-urls.log'),
         }
       : {}),
   },
@@ -1154,6 +1170,15 @@ try {
       dispatch,
       eventually,
       fixture: systemSetupFixture,
+    });
+  } else if (loogleOnly) {
+    await verifyLooglePreProject({
+      js,
+      menu,
+      dispatch,
+      eventually,
+      mockServer: loogleServer,
+      urlLogPath: join(sandbox, 'loogle-urls.log'),
     });
   }
   await js(
@@ -1572,6 +1597,14 @@ try {
       state,
       hasGoals,
       fixture: systemSetupFixture,
+    });
+  } else if (loogleOnly) {
+    await verifyLoogleProject({
+      js,
+      dispatch,
+      eventually,
+      clickFile,
+      mockServer: loogleServer,
     });
   } else if (terminalOnly) {
     await verifyProjectTerminal({
@@ -10576,6 +10609,7 @@ try {
     );
   }
 } finally {
+  if (loogleServer) await loogleServer.close().catch(() => undefined);
   if (approvedInstall)
     await writeFile(join(elanHome, 'release-install'), '').catch(
       () => undefined,

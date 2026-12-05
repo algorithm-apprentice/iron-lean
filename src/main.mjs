@@ -109,6 +109,14 @@ import { leanSavePlan } from './lean-save.mjs';
 import { bindLeanSemanticProvider } from './lean-semantic-provider.mjs';
 import { workspaceSymbols } from './lean-symbols.mjs';
 import { bindLeanUnicodeInput } from './lean-unicode-input.mjs';
+import {
+  convertLoogleAbbreviation,
+  extractLooglePrefill,
+  MAX_LOOGLE_QUERY_BYTES,
+  previewLoogleAbbreviation,
+  pushLoogleHistory,
+  utf8ByteLength,
+} from './loogle.mjs';
 import { bindNavigationResults } from './navigation-results.mjs';
 import { bindProblemsPanel } from './problems-panel.mjs';
 import {
@@ -137,6 +145,7 @@ import {
   planInstallLeanStep,
 } from './system-setup.mjs';
 import { TerminalPane } from './terminal-pane.mjs';
+import { defaultUnicodePreferences } from './unicode-preferences.mjs';
 import { bindEditorSettings } from './unicode-settings.mjs';
 import { bindUnicodeSymbolPicker } from './unicode-symbol-picker.mjs';
 import { symbolHover } from './unicode-symbols.mjs';
@@ -858,6 +867,7 @@ const unicodeInput = bindLeanUnicodeInput(
   },
   writeOutput,
 );
+let unicodePreferences = defaultUnicodePreferences();
 let proofPreferences = defaultProofPreferences();
 let infoviewConfig = defaultInfoviewConfig;
 let infoviewTypography = resolveInfoviewTypography();
@@ -867,6 +877,7 @@ let configurationNotice = null;
 const editorSettings = bindEditorSettings(
   element('unicode-settings'),
   ({ unicode, proof }) => {
+    unicodePreferences = unicode;
     unicodeInput.setPreferences(unicode);
     leanLanguage.setPreferences(unicode);
     proofPreferences = proof;
@@ -6962,6 +6973,409 @@ async function installLeanGuided() {
   });
 }
 
+const loogleDialog = (() => {
+  const dialog = element('loogle-dialog');
+  const form = element('loogle-form');
+  const queryInput = element('loogle-query');
+  const searchButton = element('loogle-search-button');
+  const cancelButton = element('loogle-cancel-button');
+  const unicodeHint = element('loogle-unicode-hint');
+  const historyBar = element('loogle-history');
+  const suggestionsBar = element('loogle-suggestions');
+  const statusEl = element('loogle-status');
+  const errorEl = element('loogle-error');
+  const resultsEl = element('loogle-results');
+  const closeButton = element('loogle-close');
+
+  let loogleJobId = 0;
+  let activeJob = null;
+  let lastQuery = '';
+  let history = [];
+  let insertTarget;
+
+  const showError = (text = '') => {
+    errorEl.textContent = text;
+    errorEl.hidden = !text;
+  };
+  const setDialogStatus = (text = '') => {
+    statusEl.textContent = text;
+  };
+  const setSearching = (job) => {
+    activeJob = job;
+    const busy = job !== null;
+    searchButton.disabled = busy;
+    cancelButton.hidden = !busy;
+    cancelButton.disabled = !busy;
+  };
+
+  function updateUnicodeHint() {
+    if (
+      !unicodePreferences.enabled ||
+      queryInput.selectionStart !== queryInput.selectionEnd
+    ) {
+      unicodeHint.textContent = '';
+      unicodeHint.hidden = true;
+      return;
+    }
+    const hint = previewLoogleAbbreviation(
+      queryInput.value,
+      queryInput.selectionStart ?? 0,
+      unicodePreferences.leader,
+      unicodeInput.abbreviations(),
+    );
+    unicodeHint.textContent = hint;
+    unicodeHint.hidden = !hint;
+  }
+
+  function renderHistory() {
+    historyBar.replaceChildren();
+    if (!history.length) {
+      historyBar.hidden = true;
+      return;
+    }
+    historyBar.hidden = false;
+    const label = document.createElement('span');
+    label.textContent = 'Recent:';
+    historyBar.append(label);
+    for (const item of history) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = item;
+      btn.addEventListener('click', () => {
+        queryInput.value = item;
+        updateUnicodeHint();
+        void runSearch(item);
+      });
+      historyBar.append(btn);
+    }
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.textContent = 'Clear History';
+    clearBtn.addEventListener('click', () => {
+      history = [];
+      renderHistory();
+    });
+    historyBar.append(clearBtn);
+  }
+
+  function renderSuggestions(suggestions) {
+    suggestionsBar.replaceChildren();
+    if (!suggestions?.length) {
+      suggestionsBar.hidden = true;
+      return;
+    }
+    suggestionsBar.hidden = false;
+    const label = document.createElement('span');
+    label.textContent = 'Did you mean:';
+    suggestionsBar.append(label);
+    for (const item of suggestions) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = item;
+      btn.addEventListener('click', () => {
+        queryInput.value = item;
+        updateUnicodeHint();
+        void runSearch(item);
+      });
+      suggestionsBar.append(btn);
+    }
+  }
+
+  function insertIntoTarget(name) {
+    if (!insertTarget?.current()) {
+      showError('The target Lean editor changed; copy the name instead.');
+      return;
+    }
+    const { model: targetModel, selections } = insertTarget;
+    const ranges = selections
+      .map((range, index) => ({
+        index,
+        start: targetModel.getOffsetAt({
+          lineNumber: range.startLineNumber,
+          column: range.startColumn,
+        }),
+        end: targetModel.getOffsetAt({
+          lineNumber: range.endLineNumber,
+          column: range.endColumn,
+        }),
+      }))
+      .sort((a, b) => a.start - b.start);
+    const carets = Array(ranges.length);
+    let delta = 0;
+    for (const { index, start, end } of ranges) {
+      carets[index] = start + delta + name.length;
+      delta += name.length - (end - start);
+    }
+    const applied = unicodeInput.withoutTracking(() => {
+      editor.pushUndoStop();
+      const ok = editor.executeEdits(
+        'iron-lean.loogle',
+        selections.map((range) => ({ range, text: name })),
+        () =>
+          carets.map((offset) => {
+            const { lineNumber, column } = targetModel.getPositionAt(offset);
+            return {
+              selectionStartLineNumber: lineNumber,
+              selectionStartColumn: column,
+              positionLineNumber: lineNumber,
+              positionColumn: column,
+              startLineNumber: lineNumber,
+              startColumn: column,
+              endLineNumber: lineNumber,
+              endColumn: column,
+            };
+          }),
+      );
+      if (ok) editor.pushUndoStop();
+      return ok;
+    });
+    if (!applied) {
+      showError('Could not insert the declaration name into the editor.');
+      return;
+    }
+    setStatus(`Inserted ${name}`);
+    dialog.close('inserted');
+  }
+
+  function renderResults(result) {
+    resultsEl.replaceChildren();
+    renderSuggestions(result.suggestions);
+    if (result.error) {
+      showError(result.error);
+      setDialogStatus('');
+      return;
+    }
+    showError();
+    if (!result.hits.length) {
+      setDialogStatus(result.header || 'No results found.');
+      return;
+    }
+    const headerParts = [];
+    if (result.header) headerParts.push(result.header);
+    else if (typeof result.count === 'number')
+      headerParts.push(`Found ${result.count} declaration(s).`);
+    if (result.truncatedHits) {
+      headerParts.push(`Showing first ${result.hits.length} results.`);
+    }
+    setDialogStatus(headerParts.join('\n'));
+
+    const canInsert = Boolean(insertTarget?.current());
+    for (const hit of result.hits) {
+      const li = document.createElement('li');
+      li.className = 'loogle-hit';
+
+      const head = document.createElement('div');
+      head.className = 'loogle-hit-head';
+      const nameEl = document.createElement('strong');
+      nameEl.textContent = hit.name;
+      const modEl = document.createElement('span');
+      modEl.className = 'loogle-hit-module';
+      modEl.textContent = hit.module;
+      head.append(nameEl, modEl);
+
+      const typeEl = document.createElement('pre');
+      typeEl.className = 'loogle-hit-type';
+      typeEl.textContent = hit.type;
+
+      li.append(head, typeEl);
+      if (hit.doc) {
+        const docEl = document.createElement('p');
+        docEl.className = 'loogle-hit-doc';
+        docEl.textContent = hit.doc;
+        li.append(docEl);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'loogle-hit-actions';
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.textContent = 'Copy Name';
+      copyBtn.addEventListener('click', async () => {
+        showError();
+        try {
+          await copyToClipboard(hit.name);
+          if (dialog.open && activeJob === null) {
+            setDialogStatus(`Copied ${hit.name}.`);
+          }
+        } catch (error) {
+          if (dialog.open && activeJob === null) {
+            showError(error instanceof Error ? error.message : String(error));
+          }
+        }
+      });
+
+      const insertBtn = document.createElement('button');
+      insertBtn.type = 'button';
+      insertBtn.textContent = 'Insert Name';
+      insertBtn.disabled = !canInsert;
+      insertBtn.addEventListener('click', () => {
+        insertIntoTarget(hit.name);
+      });
+
+      const docsBtn = document.createElement('button');
+      docsBtn.type = 'button';
+      docsBtn.textContent = 'Docs';
+      docsBtn.addEventListener('click', async () => {
+        showError();
+        try {
+          await invoke('open_loogle_doc', {
+            module: hit.module,
+            name: hit.name,
+          });
+          if (dialog.open && activeJob === null) {
+            setDialogStatus(`Opened docs for ${hit.name}.`);
+          }
+        } catch (error) {
+          if (dialog.open && activeJob === null) {
+            showError(error instanceof Error ? error.message : String(error));
+          }
+        }
+      });
+
+      actions.append(copyBtn, insertBtn, docsBtn);
+      li.append(actions);
+      resultsEl.append(li);
+    }
+  }
+
+  function clearResultsView() {
+    resultsEl.replaceChildren();
+    renderSuggestions([]);
+    showError();
+    setDialogStatus('');
+  }
+
+  async function runSearch(rawQuery) {
+    const query = rawQuery.trim();
+    if (!query) {
+      showError('Enter a Loogle query to search.');
+      return;
+    }
+    if (utf8ByteLength(query) > MAX_LOOGLE_QUERY_BYTES) {
+      showError('Loogle query exceeds the 512-byte limit.');
+      return;
+    }
+    if (activeJob !== null) {
+      void invoke('cancel_loogle_search', { job: activeJob }).catch(() => {});
+    }
+    const job = ++loogleJobId;
+    lastQuery = query;
+    history = pushLoogleHistory(history, query);
+    renderHistory();
+    renderSuggestions([]);
+    showError();
+    setDialogStatus('Searching Loogle…');
+    setSearching(job);
+    try {
+      const outcome = await invoke('search_loogle', { job, query });
+      if (job !== loogleJobId || !dialog.open) return;
+      setSearching(null);
+      if (outcome.kind === 'cancelled') {
+        setDialogStatus('Search cancelled.');
+        return;
+      }
+      renderResults(outcome.result);
+    } catch (error) {
+      if (job !== loogleJobId || !dialog.open) return;
+      setSearching(null);
+      showError(error instanceof Error ? error.message : String(error));
+      setDialogStatus('');
+    }
+  }
+
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void runSearch(queryInput.value);
+  });
+  queryInput.addEventListener('input', updateUnicodeHint);
+  queryInput.addEventListener('click', updateUnicodeHint);
+  queryInput.addEventListener('keyup', updateUnicodeHint);
+  queryInput.addEventListener('keydown', (event) => {
+    if (
+      event.isComposing ||
+      !unicodePreferences.enabled ||
+      queryInput.selectionStart !== queryInput.selectionEnd
+    ) {
+      return;
+    }
+    if (event.key === 'Tab' || event.key === ' ') {
+      const converted = convertLoogleAbbreviation(
+        queryInput.value,
+        queryInput.selectionStart ?? 0,
+        unicodePreferences.leader,
+        unicodeInput.abbreviations(),
+        event.key === ' ',
+      );
+      if (converted.matched) {
+        event.preventDefault();
+        queryInput.value = converted.nextValue;
+        queryInput.setSelectionRange(converted.nextCaret, converted.nextCaret);
+        updateUnicodeHint();
+      }
+    }
+  });
+  cancelButton.addEventListener('click', () => {
+    if (activeJob === null) return;
+    const job = activeJob;
+    loogleJobId++;
+    setSearching(null);
+    setDialogStatus('Search cancelled.');
+    void invoke('cancel_loogle_search', { job }).catch(() => {});
+  });
+  closeButton.addEventListener('click', () => {
+    dialog.close('cancel');
+  });
+  dialog.addEventListener('close', () => {
+    if (activeJob !== null) {
+      const job = activeJob;
+      loogleJobId++;
+      setSearching(null);
+      setDialogStatus('Search cancelled.');
+      void invoke('cancel_loogle_search', { job }).catch(() => {});
+    }
+  });
+
+  return {
+    async open() {
+      if (installing || toolsBusy() || transition) return;
+      return projectTransition(async (owner) => {
+        insertTarget = captureSymbolTarget();
+        const selectionText =
+          selected && model && editor.getSelection()
+            ? model.getValueInRange(editor.getSelection())
+            : '';
+        const prefill = extractLooglePrefill(selectionText);
+        if (prefill) {
+          queryInput.value = prefill;
+          if (prefill !== lastQuery) clearResultsView();
+        } else if (!queryInput.value && lastQuery) {
+          queryInput.value = lastQuery;
+        }
+        // Re-sync Insert Name disabled states for the current tab when retaining prior results.
+        const canInsert = Boolean(insertTarget?.current());
+        for (const btn of resultsEl.querySelectorAll('button')) {
+          if (btn.textContent === 'Insert Name') btn.disabled = !canInsert;
+        }
+        renderHistory();
+        updateUnicodeHint();
+        const decision = await dialogDecision(
+          dialog,
+          () => {
+            queryInput.focus();
+            queryInput.select();
+          },
+          () => transition === owner,
+        );
+        insertTarget = undefined;
+        if (decision === 'inserted' && transition === owner && model) {
+          editor.focus();
+        }
+      });
+    },
+  };
+})();
+
 function permitsWorkbench(owner = false) {
   return !transition || transition === owner;
 }
@@ -7172,6 +7586,10 @@ const commands = {
     () => isEditableLeanSource(selected),
   ),
   'lean-copy-symbol': workbenchCommand(() => openSymbolPicker('copy')),
+  'lean-loogle-search': workbenchCommand(
+    () => loogleDialog.open(),
+    () => !installing && !toolsBusy(),
+  ),
   'setup-select-default-toolchain': workbenchCommand(
     selectDefaultToolchain,
     () => !installing && !toolsBusy(),

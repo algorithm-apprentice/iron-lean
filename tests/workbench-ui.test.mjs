@@ -120,3 +120,18 @@ test('exposes Install Lean follow-up button in #setup-tab-guide', () => {
     /<section id="setup-tab-guide"[\s\S]*?data-setup-action="setup-install-lean"/,
   );
 });
+
+test('exposes compact #loogle-dialog with explicit remote notice and controls', () => {
+  assert.match(
+    html,
+    /<dialog id="loogle-dialog" aria-labelledby="loogle-title">/,
+  );
+  assert.match(html, /id="loogle-query"/);
+  assert.match(html, /id="loogle-search-button"/);
+  assert.match(html, /id="loogle-cancel-button"/);
+  assert.match(html, /id="loogle-unicode-hint"/);
+  assert.match(html, /id="loogle-history"/);
+  assert.match(html, /id="loogle-suggestions"/);
+  assert.match(html, /id="loogle-results"/);
+  assert.match(html, /https:\/\/loogle\.lean-lang\.org/);
+});

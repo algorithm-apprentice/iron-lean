@@ -27,6 +27,10 @@ use iron_lean::{
     },
     lake_manifest::{DependencyToolchainInfo, LakeManifestInfo},
     lake_reported_fallback, lean_file_command,
+    loogle::{
+        build_loogle_doc_url, current_loogle_endpoint, search_loogle_with, LoogleOutcome,
+        LoogleSlot,
+    },
     preferences::Preferences,
     probe_lean_short_version,
     project_toolchain::{
@@ -295,6 +299,44 @@ struct LakeJobState(DownloadSlot);
 
 #[derive(Default)]
 struct ElanJobState(DownloadSlot);
+
+#[derive(Default)]
+struct LoogleState(LoogleSlot);
+
+#[tauri::command]
+async fn search_loogle(
+    window: WebviewWindow,
+    job: u32,
+    query: String,
+    loogle: State<'_, LoogleState>,
+) -> Result<LoogleOutcome> {
+    require_main_window(window.label())?;
+    let slot = loogle.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let endpoint = current_loogle_endpoint()?;
+        search_loogle_with(job, &query, &endpoint, &slot)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn cancel_loogle_search(
+    window: WebviewWindow,
+    job: u32,
+    loogle: State<'_, LoogleState>,
+) -> Result<()> {
+    require_main_window(window.label())?;
+    loogle.0.cancel(job);
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_loogle_doc(window: WebviewWindow, module: String, name: String) -> Result<()> {
+    require_main_window(window.label())?;
+    let url = build_loogle_doc_url(&module, &name)?;
+    open_verified_https_url(&url).await
+}
 
 #[tauri::command]
 async fn inspect_elan_toolchains(
@@ -664,10 +706,10 @@ async fn export_setup_information(
     })
 }
 
-#[tauri::command]
-async fn open_help_url(window: WebviewWindow, resource: HelpResource) -> Result<()> {
-    require_main_window(window.label())?;
-    let url = resource.url();
+async fn open_verified_https_url(url: &str) -> Result<()> {
+    if !url.starts_with("https://") {
+        return Err("Only HTTPS documentation URLs are permitted.".into());
+    }
     if cfg!(feature = "e2e") {
         if let Some(log_path) = env::var_os("IRON_LEAN_TEST_OPEN_URL_LOG").filter(|v| !v.is_empty())
         {
@@ -705,18 +747,24 @@ async fn open_help_url(window: WebviewWindow, resource: HelpResource) -> Result<
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|error| format!("Could not open help link: {error}"))?;
+        .map_err(|error| format!("Could not open documentation link: {error}"))?;
     let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
         Ok(result) => result.map_err(|error| error.to_string())?,
         Err(_) => {
             let _ = child.kill().await;
-            return Err("Opening the help link timed out.".to_owned());
+            return Err("Opening the documentation link timed out.".to_owned());
         }
     };
     if !status.success() {
         return Err("Could not open the requested documentation link.".into());
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn open_help_url(window: WebviewWindow, resource: HelpResource) -> Result<()> {
+    require_main_window(window.label())?;
+    open_verified_https_url(resource.url()).await
 }
 
 async fn pick_lean_file(window: &WebviewWindow) -> Result<Option<PathBuf>> {
@@ -3078,6 +3126,7 @@ fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
         | "lean-find-symbol"
         | "lean-insert-symbol"
         | "lean-copy-symbol"
+        | "lean-loogle-search"
         | "setup-select-default-toolchain"
         | "setup-update-release-channel"
         | "setup-uninstall-toolchains"
@@ -3479,6 +3528,14 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     lean.append(&PredefinedMenuItem::separator(app)?)?;
     append(
         &lean,
+        "lean-loogle-search",
+        "Search with Loogle…",
+        None,
+        false,
+    )?;
+    lean.append(&PredefinedMenuItem::separator(app)?)?;
+    append(
+        &lean,
         "setup-select-default-toolchain",
         "Select Default Lean Version…",
         None,
@@ -3645,6 +3702,7 @@ fn main() {
         .manage(DownloadState::default())
         .manage(LakeJobState::default())
         .manage(ElanJobState::default())
+        .manage(LoogleState::default())
         .manage(ExportSlot::default())
         .manage(FileMenu::default())
         .manage(InfoviewWindowState::default())
@@ -3688,6 +3746,9 @@ fn main() {
             install_elan,
             update_elan,
             uninstall_elan,
+            search_loogle,
+            cancel_loogle_search,
+            open_loogle_doc,
             load_preferences,
             save_preferences,
             commit_workspace,
@@ -3765,6 +3826,7 @@ fn main() {
                 app.state::<DownloadState>().0.close();
                 app.state::<LakeJobState>().0.close();
                 app.state::<ElanJobState>().0.close();
+                app.state::<LoogleState>().0.close();
                 if let Ok(mut slot) = app.state::<ServerSlot>().0.lock() {
                     slot.close();
                 }

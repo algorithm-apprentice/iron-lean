@@ -3,6 +3,7 @@ pub mod download_job;
 pub mod elan_manager;
 pub mod lake_job;
 pub mod lake_manifest;
+pub mod loogle;
 pub mod preferences;
 pub mod project_toolchain;
 pub mod setup_diagnostics;

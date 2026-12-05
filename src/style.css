@@ -346,6 +346,100 @@ summary {
 .elan-badge-unused {
   border-color: var(--accent);
 }
+#loogle-dialog {
+  width: min(700px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+}
+#loogle-dialog form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: calc(100vh - 64px);
+}
+.loogle-notice,
+.loogle-hint {
+  margin: 0;
+  font-size: 12px;
+}
+.loogle-search-row {
+  display: flex;
+  gap: 6px;
+}
+#loogle-query {
+  flex: 1;
+  min-width: 0;
+}
+.loogle-chip-bar[hidden] {
+  display: none;
+}
+.loogle-chip-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  max-height: 76px;
+  overflow-y: auto;
+}
+#loogle-status,
+#loogle-error {
+  margin: 0;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+#loogle-error {
+  color: var(--error);
+}
+#loogle-results {
+  flex: 1;
+  min-height: 0;
+  max-height: 280px;
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+}
+.loogle-hit {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.loogle-hit-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.loogle-hit-module {
+  font-size: 12px;
+  opacity: 0.85;
+}
+.loogle-hit-type {
+  margin: 0;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.loogle-hit-doc {
+  margin: 0;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.loogle-hit-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
 .setup-recovery-checklist {
   margin: 8px 0 0;
   padding-left: 20px;
