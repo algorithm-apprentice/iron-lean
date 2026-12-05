@@ -124,7 +124,12 @@ export function leanConnection(session, onStatus, traceOptions) {
         isActive: traceOptions.isActive,
         write: traceOptions.write,
         format: (direction, message) =>
-          tracer.format(direction, message, traceOptions.level()),
+          tracer.format(
+            direction,
+            message,
+            traceOptions.level(),
+            traceOptions.filter?.(),
+          ),
       }
     : undefined;
   const connection = createMessageConnection(

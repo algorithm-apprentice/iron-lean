@@ -1,10 +1,12 @@
 import { defaultInfoviewConfig } from '@leanprover/infoview';
 import { invoke } from '@tauri-apps/api/core';
 import {
+  DEFAULT_LOGGING_ALLOWED_METHODS,
   defaultEditorPreferences,
   defaultInfoviewHostPreferences,
   infoviewGearPreferences,
   parseEditorPreferences,
+  validateDiagnosticsPreferences,
   validateInfoviewPreferences,
   validateProofPreferences,
   validateServerPreferences,
@@ -26,6 +28,7 @@ export function bindEditorSettings(
   applyServer = () => {},
   serverStatus = () => ({}),
   shortcuts,
+  applyDiagnostics = () => {},
 ) {
   let current = defaultEditorPreferences();
   let record = null;
@@ -34,10 +37,15 @@ export function bindEditorSettings(
   const field = (name) => dialog.querySelector(`#unicode-${name}`);
   const infoviewField = (name) => dialog.querySelector(`#infoview-${name}`);
   const serverField = (name) => dialog.querySelector(`#server-${name}`);
+  const diagField = (name) => dialog.querySelector(`#diagnostics-${name}`);
   const form = dialog.querySelector('form');
   const applyButton = form.querySelector('button[value=apply]');
   const resetButton = form.querySelector('button[value=reset]');
   const cancelButton = form.querySelector('button[value=cancel]');
+  diagField('reset-logging-methods')?.addEventListener('click', () => {
+    const area = diagField('logging-allowed');
+    if (area) area.value = DEFAULT_LOGGING_ALLOWED_METHODS.join('\n');
+  });
 
   function refreshServerStatus() {
     const checkbox = serverField('auto-build-deps');
@@ -123,6 +131,23 @@ export function bindEditorSettings(
     });
   }
 
+  function readDiagnostics() {
+    return validateDiagnosticsPreferences({
+      autofocusOutput: diagField('autofocus-output').checked,
+      showSetupWarnings: diagField('show-setup-warnings').checked,
+      logging: {
+        enabled: diagField('logging-enabled').checked,
+        dir: diagField('logging-dir').value,
+        allowedMethods: parseMultilineEntries(
+          diagField('logging-allowed').value,
+        ),
+        disallowedMethods: parseMultilineEntries(
+          diagField('logging-disallowed').value,
+        ),
+      },
+    });
+  }
+
   dialog.addEventListener('cancel', (event) => {
     if (saving) event.preventDefault();
   });
@@ -170,6 +195,7 @@ export function bindEditorSettings(
             }),
             infoview: readInfoview(),
             server: readServer(),
+            diagnostics: readDiagnostics(),
             shortcuts: shortcuts.read(),
           };
       const previous = current;
@@ -192,6 +218,13 @@ export function bindEditorSettings(
         JSON.stringify(previous.server) !== JSON.stringify(next.server)
       ) {
         applyServer(next.server, { reset });
+      }
+      if (
+        reset ||
+        JSON.stringify(previous.diagnostics) !==
+          JSON.stringify(next.diagnostics)
+      ) {
+        applyDiagnostics(next.diagnostics, { reset });
       }
       dialog.close('applied');
     } catch (error) {
@@ -233,6 +266,7 @@ export function bindEditorSettings(
         apply(current);
         applyInfoview(current.infoview, { startup: true });
         applyServer(current.server, { startup: true });
+        applyDiagnostics(current.diagnostics, { startup: true });
       } catch (error) {
         const action =
           record === null
@@ -241,6 +275,7 @@ export function bindEditorSettings(
         unsupported = `${error instanceof Error ? error.message : String(error)} Iron Lean is using defaults. ${action}`;
         applyInfoview(current.infoview, { startup: true });
         applyServer(current.server, { startup: true });
+        applyDiagnostics(current.diagnostics, { startup: true });
         report(unsupported);
       }
     },
@@ -250,7 +285,7 @@ export function bindEditorSettings(
         throw new Error(
           'Wait for InfoView defaults to finish saving before opening Settings.',
         );
-      const { unicode, proof, server } = current;
+      const { unicode, proof, server, diagnostics } = current;
       shortcuts.open(current.shortcuts);
       field('enabled').checked = unicode.enabled;
       field('leader').value = unicode.leader;
@@ -286,6 +321,14 @@ export function bindEditorSettings(
       serverField('trace').value = server.traceServer;
       serverField('args').value = server.serverArgs.join('\n');
       serverField('env-path').value = server.envPathExtensions.join('\n');
+      diagField('autofocus-output').checked = diagnostics.autofocusOutput;
+      diagField('show-setup-warnings').checked = diagnostics.showSetupWarnings;
+      diagField('logging-enabled').checked = diagnostics.logging.enabled;
+      diagField('logging-dir').value = diagnostics.logging.dir;
+      diagField('logging-allowed').value =
+        diagnostics.logging.allowedMethods.join('\n');
+      diagField('logging-disallowed').value =
+        diagnostics.logging.disallowedMethods.join('\n');
       refreshServerStatus();
       showError(unsupported);
       updateButtons();

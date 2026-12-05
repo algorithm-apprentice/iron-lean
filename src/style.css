@@ -244,6 +244,69 @@ summary {
   background: var(--canvas);
   overflow: hidden;
 }
+#setup-help-dialog {
+  width: min(680px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+}
+#setup-help-dialog form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: calc(100vh - 64px);
+}
+#setup-help-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.setup-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 6px;
+}
+.setup-list li {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--canvas);
+}
+.setup-list li.setup-error {
+  border-color: var(--error);
+}
+.setup-list li.setup-warning {
+  border-color: var(--warning);
+}
+.setup-resource-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.setup-inline-actions {
+  margin-top: 8px;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+.setup-recovery-checklist {
+  margin: 8px 0 0;
+  padding-left: 20px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+#setup-info-markdown {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--canvas);
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
 .project-search-controls {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);

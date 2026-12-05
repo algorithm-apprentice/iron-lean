@@ -120,7 +120,7 @@ fn verified_descriptor_path(file: &File) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn open_picked_directory(
+pub(crate) fn open_picked_directory(
     path: &Path,
     before_leaf: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<(PathBuf, File)> {

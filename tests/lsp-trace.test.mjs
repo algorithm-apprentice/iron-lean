@@ -155,3 +155,138 @@ test('truncates compact and verbose payloads and evicts pending request IDs FIFO
     "[Trace - 01:02:03] Received response 'm/513' - (513)",
   );
 });
+
+test('filters top-level and $/lean/rpc/call inner methods matching Lean 4.36 LogConfig semantics', () => {
+  const tracer = createLspTracer(() => '09:00:00');
+  const filter = {
+    enabled: true,
+    allowedMethods: [
+      'textDocument/hover',
+      '$/lean/rpc/call',
+      'Lean.Widget.getInteractiveGoals',
+    ],
+    disallowedMethods: ['Lean.Widget.highlightMatches'],
+  };
+
+  // Allowed top-level request + response pass through.
+  assert.match(
+    tracer.format(
+      'send',
+      { jsonrpc: '2.0', id: 10, method: 'textDocument/hover', params: {} },
+      'messages',
+      filter,
+    ),
+    /textDocument\/hover/,
+  );
+  assert.match(
+    tracer.format(
+      'receive',
+      { jsonrpc: '2.0', id: 10, result: {} },
+      'messages',
+      filter,
+    ),
+    /textDocument\/hover/,
+  );
+
+  // Disallowed top-level notification is suppressed.
+  assert.equal(
+    tracer.format(
+      'receive',
+      { jsonrpc: '2.0', method: '$/lean/fileProgress', params: {} },
+      'messages',
+      filter,
+    ),
+    null,
+  );
+
+  // $/lean/rpc/call with allowed inner method passes both request and response.
+  assert.match(
+    tracer.format(
+      'send',
+      {
+        jsonrpc: '2.0',
+        id: 11,
+        method: '$/lean/rpc/call',
+        params: { method: 'Lean.Widget.getInteractiveGoals' },
+      },
+      'messages',
+      filter,
+    ),
+    /\$\/lean\/rpc\/call/,
+  );
+  assert.match(
+    tracer.format(
+      'receive',
+      { jsonrpc: '2.0', id: 11, result: { goals: [] } },
+      'messages',
+      filter,
+    ),
+    /\$\/lean\/rpc\/call/,
+  );
+
+  // $/lean/rpc/call with non-allowed inner method is suppressed on both request and response.
+  assert.equal(
+    tracer.format(
+      'send',
+      {
+        jsonrpc: '2.0',
+        id: 12,
+        method: '$/lean/rpc/call',
+        params: { method: 'Lean.Widget.highlightMatches' },
+      },
+      'messages',
+      filter,
+    ),
+    null,
+  );
+  assert.equal(
+    tracer.format(
+      'receive',
+      { jsonrpc: '2.0', id: 12, result: {} },
+      'messages',
+      filter,
+    ),
+    null,
+  );
+
+  // Unknown response ID is suppressed when allowedMethods is non-empty.
+  assert.equal(
+    tracer.format(
+      'receive',
+      { jsonrpc: '2.0', id: 999, result: {} },
+      'messages',
+      filter,
+    ),
+    null,
+  );
+
+  // Empty allowedMethods allows everything except disallowedMethods.
+  const disallowOnly = {
+    enabled: true,
+    allowedMethods: [],
+    disallowedMethods: ['Lean.Widget.highlightMatches'],
+  };
+  assert.match(
+    tracer.format(
+      'receive',
+      { jsonrpc: '2.0', method: '$/lean/fileProgress', params: {} },
+      'messages',
+      disallowOnly,
+    ),
+    /fileProgress/,
+  );
+  assert.equal(
+    tracer.format(
+      'send',
+      {
+        jsonrpc: '2.0',
+        id: 13,
+        method: '$/lean/rpc/call',
+        params: { method: 'Lean.Widget.highlightMatches' },
+      },
+      'messages',
+      disallowOnly,
+    ),
+    null,
+  );
+});

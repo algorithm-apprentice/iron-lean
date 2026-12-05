@@ -805,16 +805,19 @@ async function verifyWindowIsolation(js, eventually) {
       invoke('terminal_ack', {terminal: 1, sequence: 1}),
       invoke('terminal_resize', {terminal: 1, size: {cols: 80, rows: 20}}),
       invoke('stop_terminal', {terminal: 1}),
+      invoke('collect_setup_information', {id: null, envPathExtensions: []}),
+      invoke('export_setup_information', {id: null, envPathExtensions: []}),
+      invoke('open_help_url', {resource: 'learn'}),
       invoke('plugin:event|emit', {event: 'file-command', payload: 'lean-stop'}),
       invoke('plugin:event|emit_to', {target: {kind: 'Window', label: 'main'}, event: 'file-command', payload: 'lean-stop'}),
       invoke('plugin:event|unlisten', {event: 'unused-detached-test-event', eventId: 4294967295}),
       call('insertText', ['unrequested', 'above']),
     ].map(request => request.then(() => null, error => String(error))));`);
-  assert.equal(errors.length, 26);
-  for (const error of errors.slice(0, 22))
+  assert.equal(errors.length, 29);
+  for (const error of errors.slice(0, 25))
     assert.match(error, /only available in the main window/);
-  for (const error of errors.slice(22, 25)) assert.match(error, /not allowed/);
-  assert.match(errors[25], /Unsupported InfoView action/);
+  for (const error of errors.slice(25, 28)) assert.match(error, /not allowed/);
+  assert.match(errors[28], /Unsupported InfoView action/);
   await js(`window.blockedScripts = [];
     document.addEventListener('securitypolicyviolation', event => {
       if (event.violatedDirective.startsWith('script-src')) window.blockedScripts.push(event.blockedURI);

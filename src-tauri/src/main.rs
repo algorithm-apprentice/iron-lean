@@ -27,6 +27,11 @@ use iron_lean::{
         installed_project_toolchains, published_project_toolchains, PublishedToolchain,
         MAX_RELEASE_CATALOG_BYTES,
     },
+    setup_diagnostics::{
+        build_workspace_setup_context, collect_setup_information_with, export_markdown_to_path,
+        resolve_log_directory, validate_initialize_log_cfg, validate_test_export_path, ExportSlot,
+        HelpResource, SetupEnvironment, SetupReport, WorkspaceSetupContext,
+    },
     startup_log::read_startup_log,
     terminal::{
         resolve_shell, run_pty, terminal_path, wait_cleanup, Cleanup, Pty, TerminalEvent,
@@ -45,7 +50,7 @@ use lsp_server::Message;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSWindow,
+    NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSWindow,
 };
 use objc2_foundation::{NSArray, NSString, NSURL};
 use serde::{Deserialize, Serialize};
@@ -53,10 +58,13 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, HashSet},
     env,
-    io::{self, BufReader},
+    io::{self, BufReader, Write},
     os::{
         fd::AsRawFd,
-        unix::{fs::PermissionsExt, process::CommandExt},
+        unix::{
+            fs::{OpenOptionsExt, PermissionsExt},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -88,20 +96,21 @@ struct Project {
     standalone_file: Option<PathBuf>,
 }
 
+fn app_base_config_dir(app: &AppHandle) -> Result<PathBuf> {
+    if cfg!(feature = "e2e") {
+        if let Some(path) = env::var_os("IRON_LEAN_PREFS_HOME") {
+            return Ok(PathBuf::from(path));
+        }
+    }
+    app.path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())
+}
+
 fn preferences_store(app: &AppHandle) -> Result<Preferences> {
-    let path = if cfg!(feature = "e2e") {
-        env::var_os("IRON_LEAN_PREFS_HOME").map(PathBuf::from)
-    } else {
-        None
-    };
-    let directory = match path {
-        Some(path) => path,
-        None => app
-            .path()
-            .app_config_dir()
-            .map_err(|error| error.to_string())?,
-    };
-    Ok(Preferences::new(directory.join("preferences.json")))
+    Ok(Preferences::new(
+        app_base_config_dir(app)?.join("preferences.json"),
+    ))
 }
 
 #[tauri::command]
@@ -272,6 +281,181 @@ struct DownloadState(DownloadSlot);
 
 #[derive(Default)]
 struct LakeJobState(DownloadSlot);
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum ExportOutcome {
+    Cancelled,
+    Saved { path: String },
+}
+
+fn workspace_setup_context(
+    workspaces: &Arc<Mutex<Projects>>,
+    id: Option<u32>,
+) -> Result<Option<WorkspaceSetupContext>> {
+    let state = workspaces.lock().map_err(|error| error.to_string())?;
+    let active = state
+        .active
+        .as_ref()
+        .map(|(active_id, ws)| (*active_id, ws));
+    build_workspace_setup_context(active, id)
+}
+
+#[tauri::command]
+async fn collect_setup_information(
+    window: WebviewWindow,
+    id: Option<u32>,
+    env_path_extensions: Vec<String>,
+    workspaces: State<'_, Workspaces>,
+) -> Result<SetupReport> {
+    require_main_window(window.label())?;
+    let workspaces = Arc::clone(&workspaces.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let context = workspace_setup_context(&workspaces, id)?;
+        collect_setup_information_with(context, &env_path_extensions, &SetupEnvironment::current())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+async fn pick_export_markdown_path(window: &WebviewWindow) -> Result<Option<PathBuf>> {
+    if cfg!(feature = "e2e") {
+        if let Some(path) = env::var_os("IRON_LEAN_TEST_EXPORT_PATH").filter(|v| !v.is_empty()) {
+            let validated =
+                validate_test_export_path(Path::new(&path)).map_err(|error| error.to_string())?;
+            return Ok(Some(validated));
+        }
+    }
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let owner = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let Some(main) = MainThreadMarker::new() else {
+                let _ = reply.send(Err("The save dialog requires the main thread.".into()));
+                return;
+            };
+            let native = match owner.ns_window() {
+                Ok(pointer) => unsafe { &*pointer.cast::<NSWindow>() },
+                Err(error) => {
+                    let _ = reply.send(Err(error.to_string()));
+                    return;
+                }
+            };
+            let panel = NSSavePanel::savePanel(main);
+            panel.setCanCreateDirectories(true);
+            panel.setNameFieldStringValue(&NSString::from_str("iron-lean-setup-info.md"));
+            #[allow(deprecated)]
+            panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[NSString::from_str(
+                "md",
+            )])));
+            let picked = panel.clone();
+            let reply = Cell::new(Some(reply));
+            let complete = RcBlock::new(move |response: NSModalResponse| {
+                let result = match response {
+                    response if response == NSModalResponseCancel => Ok(None),
+                    response if response == NSModalResponseOK => picked
+                        .URL()
+                        .and_then(|url| url.path())
+                        .map(|path| Some(PathBuf::from(path.to_string())))
+                        .ok_or_else(|| "The save dialog did not return a local file.".into()),
+                    _ => Err("Cannot open the setup export save dialog.".into()),
+                };
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(result);
+                }
+            });
+            panel.beginSheetModalForWindow_completionHandler(native, &complete);
+        })
+        .map_err(|error| error.to_string())?;
+    result.await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn export_setup_information(
+    window: WebviewWindow,
+    id: Option<u32>,
+    env_path_extensions: Vec<String>,
+    workspaces: State<'_, Workspaces>,
+    export_slot: State<'_, ExportSlot>,
+) -> Result<ExportOutcome> {
+    require_main_window(window.label())?;
+    let _guard = export_slot.acquire()?;
+    let workspaces_for_collect = Arc::clone(&workspaces.0);
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let context = workspace_setup_context(&workspaces_for_collect, id)?;
+        collect_setup_information_with(context, &env_path_extensions, &SetupEnvironment::current())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+
+    let Some(target) = pick_export_markdown_path(&window).await? else {
+        return Ok(ExportOutcome::Cancelled);
+    };
+    let markdown = report.markdown;
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        export_markdown_to_path(&target, &markdown).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    Ok(ExportOutcome::Saved {
+        path: saved.to_string_lossy().into_owned(),
+    })
+}
+
+#[tauri::command]
+async fn open_help_url(window: WebviewWindow, resource: HelpResource) -> Result<()> {
+    require_main_window(window.label())?;
+    let url = resource.url();
+    if cfg!(feature = "e2e") {
+        if let Some(log_path) = env::var_os("IRON_LEAN_TEST_OPEN_URL_LOG").filter(|v| !v.is_empty())
+        {
+            let target = PathBuf::from(log_path);
+            if !target.is_absolute() {
+                return Err("Test URL log path must be absolute.".into());
+            }
+            let leaf = target.file_name().ok_or("Invalid test URL log filename.")?;
+            let canonical_temp = env::temp_dir()
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            let parent = target
+                .parent()
+                .ok_or("Invalid test URL log path.")?
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            if !parent.starts_with(&canonical_temp) {
+                return Err("Test URL log path must reside inside temp_dir.".into());
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(parent.join(leaf))
+                .map_err(|error| error.to_string())?;
+            writeln!(file, "{url}").map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+    }
+    let mut child = tokio::process::Command::new("/usr/bin/open")
+        .arg(url)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("Could not open help link: {error}"))?;
+    let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(result) => result.map_err(|error| error.to_string())?,
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err("Opening the help link timed out.".to_owned());
+        }
+    };
+    if !status.success() {
+        return Err("Could not open the requested documentation link.".into());
+    }
+    Ok(())
+}
 
 async fn pick_lean_file(window: &WebviewWindow) -> Result<Option<PathBuf>> {
     let (reply, result) = tokio::sync::oneshot::channel();
@@ -1804,10 +1988,12 @@ enum ServerEvent {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum StartResult {
+    #[serde(rename_all = "camelCase")]
     Started {
         name: String,
         declared: Option<String>,
         version: Option<String>,
+        log_dir: Option<String>,
     },
     Missing {
         name: String,
@@ -1852,11 +2038,15 @@ struct ServerSlot(Mutex<ServerLifecycle<Server>>);
 struct ServerOptions {
     server_args: Vec<String>,
     env_path_extensions: Vec<String>,
+    #[serde(default)]
+    log_dir: Option<String>,
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_lean(
     window: WebviewWindow,
+    app: AppHandle,
     id: u32,
     session: u32,
     options: ServerOptions,
@@ -1868,6 +2058,7 @@ async fn start_lean(
     let ServerOptions {
         server_args,
         env_path_extensions,
+        log_dir,
     } = options;
     validate_server_options(&server_args, &env_path_extensions)
         .map_err(|error| error.to_string())?;
@@ -1919,9 +2110,35 @@ async fn start_lean(
     let mut slot = slot.0.lock().map_err(|error| error.to_string())?;
     match prepared {
         Ok((elan, Toolchain::Installed(name, sysroot), version, baseline, declared, pin)) => {
+            let mut authorized_log_dir: Option<String> = None;
             if !slot.launch(session, || {
                 let state = workspaces.0.lock().map_err(|error| error.to_string())?;
                 let workspace = state.require_trusted(id)?;
+                workspace
+                    .verify_ownership()
+                    .map_err(|error| error.to_string())?;
+                verify_launch_pin(workspace, pin.as_ref())?;
+                let resolved_log_dir = if let Some(ref requested) = log_dir {
+                    match app_base_config_dir(&app)
+                        .map(|dir| dir.join("logs"))
+                        .and_then(|app_logs_dir| {
+                            resolve_log_directory(workspace, requested, &app_logs_dir)
+                                .map_err(|error| error.to_string())
+                        }) {
+                        Ok(dir) => {
+                            authorized_log_dir = Some(dir.to_string_lossy().into_owned());
+                            Some(dir)
+                        }
+                        Err(error) => {
+                            let _ = events.send(ServerEvent::Output {
+                                line: format!("Lean server logging disabled: {error}"),
+                            });
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 spawn_lean(
                     id,
                     workspace,
@@ -1934,6 +2151,7 @@ async fn start_lean(
                     baseline,
                     events,
                     Arc::clone(&workspaces.0),
+                    resolved_log_dir,
                 )
             })? {
                 return Err("The Lean start was cancelled.".into());
@@ -1942,6 +2160,7 @@ async fn start_lean(
                 name,
                 declared,
                 version,
+                log_dir: authorized_log_dir,
             })
         }
         Ok((_, Toolchain::Missing(name), _, _, declared, _)) => {
@@ -1972,6 +2191,7 @@ fn spawn_lean(
     baseline: Configuration,
     events: Channel<ServerEvent>,
     workspaces: Arc<Mutex<Projects>>,
+    authorized_log_dir: Option<PathBuf>,
 ) -> Result<Server> {
     let root = workspace.root();
     let lake_project = workspace.is_lake_project();
@@ -2054,7 +2274,7 @@ fn spawn_lean(
     server.input = Some(
         LeanInput::with_message_check(
             server.child.stdin.take().expect("piped stdin"),
-            workspace_document_check(workspaces, project_id),
+            workspace_document_check(workspaces, project_id, authorized_log_dir),
         )
         .map_err(|error| format!("Cannot open Lean input: {error}"))?,
     );
@@ -2104,10 +2324,13 @@ fn spawn_lean(
 fn workspace_document_check(
     workspaces: Arc<Mutex<Projects>>,
     project_id: u32,
+    authorized_log_dir: Option<PathBuf>,
 ) -> impl FnMut(&Message) -> io::Result<()> {
     let mut opened = HashSet::new();
     let mut retired = false;
+    let allowed_log_dir = authorized_log_dir.map(|p| p.to_string_lossy().into_owned());
     move |message| {
+        validate_initialize_log_cfg(message, allowed_log_dir.as_deref())?;
         let Message::Notification(notification) = message else {
             return Ok(());
         };
@@ -2569,6 +2792,13 @@ fn dispatch_file_menu(app: &AppHandle, id: &str) -> tauri::Result<()> {
         | "lean-find-symbol"
         | "lean-insert-symbol"
         | "lean-copy-symbol"
+        | "docs-show-setup-guide"
+        | "troubleshooting-show-guide"
+        | "troubleshooting-show-setup-information"
+        | "troubleshooting-show-output"
+        | "docs-show-manual"
+        | "docs-show-resources"
+        | "docs-show-abbreviations"
         | "app-settings" => app.emit_to(EventTarget::window("main"), "file-command", id),
         _ => Ok(()),
     }
@@ -2965,6 +3195,52 @@ fn native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     if let Ok(help) = submenu("Help") {
         menu.remove(help)?;
     }
+    let help = Submenu::new(app, "Help", true)?;
+    append(&help, "docs-show-setup-guide", "Setup Guide…", None, false)?;
+    append(
+        &help,
+        "troubleshooting-show-guide",
+        "Troubleshooting Guide…",
+        None,
+        false,
+    )?;
+    append(
+        &help,
+        "troubleshooting-show-setup-information",
+        "Show Setup Information…",
+        None,
+        false,
+    )?;
+    append(
+        &help,
+        "troubleshooting-show-output",
+        "Show Lean Output",
+        None,
+        false,
+    )?;
+    help.append(&PredefinedMenuItem::separator(app)?)?;
+    append(
+        &help,
+        "docs-show-manual",
+        "Lean 4 Extension Manual…",
+        None,
+        false,
+    )?;
+    append(
+        &help,
+        "docs-show-resources",
+        "Documentation Resources…",
+        None,
+        false,
+    )?;
+    append(
+        &help,
+        "docs-show-abbreviations",
+        "Unicode Input Abbreviations…",
+        None,
+        false,
+    )?;
+    menu.append(&help)?;
     commands.insert("app-settings", settings);
     commands.insert("close-project-terminal", close_terminal);
     for (id, title, shortcut) in [
@@ -3014,6 +3290,7 @@ fn main() {
         .manage(Workspaces::default())
         .manage(DownloadState::default())
         .manage(LakeJobState::default())
+        .manage(ExportSlot::default())
         .manage(FileMenu::default())
         .manage(InfoviewWindowState::default())
         .manage(TestTheme::default())
@@ -3044,6 +3321,9 @@ fn main() {
             begin_close_cutover,
             release_workspace_cutover,
             finalize_workbench_close,
+            collect_setup_information,
+            export_setup_information,
+            open_help_url,
             load_preferences,
             save_preferences,
             commit_workspace,

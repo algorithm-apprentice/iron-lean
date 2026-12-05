@@ -27,6 +27,7 @@ import { bindDocumentOutline, outlinePicks } from './document-outline.mjs';
 import { Documents } from './documents.mjs';
 import {
   composeConfigurationNotice,
+  defaultDiagnosticsPreferences,
   defaultInfoviewHostPreferences,
   defaultProofPreferences,
   defaultServerPreferences,
@@ -115,6 +116,12 @@ import {
 } from './proof-comment.mjs';
 import { ProofContext, proofProgress, toLspPosition } from './proof-state.mjs';
 import { leanSemanticCapabilities } from './semantic-highlighting.mjs';
+import {
+  buildLspLogConfig,
+  changedServerPreferenceLabels,
+  HELP_RESOURCES,
+  visibleSetupIssues,
+} from './setup-diagnostics.mjs';
 import { TerminalPane } from './terminal-pane.mjs';
 import { bindEditorSettings } from './unicode-settings.mjs';
 import { bindUnicodeSymbolPicker } from './unicode-symbol-picker.mjs';
@@ -208,6 +215,13 @@ const editor = monaco.editor.create(
   { diffProviderFactoryService: comparisonDiffFactory },
 );
 const leanLanguage = bindLeanLanguage(editor, monaco.languages);
+let editorComposing = false;
+editor.onDidCompositionStart(() => {
+  editorComposing = true;
+});
+editor.onDidCompositionEnd(() => {
+  editorComposing = false;
+});
 if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
   const compositionEvents = { started: 0, ended: 0 };
   editor.onDidCompositionStart(() => {
@@ -218,6 +232,7 @@ if (import.meta.env.VITE_IRON_LEAN_E2E === '1') {
   });
   window.ironLeanTest = {
     compositionEvents: () => compositionEvents,
+    emitOutput: (line) => writeOutput(line),
     refreshSemantic: () => semantics.refresh(),
     refreshInlay: () => refreshInlayHints(),
     focusEditor: () => editor.focus(),
@@ -784,9 +799,27 @@ const semantics = bindLeanSemanticProvider({
 const setStatus = (value) => {
   element('status').textContent = value;
 };
+let hasOutput = false;
+let diagnosticsPreferences = defaultDiagnosticsPreferences();
 const writeOutput = (line) => {
   const output = element('output');
   output.textContent = `${output.textContent}${line}\n`.slice(-40_000);
+  let controlsChanged = false;
+  if (!hasOutput && output.textContent.length > 0) {
+    hasOutput = true;
+    controlsChanged = true;
+  }
+  if (
+    diagnosticsPreferences.autofocusOutput &&
+    bottomView === undefined &&
+    !transition &&
+    !editorComposing &&
+    !document.querySelector('dialog[open]')
+  ) {
+    setBottomView('output');
+    controlsChanged = true;
+  }
+  if (controlsChanged) updateControls();
 };
 
 const canConvertAbbreviation = editor.createContextKey(
@@ -863,6 +896,10 @@ const editorSettings = bindEditorSettings(
     return {};
   },
   shortcutSettings,
+  (diagnostics) => {
+    diagnosticsPreferences = diagnostics;
+    refreshConfigurationNotice();
+  },
 );
 const copyToClipboard = (text) => {
   if (
@@ -967,24 +1004,6 @@ function displayConfiguration(notice = null) {
   renderLeanContext();
 }
 
-function changedServerPreferenceLabels(run) {
-  if (!run?.launchPreferences) return [];
-  const changed = [];
-  if (
-    JSON.stringify(run.launchPreferences.serverArgs) !==
-    JSON.stringify(serverPreferences.serverArgs)
-  ) {
-    changed.push('server arguments');
-  }
-  if (
-    JSON.stringify(run.launchPreferences.envPathExtensions) !==
-    JSON.stringify(serverPreferences.envPathExtensions)
-  ) {
-    changed.push('PATH extensions');
-  }
-  return changed;
-}
-
 function refreshConfigurationNotice(run = active) {
   if (!run || active !== run || !run.ready || run.broken) {
     displayConfiguration(null);
@@ -994,7 +1013,11 @@ function refreshConfigurationNotice(run = active) {
     composeConfigurationNotice({
       changedFiles: run.changedConfigFiles ?? [],
       configCheckError: run.configCheckError ?? '',
-      changedServerPreferences: changedServerPreferenceLabels(run),
+      changedServerPreferences: changedServerPreferenceLabels(
+        run.launchPreferences,
+        serverPreferences,
+        diagnosticsPreferences.logging,
+      ),
       standalone: run.standalone,
     }),
   );
@@ -4551,6 +4574,14 @@ async function startLean() {
     launchPreferences: {
       serverArgs: [...serverPreferences.serverArgs],
       envPathExtensions: [...serverPreferences.envPathExtensions],
+      logging: {
+        enabled: diagnosticsPreferences.logging.enabled,
+        dir: diagnosticsPreferences.logging.dir,
+        allowedMethods: [...diagnosticsPreferences.logging.allowedMethods],
+        disallowedMethods: [
+          ...diagnosticsPreferences.logging.disallowedMethods,
+        ],
+      },
     },
   };
   Object.assign(
@@ -4558,6 +4589,7 @@ async function startLean() {
     leanConnection(run.session, (event) => receiveStatus(run, event), {
       isActive: () => active === run && !run.broken,
       level: () => serverPreferences.traceServer,
+      filter: () => diagnosticsPreferences.logging,
       write: writeOutput,
     }),
   );
@@ -4594,10 +4626,17 @@ async function startLean() {
   run.connection.listen();
   setStatus('Checking the Lean toolchain…');
   try {
+    const startOptions = {
+      serverArgs: run.launchPreferences.serverArgs,
+      envPathExtensions: run.launchPreferences.envPathExtensions,
+      ...(run.launchPreferences.logging.enabled
+        ? { logDir: run.launchPreferences.logging.dir }
+        : {}),
+    };
     const result = await invoke('start_lean', {
       id: owner.id,
       session: run.session,
-      options: run.launchPreferences,
+      options: startOptions,
       events: run.events,
     });
     if (active !== run) return;
@@ -4628,6 +4667,15 @@ async function startLean() {
     if (!run.broken) setStatus(`Starting ${result.name}${declaration}…`);
     if (import.meta.env.VITE_IRON_LEAN_E2E === '1')
       await window.ironLeanTest.beforeInitialize?.();
+    const resolvedLogCfg =
+      import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
+      window.ironLeanTest.overrideLogCfg !== undefined
+        ? window.ironLeanTest.overrideLogCfg
+        : buildLspLogConfig(run.launchPreferences.logging, result.logDir);
+    const initializationOptions = {
+      hasWidgets: true,
+      ...(resolvedLogCfg !== undefined ? { logCfg: resolvedLogCfg } : {}),
+    };
     const initialized = await request(
       run.connection,
       'initialize',
@@ -4658,7 +4706,7 @@ async function startLean() {
             semanticTokens: leanSemanticCapabilities,
           },
         },
-        initializationOptions: { hasWidgets: true },
+        initializationOptions,
       },
       AbortSignal.timeout(
         import.meta.env.VITE_IRON_LEAN_E2E === '1' &&
@@ -4898,7 +4946,8 @@ function changeDocument(tab, event) {
 }
 
 async function toggleBottomPanel(view) {
-  if (!project || transition) return;
+  if (transition || (view === 'output' ? !project && !hasOutput : !project))
+    return;
   const intent = ++bottomIntent;
   navigationResults.retireStale();
   const owner = project;
@@ -4918,6 +4967,28 @@ async function toggleBottomPanel(view) {
   if (bottomView === 'problems') problems.focusFirst();
   else if (bottomView === 'output') element('output-button').focus();
   else if (model) editor.focus();
+}
+
+async function showLeanOutput() {
+  if (transition || (!project && !hasOutput)) return;
+  const intent = ++bottomIntent;
+  navigationResults.retireStale();
+  const owner = project;
+  const epoch = transitionEpoch;
+  const focusing = focusMainWindow();
+  if (focusing) await focusing;
+  if (
+    intent !== bottomIntent ||
+    project !== owner ||
+    epoch !== transitionEpoch ||
+    transition ||
+    (!project && !hasOutput)
+  )
+    return;
+  dismissInfoviewMenu();
+  setBottomView('output');
+  updateControls();
+  element('output-button').focus();
 }
 
 function setBottomView(view) {
@@ -5806,6 +5877,303 @@ async function sourceJump(capability, action) {
   return editorAction(action, current);
 }
 
+async function openHelpResource(resource) {
+  await invoke('open_help_url', { resource });
+}
+
+const setupHelpDialog = (() => {
+  const dialog = element('setup-help-dialog');
+  const statusEl = element('setup-help-status');
+  const errorEl = element('setup-help-error');
+  const checklistEl = element('setup-checklist');
+  const issuesEl = element('setup-issues');
+  const issuesEmptyEl = element('setup-issues-empty');
+  const markdownEl = element('setup-info-markdown');
+  const resourcesEl = element('setup-resources-list');
+  const copyButton = element('setup-copy-markdown');
+  const exportButton = element('setup-export-markdown');
+  const closeButton = element('setup-help-close');
+  const tabs = ['guide', 'troubleshooting', 'info', 'resources'];
+
+  let activeTab = 'guide';
+  let latestReport = null;
+  let fetchToken = 0;
+  let exporting = false;
+  let pendingFollowUp;
+
+  const setDialogStatus = (text) => {
+    statusEl.textContent = text;
+  };
+  const showDialogError = (text = '') => {
+    errorEl.textContent = text;
+    errorEl.hidden = !text;
+  };
+
+  function makeListItem(label, detail, className) {
+    const li = document.createElement('li');
+    if (className) li.className = className;
+    const strong = document.createElement('strong');
+    strong.textContent = label;
+    li.append(strong, detail ? ` — ${detail}` : '');
+    return li;
+  }
+
+  function updateActionButtons() {
+    for (const button of dialog.querySelectorAll('[data-setup-action]')) {
+      const action = button.dataset.setupAction;
+      if (action === 'troubleshooting-show-output') {
+        button.disabled = exporting || !(hasProject() || hasOutput);
+      } else if (action === 'lean-restart') {
+        button.disabled = exporting || !(canStart() && serverReady());
+      } else if (
+        action === 'app-settings' ||
+        action === 'file-new-lean-project'
+      ) {
+        button.disabled = exporting || installing || toolsBusy();
+      } else if (action === 'file-open-project') {
+        button.disabled = exporting || installing;
+      } else if (action === 'refresh') {
+        button.disabled = exporting;
+      }
+    }
+    copyButton.disabled = !latestReport;
+    exportButton.disabled = !latestReport || exporting;
+    closeButton.disabled = exporting;
+  }
+
+  function renderReport() {
+    checklistEl.replaceChildren();
+    issuesEl.replaceChildren();
+    if (!latestReport) {
+      issuesEmptyEl.hidden = true;
+      markdownEl.textContent = '';
+      updateActionButtons();
+      return;
+    }
+    const { summary } = latestReport;
+    const { errors, warnings } = visibleSetupIssues(
+      latestReport,
+      diagnosticsPreferences.showSetupWarnings,
+    );
+
+    const installedDesc =
+      summary.totalInstalledToolchains === 0
+        ? 'None'
+        : `${summary.totalInstalledToolchains} installed (${summary.installedToolchains.slice(0, 3).join(', ')}${summary.totalInstalledToolchains > 3 ? ', …' : ''})`;
+    const wsDesc = summary.workspacePath
+      ? `${summary.workspaceKind}: ${summary.workspacePath}${summary.declaredToolchain ? ` (${summary.declaredToolchain})` : ''}`
+      : summary.workspaceKind;
+
+    checklistEl.append(
+      makeListItem(
+        'System',
+        `${summary.operatingSystem} · ${summary.cpuArchitecture} · ${summary.totalMemory}`,
+      ),
+      makeListItem('curl', summary.curlStatus),
+      makeListItem(
+        'Apple Command Line Tools & Git',
+        `${summary.cltStatus} · Git: ${summary.gitStatus}`,
+      ),
+      makeListItem('Elan', summary.elanStatus),
+      makeListItem(
+        'Lean & Lake',
+        `Lean: ${summary.leanStatus} · Lake: ${summary.lakeStatus}`,
+      ),
+      makeListItem(
+        'Active Toolchain',
+        `${summary.activeToolchain} (${summary.activeResolution})`,
+      ),
+      makeListItem('Installed Toolchains', installedDesc),
+      makeListItem('Workspace', wsDesc),
+    );
+    for (const issue of errors) {
+      checklistEl.append(
+        makeListItem(`Error: ${issue.title}`, issue.detail, 'setup-error'),
+      );
+      issuesEl.append(
+        makeListItem(`Error: ${issue.title}`, issue.detail, 'setup-error'),
+      );
+    }
+    for (const issue of warnings) {
+      checklistEl.append(
+        makeListItem(`Warning: ${issue.title}`, issue.detail, 'setup-warning'),
+      );
+      issuesEl.append(
+        makeListItem(`Warning: ${issue.title}`, issue.detail, 'setup-warning'),
+      );
+    }
+    issuesEmptyEl.hidden = errors.length > 0 || warnings.length > 0;
+    markdownEl.textContent = latestReport.markdown;
+    updateActionButtons();
+  }
+
+  async function refresh() {
+    const token = ++fetchToken;
+    showDialogError();
+    setDialogStatus('Checking Lean setup…');
+    try {
+      const report = await invoke('collect_setup_information', {
+        id: project?.id ?? null,
+        envPathExtensions: [...serverPreferences.envPathExtensions],
+      });
+      if (token !== fetchToken || !dialog.open) return;
+      latestReport = report;
+      renderReport();
+      const { errors, warnings } = visibleSetupIssues(
+        report,
+        diagnosticsPreferences.showSetupWarnings,
+      );
+      if (errors.length > 0) {
+        setDialogStatus(`${errors.length} setup error(s) found.`);
+      } else if (warnings.length > 0) {
+        setDialogStatus(`Setup ready with ${warnings.length} warning(s).`);
+      } else {
+        setDialogStatus('Lean setup looks healthy.');
+      }
+    } catch (error) {
+      if (token !== fetchToken || !dialog.open) return;
+      showDialogError(error instanceof Error ? error.message : String(error));
+      setDialogStatus('Could not collect setup information.');
+    }
+  }
+
+  function selectTab(tab, fetchIfNeeded = true) {
+    activeTab = tabs.includes(tab) ? tab : 'guide';
+    for (const button of dialog.querySelectorAll('[data-setup-tab]')) {
+      button.setAttribute(
+        'aria-selected',
+        String(button.dataset.setupTab === activeTab),
+      );
+    }
+    for (const id of tabs) {
+      element(`setup-tab-${id}`).hidden = id !== activeTab;
+    }
+    if (fetchIfNeeded && activeTab !== 'resources' && !latestReport) {
+      void refresh();
+    }
+  }
+
+  // Populate curated documentation resources once.
+  for (const resource of HELP_RESOURCES) {
+    const li = document.createElement('li');
+    li.className = 'setup-resource-row';
+    const text = document.createElement('div');
+    const title = document.createElement('strong');
+    title.textContent = resource.title;
+    const desc = document.createElement('div');
+    desc.textContent = resource.description;
+    text.append(title, desc);
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.textContent = 'Open';
+    openBtn.dataset.helpResource = resource.id;
+    openBtn.addEventListener('click', async () => {
+      showDialogError();
+      try {
+        await openHelpResource(resource.id);
+        setDialogStatus(`Opened ${resource.title}.`);
+      } catch (error) {
+        showDialogError(error instanceof Error ? error.message : String(error));
+      }
+    });
+    li.append(text, openBtn);
+    resourcesEl.append(li);
+  }
+
+  for (const button of dialog.querySelectorAll('[data-setup-tab]')) {
+    button.addEventListener('click', () => {
+      selectTab(button.dataset.setupTab);
+    });
+  }
+  for (const button of dialog.querySelectorAll('[data-setup-action]')) {
+    button.addEventListener('click', () => {
+      const action = button.dataset.setupAction;
+      if (action === 'refresh') {
+        if (!exporting) void refresh();
+        return;
+      }
+      if (action === 'tab-info') {
+        selectTab('info');
+        return;
+      }
+      if (exporting) return;
+      pendingFollowUp = action;
+      dialog.close('action');
+    });
+  }
+  copyButton.addEventListener('click', async () => {
+    if (!latestReport) return;
+    showDialogError();
+    try {
+      await copyToClipboard(latestReport.markdown);
+      setDialogStatus('Copied setup information to clipboard.');
+    } catch (error) {
+      showDialogError(error instanceof Error ? error.message : String(error));
+    }
+  });
+  exportButton.addEventListener('click', async () => {
+    if (!latestReport || exporting) return;
+    exporting = true;
+    showDialogError();
+    setDialogStatus('Exporting setup information…');
+    updateActionButtons();
+    try {
+      const outcome = await invoke('export_setup_information', {
+        id: project?.id ?? null,
+        envPathExtensions: [...serverPreferences.envPathExtensions],
+      });
+      if (!dialog.open) return;
+      if (outcome.kind === 'saved') {
+        setDialogStatus(`Exported setup information to ${outcome.path}.`);
+      } else {
+        setDialogStatus('Setup report export cancelled.');
+      }
+    } catch (error) {
+      if (dialog.open) {
+        showDialogError(error instanceof Error ? error.message : String(error));
+        setDialogStatus('Setup report export failed.');
+      }
+    } finally {
+      exporting = false;
+      updateActionButtons();
+    }
+  });
+  dialog.addEventListener('cancel', (event) => {
+    if (exporting) event.preventDefault();
+  });
+  dialog.addEventListener('close', () => {
+    fetchToken++;
+  });
+
+  return {
+    async open(initialTab = 'guide') {
+      if (installing || toolsBusy()) return;
+      pendingFollowUp = undefined;
+      await projectTransition(async (owner) => {
+        latestReport = null;
+        showDialogError();
+        setDialogStatus(
+          initialTab === 'resources'
+            ? 'Curated Lean 4 documentation and community resources.'
+            : '',
+        );
+        renderReport();
+        selectTab(initialTab, false);
+        await dialogDecision(
+          dialog,
+          () => {
+            if (activeTab !== 'resources') void refresh();
+          },
+          () => transition === owner,
+        );
+      });
+      const next = pendingFollowUp;
+      pendingFollowUp = undefined;
+      if (next) return dispatchWorkbenchCommand(next);
+    },
+  };
+})();
+
 function permitsWorkbench(owner = false) {
   return !transition || transition === owner;
 }
@@ -5947,7 +6315,7 @@ const commands = {
   'go-file': workbenchCommand(openQuickFile, hasProject),
   'view-lean-output': workbenchCommand(
     () => toggleBottomPanel('output'),
-    hasProject,
+    () => hasProject() || hasOutput,
   ),
   'view-problems': workbenchCommand(
     () => toggleBottomPanel('problems'),
@@ -6016,6 +6384,34 @@ const commands = {
     () => isEditableLeanSource(selected),
   ),
   'lean-copy-symbol': workbenchCommand(() => openSymbolPicker('copy')),
+  'docs-show-setup-guide': workbenchCommand(
+    () => setupHelpDialog.open('guide'),
+    () => !installing && !toolsBusy(),
+  ),
+  'troubleshooting-show-guide': workbenchCommand(
+    () => setupHelpDialog.open('troubleshooting'),
+    () => !installing && !toolsBusy(),
+  ),
+  'troubleshooting-show-setup-information': workbenchCommand(
+    () => setupHelpDialog.open('info'),
+    () => !installing && !toolsBusy(),
+  ),
+  'troubleshooting-show-output': workbenchCommand(
+    showLeanOutput,
+    () => hasProject() || hasOutput,
+  ),
+  'docs-show-manual': workbenchCommand(
+    () => openHelpResource('extensionManual'),
+    () => !installing,
+  ),
+  'docs-show-resources': workbenchCommand(
+    () => setupHelpDialog.open('resources'),
+    () => !installing && !toolsBusy(),
+  ),
+  'docs-show-abbreviations': workbenchCommand(
+    () => openSymbolPicker('find'),
+    () => !installing && !toolsBusy(),
+  ),
   'editor-rename': workbenchCommand(
     () => editorAction('editor.action.rename'),
     ({ source }) =>

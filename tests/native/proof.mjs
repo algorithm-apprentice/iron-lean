@@ -53,6 +53,10 @@ import {
 import { verifyProjectToolchain } from './project-toolchain.mjs';
 import { verifyPublishedReleases } from './published-releases.mjs';
 import {
+  verifySetupDiagnosticsPreProject,
+  verifySetupDiagnosticsProject,
+} from './setup-diagnostics.mjs';
+import {
   createStandaloneFixture,
   verifyStandaloneFiles,
 } from './standalone-files.mjs';
@@ -92,6 +96,7 @@ const lakefileEditingOnly = process.argv.includes('--lakefile-editing');
 const physicalTerminal = process.argv.includes('--project-terminal-physical');
 const terminalOnly =
   physicalTerminal || process.argv.includes('--project-terminal');
+const setupDiagnosticsOnly = process.argv.includes('--setup-diagnostics');
 const standaloneFilesOnly =
   process.argv.includes('--standalone-files') ||
   process.argv.includes('--standalone-picker-ax');
@@ -110,7 +115,8 @@ const isolatedToolchainCase =
   lakeWorkflowsOnly ||
   updateDependencyOnly ||
   lakefileEditingOnly ||
-  terminalOnly;
+  terminalOnly ||
+  setupDiagnosticsOnly;
 const liveAnnotations = process.argv.includes('--annotations-live');
 const annotationsOnly =
   liveAnnotations || process.argv.includes('--annotations');
@@ -580,6 +586,11 @@ if (isolatedToolchainCase) {
       join(elanHome, 'settings.toml'),
       'default_toolchain = "leanprover/lean4:v4.36.0"\nversion = "12"\n',
     );
+  } else if (setupDiagnosticsOnly) {
+    await writeFile(
+      join(elanHome, 'settings.toml'),
+      'default_toolchain = "stable"\nversion = "12"\n',
+    );
   }
   const sysroot = join(localElan, 'toolchains', installed);
   const testToolchain = join(elanHome, 'toolchains', installed);
@@ -709,6 +720,12 @@ const app = spawn(binary, {
       : {}),
     ...(terminalFixture
       ? { SHELL: '/bin/zsh', ZDOTDIR: terminalFixture.shellHome }
+      : {}),
+    ...(setupDiagnosticsOnly
+      ? {
+          IRON_LEAN_TEST_EXPORT_PATH: join(sandbox, 'setup-info.md'),
+          IRON_LEAN_TEST_OPEN_URL_LOG: join(sandbox, 'help-urls.log'),
+        }
       : {}),
   },
   stdio: 'inherit',
@@ -1069,6 +1086,20 @@ try {
     await js('return window.ironLeanUnexpectedScript ?? null;'),
     null,
   );
+  const menu = () => js('return window.ironLeanTest.menu();');
+  const dispatch = (id) =>
+    js('void window.ironLeanTest.menu(arguments[0]);', id);
+  if (setupDiagnosticsOnly) {
+    await verifySetupDiagnosticsPreProject({
+      js,
+      menu,
+      dispatch,
+      eventually,
+      exportPath: join(sandbox, 'setup-info.md'),
+      urlLogPath: join(sandbox, 'help-urls.log'),
+      capture,
+    });
+  }
   await js(
     `window.confirm = () => true;
     void window.ironLeanTest.openProject(arguments[0]);`,
@@ -1077,9 +1108,6 @@ try {
   await eventually('Fixture opened', status, (text) =>
     text.includes('Project opened'),
   );
-  const menu = () => js('return window.ironLeanTest.menu();');
-  const dispatch = (id) =>
-    js('void window.ironLeanTest.menu(arguments[0]);', id);
   const trustOpen = () =>
     js('return document.querySelector("#trust-dialog").open;');
   await eventually(
@@ -1456,6 +1484,17 @@ try {
       source,
       clickFile,
       elanHome,
+    });
+  } else if (setupDiagnosticsOnly) {
+    await verifySetupDiagnosticsProject({
+      js,
+      menu,
+      dispatch,
+      eventually,
+      project,
+      start,
+      state,
+      hasGoals,
     });
   } else if (terminalOnly) {
     await verifyProjectTerminal({

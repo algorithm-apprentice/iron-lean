@@ -43,12 +43,43 @@ function formatPayload(message, level) {
     : ` ${truncate(serialized, MAX_COMPACT_CHARS)}`;
 }
 
+function extractMethods(message) {
+  if (typeof message?.method !== 'string') return [];
+  const methods = [message.method];
+  if (
+    message.method === '$/lean/rpc/call' &&
+    typeof message.params?.method === 'string'
+  ) {
+    methods.push(message.params.method);
+  }
+  return methods;
+}
+
+function isMethodAllowed(methods, filter) {
+  if (!filter?.enabled) return true;
+  const allowed =
+    Array.isArray(filter.allowedMethods) && filter.allowedMethods.length > 0
+      ? filter.allowedMethods
+      : null;
+  const disallowed =
+    Array.isArray(filter.disallowedMethods) &&
+    filter.disallowedMethods.length > 0
+      ? filter.disallowedMethods
+      : null;
+  if (allowed) {
+    if (!methods.length || methods.some((m) => !allowed.includes(m)))
+      return false;
+  }
+  if (disallowed && methods.some((m) => disallowed.includes(m))) return false;
+  return true;
+}
+
 export function createLspTracer(timestamp = defaultTimestamp) {
   const outgoingRequests = new Map();
   const incomingRequests = new Map();
 
   return {
-    format(direction, message, level) {
+    format(direction, message, level, filter) {
       if (!message || typeof message !== 'object') return null;
       const hasId = message.id !== undefined && message.id !== null;
       const isRequest = hasId && typeof message.method === 'string';
@@ -56,24 +87,26 @@ export function createLspTracer(timestamp = defaultTimestamp) {
       const isResponse = hasId && typeof message.method !== 'string';
 
       // Track request IDs even when tracing is 'off' or mid-flight so responses can resolve methods cleanly.
-      let method = isRequest || isNotification ? message.method : undefined;
+      let methods = isRequest || isNotification ? extractMethods(message) : [];
       if (isRequest) {
         recordPending(
           direction === 'send' ? outgoingRequests : incomingRequests,
           message.id,
-          message.method,
+          methods,
         );
       } else if (isResponse) {
         const lookup =
           direction === 'receive' ? outgoingRequests : incomingRequests;
         if (lookup.has(message.id)) {
-          method = lookup.get(message.id);
+          methods = lookup.get(message.id);
           lookup.delete(message.id);
         }
       }
 
       if (!level || level === 'off') return null;
+      if (!isMethodAllowed(methods, filter)) return null;
 
+      const method = methods[0];
       const verb = direction === 'send' ? 'Sending' : 'Received';
       let header;
       if (isRequest) {

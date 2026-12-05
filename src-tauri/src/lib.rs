@@ -4,6 +4,7 @@ pub mod lake_job;
 pub mod lake_manifest;
 pub mod preferences;
 pub mod project_toolchain;
+pub mod setup_diagnostics;
 pub mod startup_log;
 pub mod terminal;
 pub mod workspace;

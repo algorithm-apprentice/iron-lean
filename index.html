@@ -209,6 +209,17 @@
           </label>
           <label>Extra server arguments (one per line) <textarea id="server-args" rows="3" spellcheck="false" placeholder="One argument per line (e.g. -DwarningAsError=true)"></textarea></label>
           <label>Additional PATH directories (one per line) <textarea id="server-env-path" rows="3" spellcheck="false" placeholder="One directory per line"></textarea></label>
+          <h3 id="diagnostics-settings-heading">Setup &amp; Diagnostics</h3>
+          <label><input id="diagnostics-autofocus-output" type="checkbox"> Automatically show Lean output on new messages</label>
+          <label><input id="diagnostics-show-setup-warnings" type="checkbox"> Show non-fatal setup warnings</label>
+          <label><input id="diagnostics-always-ask-install" type="checkbox" checked disabled> Always ask before installing Lean versions (always enforced in Iron Lean)</label>
+          <label><input id="diagnostics-logging-enabled" type="checkbox"> Enable Lean server LSP logging</label>
+          <label>Log directory <input id="diagnostics-logging-dir" type="text" spellcheck="false" placeholder="Default: .lake/logs (or app logs for standalone files)"></label>
+          <label>Allowed LSP methods (one per line; empty allows all) <textarea id="diagnostics-logging-allowed" rows="4" spellcheck="false"></textarea></label>
+          <div class="settings-actions">
+            <button type="button" id="diagnostics-reset-logging-methods">Reset Default Methods</button>
+          </div>
+          <label>Disallowed LSP methods (one per line) <textarea id="diagnostics-logging-disallowed" rows="3" spellcheck="false" placeholder="One LSP method per line"></textarea></label>
         </div>
         <div class="settings-fields" id="shortcut-settings" hidden>
           <h3>Keyboard Shortcuts</h3>
@@ -295,6 +306,59 @@
         <p id="comparison-message" role="status">Reading files…</p>
         <div id="comparison-editor" hidden></div>
         <div class="settings-actions"><button value="cancel" autofocus>Close</button></div>
+      </form>
+    </dialog>
+    <dialog id="setup-help-dialog" aria-labelledby="setup-help-title">
+      <form method="dialog">
+        <h2 id="setup-help-title">Setup &amp; Diagnostics</h2>
+        <div class="settings-tabs" role="tablist" aria-label="Setup and help sections">
+          <button type="button" role="tab" data-setup-tab="guide" aria-selected="true">Setup Guide</button>
+          <button type="button" role="tab" data-setup-tab="troubleshooting" aria-selected="false">Troubleshooting</button>
+          <button type="button" role="tab" data-setup-tab="info" aria-selected="false">Setup Information</button>
+          <button type="button" role="tab" data-setup-tab="resources" aria-selected="false">Documentation</button>
+        </div>
+        <p id="setup-help-status" role="status"></p>
+        <p id="setup-help-error" role="alert" hidden></p>
+        <div id="setup-help-body">
+          <section id="setup-tab-guide" role="tabpanel">
+            <ul id="setup-checklist" class="setup-list"></ul>
+            <div class="settings-actions setup-inline-actions">
+              <button type="button" data-setup-action="refresh">Refresh</button>
+              <button type="button" data-setup-action="app-settings">Settings…</button>
+              <button type="button" data-setup-action="file-open-project">Open Project…</button>
+              <button type="button" data-setup-action="file-new-lean-project">New Lean Project…</button>
+              <button type="button" data-setup-action="tab-info">Show Setup Information</button>
+            </div>
+          </section>
+          <section id="setup-tab-troubleshooting" role="tabpanel" hidden>
+            <ul id="setup-issues" class="setup-list"></ul>
+            <p id="setup-issues-empty" hidden>No setup issues detected.</p>
+            <ol class="setup-recovery-checklist">
+              <li>Inspect <strong>Lean Output</strong> for startup, Lake, or toolchain errors.</li>
+              <li>Review <strong>Setup Information</strong> to confirm Elan, Lean, and your project's <code>lean-toolchain</code>.</li>
+              <li>Run <strong>Restart Lean</strong> after resolving environment or toolchain changes.</li>
+            </ol>
+            <div class="settings-actions setup-inline-actions">
+              <button type="button" data-setup-action="tab-info">Show Setup Information</button>
+              <button type="button" data-setup-action="troubleshooting-show-output">Show Lean Output</button>
+              <button type="button" data-setup-action="lean-restart">Restart Lean</button>
+            </div>
+          </section>
+          <section id="setup-tab-info" role="tabpanel" hidden>
+            <pre id="setup-info-markdown"></pre>
+            <div class="settings-actions setup-inline-actions">
+              <button type="button" data-setup-action="refresh">Refresh</button>
+              <button type="button" id="setup-copy-markdown">Copy Markdown</button>
+              <button type="button" id="setup-export-markdown">Export Report…</button>
+            </div>
+          </section>
+          <section id="setup-tab-resources" role="tabpanel" hidden>
+            <ul id="setup-resources-list" class="setup-list"></ul>
+          </section>
+        </div>
+        <div class="settings-actions">
+          <button id="setup-help-close" value="cancel" autofocus>Close</button>
+        </div>
       </form>
     </dialog>
     <dialog id="workspace-edit-preview" aria-labelledby="workspace-edit-heading">

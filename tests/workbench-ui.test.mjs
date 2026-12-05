@@ -82,3 +82,22 @@ test('exposes labeled Lean Server controls in Lean Settings', () => {
     /<label>Additional PATH directories \(one per line\) <textarea id="server-env-path" rows="3" spellcheck="false"[^>]*><\/textarea><\/label>/,
   );
 });
+
+test('exposes Setup & Diagnostics controls and #setup-help-dialog tabs', () => {
+  assert.match(
+    html,
+    /<h3 id="diagnostics-settings-heading">Setup &amp; Diagnostics<\/h3>/,
+  );
+  assert.match(
+    html,
+    /<input id="diagnostics-always-ask-install" type="checkbox" checked disabled>/,
+  );
+  assert.match(
+    html,
+    /<dialog id="setup-help-dialog" aria-labelledby="setup-help-title">/,
+  );
+  for (const tab of ['guide', 'troubleshooting', 'info', 'resources']) {
+    assert.match(html, new RegExp(`data-setup-tab="${tab}"`));
+    assert.match(html, new RegExp(`id="setup-tab-${tab}"`));
+  }
+});

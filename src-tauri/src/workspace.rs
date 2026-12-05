@@ -22,6 +22,7 @@ mod project_toolchain;
 pub use file_changes::{FileChange, FileOutcome};
 pub use lean_file::LeanFileSelection;
 use lean_file::Standalone;
+pub(crate) use project_creation::open_picked_directory;
 pub use project_creation::{NewProject, ProjectDestination, ProjectStage, ProjectTemplate};
 pub use project_download::{CloneError, CloneProject};
 pub use project_toolchain::{ProjectToolchainChange, ProjectToolchainSnapshot};
@@ -95,7 +96,7 @@ fn revision(info: &Metadata) -> String {
 }
 
 // Adapted from Iron Go's workspace_disk.rs: resolve only relative to open descriptors.
-fn open_at(parent: &File, name: &str, flags: i32) -> io::Result<File> {
+pub(crate) fn open_at(parent: &File, name: &str, flags: i32) -> io::Result<File> {
     let name = CString::new(name)?;
     // On success the new descriptor belongs exclusively to the returned File.
     let fd = unsafe {
@@ -134,7 +135,7 @@ fn marker_exists(directory: &File, name: &str) -> io::Result<bool> {
     }
 }
 
-fn has_lean_boundary(directory: &File) -> io::Result<bool> {
+pub(crate) fn has_lean_boundary(directory: &File) -> io::Result<bool> {
     for name in &CONFIGURATION_FILES[..3] {
         if marker_exists(directory, name)? {
             return Ok(true);
@@ -754,15 +755,15 @@ fn admitted_file_path<'a>(
 }
 
 // Adapted from Iron Go's SaveStage. Cleanup and rename use the held parent descriptor.
-struct SaveStage {
+pub(crate) struct SaveStage {
     parent: File,
-    file: File,
+    pub(crate) file: File,
     name: CString,
     committed: bool,
 }
 
 impl SaveStage {
-    fn new(parent: File, path: &Path) -> io::Result<Self> {
+    pub(crate) fn new(parent: File, path: &Path) -> io::Result<Self> {
         let temporary = tempfile::Builder::new()
             .prefix(".iron-lean-")
             .disable_cleanup(true)
@@ -805,7 +806,7 @@ impl SaveStage {
             && identity(&opened) == (info.st_dev as u64, info.st_ino)
     }
 
-    fn commit(&mut self, leaf: &CString) -> io::Result<()> {
+    pub(crate) fn commit(&mut self, leaf: &CString) -> io::Result<()> {
         if !self.owns_name() {
             return Err(invalid("The staged save was replaced."));
         }
